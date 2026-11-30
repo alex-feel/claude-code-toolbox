@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 from typing import Any
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -24,7 +24,7 @@ from scripts import setup_environment
 
 
 @contextlib.contextmanager
-def _mock_platform_func(*, mock_return: bool) -> Iterator[MagicMock]:
+def _mock_platform_func(*, mock_return: bool) -> Generator[MagicMock, None, None]:
     """Mock the current platform's env var function.
 
     Args:

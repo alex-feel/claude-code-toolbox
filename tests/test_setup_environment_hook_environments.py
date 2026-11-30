@@ -502,17 +502,23 @@ class TestFailureNotes:
     def test_missing_interpreter_names_the_repair(self) -> None:
         notes = HookEnvironmentResult([], [], ['/h/a.py'], False).failure_notes()
         assert notes == [
-            f'uv cannot provide Python {HOOK_LAUNCHER_PYTHON_VERSION}, which the hooks run on; '
-            'Claude Code fails the hook the same way when it starts it.',
+            (
+                f'uv cannot provide Python {HOOK_LAUNCHER_PYTHON_VERSION}, which the hooks run on; '
+                'Claude Code fails the hook the same way when it starts it.'
+            ),
             f'Install it with: {HOOK_INTERPRETER_REPAIR_COMMAND}',
-            f'This installs Python {HOOK_LAUNCHER_PYTHON_VERSION}, or replaces a uv-managed copy whose files are '
-            'missing; then re-run the setup or the retry commands above.',
+            (
+                f'This installs Python {HOOK_LAUNCHER_PYTHON_VERSION}, or replaces a uv-managed copy whose files are '
+                'missing; then re-run the setup or the retry commands above.'
+            ),
         ]
 
     def test_available_interpreter_points_at_the_network(self) -> None:
         assert HookEnvironmentResult([], [], ['/h/a.py'], True).failure_notes() == [
-            'Check the network, index and proxy settings the hook would use; '
-            'Claude Code fails the hook the same way when it starts it.',
+            (
+                'Check the network, index and proxy settings the hook would use; '
+                'Claude Code fails the hook the same way when it starts it.'
+            ),
         ]
 
     def test_no_failed_sync_no_note(self) -> None:
