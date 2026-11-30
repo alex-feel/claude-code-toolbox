@@ -24184,6 +24184,46 @@ class _ProfileDirSpelling(NamedTuple):
     powershell_leaf: str
 
 
+def _parts_below_home(path: Path) -> tuple[str, ...] | None:
+    """Return the components of path below the user's home, or None when it lies elsewhere.
+
+    The comparison goes component by component through os.path.normcase, so
+    letter case does not matter on Windows.
+
+    Args:
+        path: An absolute path.
+
+    Returns:
+        The components after the home directory's, or None when path is the
+        home itself or lies outside it.
+    """
+    home_parts = Path(os.path.abspath(get_real_user_home())).parts
+    parts = path.parts
+    below_home = len(parts) > len(home_parts) and [os.path.normcase(part) for part in parts[:len(home_parts)]] == [
+        os.path.normcase(part) for part in home_parts
+    ]
+    return parts[len(home_parts):] if below_home else None
+
+
+def _spell_posix_path(path: Path) -> str:
+    """Spell a file or directory inside a double-quoted bash string of a launcher.
+
+    Args:
+        path: The file or directory; a relative path names it below the
+            current working directory.
+
+    Returns:
+        ``$HOME/...`` when path lies below the user's home, so the script
+        follows the home bash resolves at run time, else the absolute path
+        (the mixed ``C:/...`` form on Windows).
+    """
+    absolute = Path(os.path.abspath(path))
+    relative = _parts_below_home(absolute)
+    if relative is None:
+        return _escape_bash_double_quoted(absolute.as_posix())
+    return '$HOME/' + '/'.join(_escape_bash_double_quoted(part) for part in relative)
+
+
 def _spell_profile_dir(profile_dir: Path) -> _ProfileDirSpelling:
     """Spell a profile directory for every shell a launcher or wrapper runs in.
 
@@ -24195,28 +24235,23 @@ def _spell_profile_dir(profile_dir: Path) -> _ProfileDirSpelling:
         The spelling of profile_dir for bash, CMD and PowerShell.
     """
     directory = Path(os.path.abspath(profile_dir))
-    home_parts = Path(os.path.abspath(get_real_user_home())).parts
-    parts = directory.parts
     leaf = _escape_powershell_double_quoted(directory.name)
-    below_home = len(parts) > len(home_parts) and [os.path.normcase(part) for part in parts[:len(home_parts)]] == [
-        os.path.normcase(part) for part in home_parts
-    ]
-    if not below_home:
+    relative = _parts_below_home(directory)
+    if relative is None:
         parent = _escape_powershell_double_quoted(str(directory.parent).replace('/', '\\'))
         return _ProfileDirSpelling(
-            posix=_escape_bash_double_quoted(directory.as_posix()),
+            posix=_spell_posix_path(directory),
             cmd=_escape_cmd_set_value(str(directory).replace('/', '\\')),
             powershell_parent=f'"{parent}"',
             powershell_leaf=leaf,
         )
-    relative = parts[len(home_parts):]
     parent_parts = relative[:-1]
     powershell_parent = '$env:USERPROFILE'
     if parent_parts:
         relative_parent = _escape_powershell_double_quoted('\\'.join(parent_parts))
         powershell_parent = f'Join-Path $env:USERPROFILE "{relative_parent}"'
     return _ProfileDirSpelling(
-        posix='$HOME/' + '/'.join(_escape_bash_double_quoted(part) for part in relative),
+        posix=_spell_posix_path(directory),
         cmd='%USERPROFILE%\\' + '\\'.join(_escape_cmd_set_value(part) for part in relative),
         powershell_parent=powershell_parent,
         powershell_leaf=leaf,
@@ -24308,9 +24343,11 @@ class FirstArgumentCommands:
     Claude Code reads its first arguments before its option parser runs and
     runs these commands only from there: behind any option their words reach
     the option parser, which turns them into a prompt or refuses them. A
-    launch.sh whose arguments form one of them starts claude with the caller's
-    arguments alone (FIRST_ARGUMENT_COMMANDS_GUARD), so such a command runs
-    without the profile's settings, MCP flags and system prompt.
+    launch.sh whose arguments form one of them starts the Claude Code that
+    CLAUDE_BIN names with the caller's arguments alone
+    (FIRST_ARGUMENT_COMMANDS_GUARD), so such a command runs without the
+    profile's settings, MCP flags and system prompt, in the environment the
+    launcher set up before the guard.
 
     Attributes:
         names: Commands dispatched when they are the first argument.
@@ -24332,8 +24369,8 @@ class FirstArgumentCommands:
 
         Returns:
             The bash block: it runs before every line that starts claude with
-            the profile's options and execs claude with nothing but "$@" when
-            the arguments form one of the commands.
+            the profile's options and execs "$CLAUDE_BIN" with nothing but
+            "$@" when the arguments form one of the commands.
         """
         second_words: dict[str, list[str]] = {}
         for first, second in self.two_word:
@@ -24371,7 +24408,7 @@ class FirstArgumentCommands:
             '  esac',
             'done',
             'if [ "$FIRST_ARGUMENT_COMMAND" = true ]; then',
-            '  exec claude "$@"',
+            '  exec "$CLAUDE_BIN" "$@"',
             'fi',
         ]
         return '\n'.join(lines) + '\n\n'
@@ -24400,12 +24437,97 @@ CLAUDE_FIRST_ARGUMENT_COMMANDS = FirstArgumentCommands(
 FIRST_ARGUMENT_COMMANDS_GUARD = CLAUDE_FIRST_ARGUMENT_COMMANDS.render_guard()
 
 
+class ProfileBinary(NamedTuple):
+    """The Claude Code release file a profile's launcher starts, and the profile that installs it.
+
+    Attributes:
+        path: The release file, ``bin/claude[.exe]`` in the directory of the
+            profile that owns it.
+        owner: The profile whose setup run installs the file: the profile
+            itself, or the source a profile that links its content runs the
+            release of. A missing file names it in the remedy.
+    """
+
+    path: Path
+    owner: str
+
+
+# Block of a launch.sh that starts the Claude Code PATH resolves: the one
+# binary the machine holds, which the setup installs for every profile that
+# runs it.
+MACHINE_CLAUDE_BINARY_BLOCK = '''# Start Claude Code from PATH
+CLAUDE_BIN=claude
+
+'''
+
+
+def _claude_binary_block(claude_binary: ProfileBinary | None, *, windows: bool) -> str:
+    """Render the launch.sh block that names the Claude Code the launcher starts.
+
+    Every launch.sh runs it right after the env loader, before every guard,
+    and runs "$CLAUDE_BIN" in the version probe, in every start and in
+    FIRST_ARGUMENT_COMMANDS_GUARD. For a profile that runs its own release the
+    block also stops the launch with the remedy when the file is missing,
+    puts the file's directory first on PATH so a claude a hook, a script or
+    the session's Bash tool starts is the same release, and exports the
+    update controls, so no start -- the commands Claude Code dispatches only
+    from the start of its command line, which run without the profile's
+    settings, included -- updates or replaces the release or installs the IDE
+    extension. On Windows the directory also goes first on ORIGINAL_PATH,
+    from which a Git Bash login shell such as the Bash tool's rebuilds PATH,
+    in the POSIX spelling cygpath gives, because the mixed ``C:/...``
+    spelling of a directory outside the home would split PATH at its colon.
+    The exports live here and never in an env loader, which people source by
+    hand into shells where a plain claude runs.
+
+    Args:
+        claude_binary: The profile's release file, or None for a profile that
+            runs the machine's binary.
+        windows: Whether the block is for the Windows launch.sh, which runs
+            under Git Bash.
+
+    Returns:
+        The block, ending with a blank line.
+    """
+    if claude_binary is None:
+        return MACHINE_CLAUDE_BINARY_BLOCK
+    binary = _spell_posix_path(claude_binary.path)
+    directory = _spell_posix_path(claude_binary.path.parent)
+    owner = _escape_bash_double_quoted(claude_binary.owner)
+    controls = (*AUTO_UPDATE_ENV_CONTROLS, (IDE_SKIP_AUTO_INSTALL_KEY, IDE_SKIP_AUTO_INSTALL_VALUE))
+    lines = [
+        '# This profile runs its own Claude Code release: start it by its path, put',
+        '# its directory first on PATH for every claude the session starts, and switch',
+        "# off Claude Code's updates and its IDE extension install.",
+        f'CLAUDE_BIN="{binary}"',
+        f'if [ ! {"-f" if windows else "-x"} "$CLAUDE_BIN" ]; then',
+        f'  echo "Claude Code for profile {owner} is missing; run the setup with --profile {owner}" >&2',
+        '  exit 1',
+        'fi',
+    ]
+    if windows:
+        lines += [
+            "# A login shell, such as the one the session's Bash tool starts, rebuilds PATH",
+            '# from ORIGINAL_PATH, so the directory goes first in both, spelled for PATH.',
+            f'CLAUDE_BIN_DIR="$(cygpath -u "{directory}" 2>/dev/null || echo "{directory}")"',
+            'export PATH="$CLAUDE_BIN_DIR:$PATH"',
+            'if [ -n "${ORIGINAL_PATH:-}" ]; then',
+            '  export ORIGINAL_PATH="$CLAUDE_BIN_DIR:$ORIGINAL_PATH"',
+            'fi',
+        ]
+    else:
+        lines.append(f'export PATH="{directory}:$PATH"')
+    lines.append('export ' + ' '.join(f'{name}={value}' for name, value in controls))
+    return '\n'.join(lines) + '\n\n'
+
+
 def create_launcher_script(
     config_base_dir: Path,
     command_name: str,
     system_prompt_file: str | None = None,
     mode: str = 'replace',
     has_profile_mcp_servers: bool = False,
+    claude_binary: ProfileBinary | None = None,
 ) -> tuple[Path, Path] | None:
     """Create launcher script for starting Claude with optional system prompt.
 
@@ -24449,6 +24571,14 @@ def create_launcher_script(
     form a command Claude Code dispatches only from the start of its command
     line (CLAUDE_FIRST_ARGUMENT_COMMANDS).
 
+    Every launch.sh names the Claude Code it starts in CLAUDE_BIN, set once
+    right after the env loader by _claude_binary_block(): claude from PATH
+    for a profile that runs the machine's binary, or the release file of a
+    profile that runs its own, together with the check that the file is
+    there, its directory first on PATH and the exported update controls.
+    The version probe, every start and FIRST_ARGUMENT_COMMANDS_GUARD run
+    "$CLAUDE_BIN".
+
     Args:
         config_base_dir: The profile directory (e.g., ~/.claude/{cmd}/, or the
             directory a user-settings.env CLAUDE_CONFIG_DIR names)
@@ -24456,6 +24586,8 @@ def create_launcher_script(
         system_prompt_file: Optional system prompt filename (if None, only settings are used)
         mode: System prompt mode ('append' or 'replace'), defaults to 'replace'
         has_profile_mcp_servers: Whether profile-scoped MCP servers exist (enables --strict-mcp-config)
+        claude_binary: The release file the profile runs and the profile that
+            installs it, or None for the machine's binary from PATH
 
     Returns:
         Tuple of (main_launcher_path, launch_script_path) if created successfully,
@@ -24468,6 +24600,7 @@ def create_launcher_script(
 
     system = platform.system()
     spelling = _spell_profile_dir(config_base_dir)
+    binary_block = _claude_binary_block(claude_binary, windows=system == 'Windows')
     profile_sh = spelling.posix
 
     # Will hold the shared POSIX launch script path (Windows only; on Unix, same as launcher_path)
@@ -24548,7 +24681,7 @@ export CLAUDE_CONFIG_DIR="{profile_sh}"
 ENV_FILE="{profile_sh}/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-# Get Windows path for settings
+{binary_block}# Get Windows path for settings
 SETTINGS_WIN="$(cygpath -m "{profile_sh}/config.json" 2>/dev/null ||
   echo "{profile_sh}/config.json")"
 
@@ -24568,7 +24701,7 @@ fi
 
 # Version detection function
 get_claude_version() {{
-  claude --version 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' | head -1
+  "$CLAUDE_BIN" --version 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' | head -1
 }}
 
 # Version comparison function (checks if version1 >= version2)
@@ -24642,35 +24775,37 @@ done
 # For v2.0.64+: bug #11641 is fixed, --system-prompt works correctly with --continue/--resume
 if version_ge "$CLAUDE_VERSION" "2.0.64"; then
   # Fixed in v2.0.64: always use --system-prompt-file (no need for workaround)
-  exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
+  exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
 elif [ "$HAS_CONTINUE" = true ]; then
   # Legacy workaround for v < 2.0.64: use --append-system-prompt for continuation
   # Continuation: use --append-system-prompt-file if available (v2.0.34+)
   if version_ge "$CLAUDE_VERSION" "2.0.34"; then
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" \
+--settings "$SETTINGS_WIN" "$@"
   else
     # For Claude < 2.0.34: check prompt size to avoid "Argument list too long"
     PROMPT_SIZE=$(get_file_size "$PROMPT_PATH")
     if [ "$PROMPT_SIZE" -lt "$SAFE_PROMPT_SIZE" ]; then
       # Small prompt: safe to use content-based flag
       PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-      exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_WIN" "$@"
+      exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" \
+--settings "$SETTINGS_WIN" "$@"
     else
       # Large prompt: skip to prevent error
       echo "Warning: System prompt too large ($PROMPT_SIZE bytes) for Claude < 2.0.34" >&2
       echo "Skipping prompt to prevent 'Argument list too long' error" >&2
       echo "Solutions: 1) Upgrade to Claude v2.0.34+, 2) Reduce prompt to <4KB" >&2
-      exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
+      exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
     fi
   fi
 else
   # New session: use --system-prompt-file (available in v2.0.14+)
   if version_ge "$CLAUDE_VERSION" "2.0.14"; then
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
   else
     # Fallback to content-based flag for very old versions
     PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_WIN" "$@"
   fi
 fi
 '''
@@ -24678,20 +24813,22 @@ fi
                     # Append mode: use --append-system-prompt-file if available
                     shared_sh_content += '''# Append mode: use --append-system-prompt-file if available (v2.0.34+)
 if version_ge "$CLAUDE_VERSION" "2.0.34"; then
-  exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
+  exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" \
+--settings "$SETTINGS_WIN" "$@"
 else
   # For Claude < 2.0.34: check prompt size to avoid "Argument list too long"
   PROMPT_SIZE=$(get_file_size "$PROMPT_PATH")
   if [ "$PROMPT_SIZE" -lt "$SAFE_PROMPT_SIZE" ]; then
     # Small prompt: safe to use content-based flag
     PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" \
+--settings "$SETTINGS_WIN" "$@"
   else
     # Large prompt: skip to prevent error
     echo "Warning: System prompt too large ($PROMPT_SIZE bytes) for Claude < 2.0.34" >&2
     echo "Skipping prompt to prevent 'Argument list too long' error" >&2
     echo "Solutions: 1) Upgrade to Claude v2.0.34+, 2) Reduce prompt to <4KB" >&2
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
   fi
 fi
 '''
@@ -24707,7 +24844,7 @@ export CLAUDE_CONFIG_DIR="{profile_sh}"
 ENV_FILE="{profile_sh}/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-# Get Windows path for settings
+{binary_block}# Get Windows path for settings
 SETTINGS_WIN="$(cygpath -m "{profile_sh}/config.json" 2>/dev/null ||
   echo "{profile_sh}/config.json")"
 
@@ -24720,7 +24857,7 @@ if [ -f "$MCP_CONFIG_PATH" ]; then
 fi
 
 {WINDOWS_WORKING_DIRECTORY_SPELLING_GUARD}{HOME_FOLDER_SETTINGS_GUARD}{WINDOWS_SLASH_ARGUMENTS_GUARD}\
-{FIRST_ARGUMENT_COMMANDS_GUARD}exec claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_WIN" "$@"
+{FIRST_ARGUMENT_COMMANDS_GUARD}exec "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_WIN" "$@"
 '''
             shared_sh.write_text(shared_sh_content, newline='\n')
             # Make it executable for bash
@@ -24744,7 +24881,7 @@ export CLAUDE_CONFIG_DIR="{profile_sh}"
 ENV_FILE="{profile_sh}/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-SETTINGS_PATH="{profile_sh}/config.json"
+{binary_block}SETTINGS_PATH="{profile_sh}/config.json"
 PROMPT_PATH="{profile_sh}/prompts/{system_prompt_file}"
 
 # MCP configuration for profile-scoped servers
@@ -24762,7 +24899,7 @@ fi
 
 # Version detection function
 get_claude_version() {{
-  claude --version 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' | head -1
+  "$CLAUDE_BIN" --version 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' | head -1
 }}
 
 # Version comparison function (checks if version1 >= version2)
@@ -24841,37 +24978,39 @@ if version_ge "$CLAUDE_VERSION" "2.0.64"; then
     echo -e "\\033[0;32mStarting Claude Code with {command_name} configuration...\\033[0m"
   fi
   # Fixed in v2.0.64: always use --system-prompt-file (no need for workaround)
-  claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
+  "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
 elif [ "$HAS_CONTINUE" = true ]; then
   echo -e "\\033[0;32mResuming Claude Code session with {command_name} configuration...\\033[0m"
   # Legacy workaround for v < 2.0.64: use --append-system-prompt for continuation
   # Continuation: use --append-system-prompt-file if available (v2.0.34+)
   if version_ge "$CLAUDE_VERSION" "2.0.34"; then
-    claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt-file "$PROMPT_PATH" \
+--settings "$SETTINGS_PATH" "$@"
   else
     # For Claude < 2.0.34: check prompt size to avoid "Argument list too long"
     PROMPT_SIZE=$(get_file_size "$PROMPT_PATH")
     if [ "$PROMPT_SIZE" -lt "$SAFE_PROMPT_SIZE" ]; then
       # Small prompt: safe to use content-based flag
       PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-      claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
+      "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt "$PROMPT_CONTENT" \
+--settings "$SETTINGS_PATH" "$@"
     else
       # Large prompt: skip to prevent error
       echo "Warning: System prompt too large ($PROMPT_SIZE bytes) for Claude < 2.0.34" >&2
       echo "Skipping prompt to prevent 'Argument list too long' error" >&2
       echo "Solutions: 1) Upgrade to Claude v2.0.34+, 2) Reduce prompt to <4KB" >&2
-      claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_PATH" "$@"
+      "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_PATH" "$@"
     fi
   fi
 else
   echo -e "\\033[0;32mStarting Claude Code with {command_name} configuration...\\033[0m"
   # New session: use --system-prompt-file (available in v2.0.14+)
   if version_ge "$CLAUDE_VERSION" "2.0.14"; then
-    claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
   else
     # Fallback to content-based flag for very old versions
     PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-    claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
   fi
 fi
 '''
@@ -24880,20 +25019,22 @@ fi
                     launcher_content += f'''# Append mode: use --append-system-prompt-file if available (v2.0.34+)
 echo -e "\\033[0;32mStarting Claude Code with {command_name} configuration...\\033[0m"
 if version_ge "$CLAUDE_VERSION" "2.0.34"; then
-  claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
+  "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt-file "$PROMPT_PATH" \
+--settings "$SETTINGS_PATH" "$@"
 else
   # For Claude < 2.0.34: check prompt size to avoid "Argument list too long"
   PROMPT_SIZE=$(get_file_size "$PROMPT_PATH")
   if [ "$PROMPT_SIZE" -lt "$SAFE_PROMPT_SIZE" ]; then
     # Small prompt: safe to use content-based flag
     PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-    claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt "$PROMPT_CONTENT" \
+--settings "$SETTINGS_PATH" "$@"
   else
     # Large prompt: skip to prevent error
     echo "Warning: System prompt too large ($PROMPT_SIZE bytes) for Claude < 2.0.34" >&2
     echo "Skipping prompt to prevent 'Argument list too long' error" >&2
     echo "Solutions: 1) Upgrade to Claude v2.0.34+, 2) Reduce prompt to <4KB" >&2
-    claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_PATH" "$@"
   fi
 fi
 '''
@@ -24909,7 +25050,7 @@ export CLAUDE_CONFIG_DIR="{profile_sh}"
 ENV_FILE="{profile_sh}/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-SETTINGS_PATH="{profile_sh}/config.json"
+{binary_block}SETTINGS_PATH="{profile_sh}/config.json"
 
 # MCP configuration for profile-scoped servers
 MCP_CONFIG_PATH="{profile_sh}/mcp.json"
@@ -24922,7 +25063,7 @@ fi
 echo -e "\\033[0;32mStarting Claude Code with {command_name} configuration...\\033[0m"
 
 # Pass any additional arguments to Claude
-claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_PATH" "$@"
+"$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_PATH" "$@"
 '''
             launcher_path.write_text(launcher_content)
             launcher_path.chmod(0o755)
