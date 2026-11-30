@@ -168,6 +168,7 @@ Quick-reference table of all configuration keys. Each key links to its detailed 
 | [`command-names`](#command-names)                     | `list[str]`            | No       | `[]`    | Command names and aliases                                  |
 | [`base-url`](#base-url)                               | `str`                  | No       | `None`  | Base URL for relative resource paths                       |
 | [`claude-code-version`](#claude-code-version)         | `str`                  | No       | `None`  | Specific Claude Code version or `"latest"`                 |
+| [`claude-code-binary`](#claude-code-binary)           | `str`                  | No       | `None`  | `machine` binary or the profile's own release (`profile`)  |
 | [`install-nodejs`](#install-nodejs)                   | `bool`                 | No       | `None`  | Install Node.js LTS; keep it on its line's newest release  |
 | [`link-dirs`](#link-dirs)                             | `list[str]`            | No       | `None`  | Profile entries taken through a link from another profile  |
 | [`link-from`](#link-from)                             | `str`                  | No       | `base`  | The profile the linked entries come from                   |
@@ -488,17 +489,34 @@ See [Selective Merge (merge-keys)](#selective-merge-merge-keys) for details.
 
 #### `claude-code-version`
 
-Specific Claude Code version to install.
+The Claude Code release to install. [`claude-code-binary`](#claude-code-binary) decides what it pins: with `machine` (the default), the machine binary the bullets below describe; with `profile`, the isolated profile's own release.
 
 - **Type:** `str | None`
 - **Default:** `None`
-- **Special value:** `"latest"` (case-insensitive) installs the latest available version (same as the default behavior) -- except while another installed profile pins a version (or a profile manifest cannot be read), when the installed Claude Code is kept at its version (see [Several Profiles on One Machine](#several-profiles-on-one-machine))
-- **Validation:** Must be `"latest"` or valid semver (`X.Y.Z` with optional pre-release and build metadata)
+- **Special value:** `"latest"` (case-insensitive) installs the latest available version (same as the default behavior) -- except while another installed profile pins a version (or a profile manifest cannot be read), when the installed Claude Code is kept at its version (see [Several Profiles on One Machine](#several-profiles-on-one-machine)). With `claude-code-binary: profile`, `"latest"` (or no value) means the release the release channel's `latest` pointer names, and the setup reads the pointer again at every run of the profile.
+- **Validation:** Must be `"latest"` or valid semver (`X.Y.Z` with optional pre-release and build metadata). With `claude-code-binary: profile`, only `"latest"` or an exact release `X.Y.Z` from `2.1.118` on: the setup refuses any other value before it asks the release channel or writes anything, also under `--dry-run`.
 - **Note:** Works with both native (via direct binary download from Google Cloud Storage) and npm installation methods. If the requested version is not found via GCS, the installer falls back to the native installer with the latest version
 - **Auto-update management:** When a specific version is set, update controls are automatically injected into multiple targets so that neither the background auto-updater nor a manual `claude update` or `claude install` moves Claude Code off the pinned version. When `"latest"` is used or the key is absent, the controls are removed -- including `DISABLE_AUTOUPDATER` and `DISABLE_UPDATES` set by hand outside the toolbox -- while controls the YAML declares are preserved, unless another installed profile still pins a version, in which case the machine-global controls stay in force. See [Automatic Auto-Update Management](#automatic-auto-update-management) for details.
 - **IDE extension management:** When a specific version is set, IDE extension auto-install is disabled and the matching extension version is installed into detected VS Code family IDEs. See [Automatic IDE Extension Version Management](#automatic-ide-extension-version-management) for details.
 - **Inheritance:** Standard override (child replaces parent)
 - **Example:** `claude-code-version: "1.0.128"` or `claude-code-version: "latest"`
+
+#### `claude-code-binary`
+
+Which Claude Code an isolated profile runs: the machine binary in `~/.local/bin`, or a release of its own.
+
+- **Type:** `str | None`
+- **Default:** `None`, which runs the machine binary
+- **Values:** `machine` runs the machine binary, as a configuration without the key does. `profile` gives the profile its own release at `<profile>/bin/claude` (`claude.exe` on Windows): the release `claude-code-version` names, or the release channel's latest release when `claude-code-version` is `"latest"` or absent.
+- **Validation:** The setup stops with an error on any other value. With `profile`, it also stops before it asks the release channel or writes anything, under `--dry-run` too, when:
+  - the run installs the base profile, which has no launcher to start a release of its own: add `--command-names` (or `command-names`), or set `claude-code-binary: machine`
+  - `claude-code-version` is neither `"latest"` nor an exact release `X.Y.Z`, the only shape the release channel names
+  - `claude-code-version` names a release older than `2.1.118`, the first release that honors `DISABLE_UPDATES`, which keeps the profile's release from updating itself
+  - `user-settings.env` sets `DISABLE_UPDATES` or `DISABLE_AUTOUPDATER` to a value that switches the control off (`"0"`, `"false"`; a null deletes the entry and passes): remove the entry, or set `claude-code-binary: machine`
+- **Release resolution:** Before the installation summary, the setup runs the profile's binary with `--version` to learn which release it holds, then asks the release channel only what the run needs: the `latest` pointer for `"latest"`, and the manifest of a release the profile does not hold yet. When the setup cannot read the latest release, a profile that holds a release keeps it and the setup prints a warning; for a profile that holds none, the setup stops before the summary. For an exact release the profile does not hold, the setup stops the same way when the channel does not list the release or cannot be read. A profile that links content from another profile asks the channel nothing, and neither does a run with `--skip-install`.
+- **Summary:** The installation summary and `--dry-run` name the release, its download size (or `installed`) and its path, for example `Claude Code: 2.1.332 for this profile only (claude-code-binary: profile; latest resolves to 2.1.332; download 403.1 MB) -> /home/you/.claude/canary/bin/claude`, followed by `Machine Claude Code binary: left unchanged`.
+- **Inheritance:** Standard override (child replaces parent). A profile that links content from another profile applies that profile's configuration, this key included.
+- **Example:** `claude-code-binary: profile` with `claude-code-version: "latest"`
 
 #### `install-nodejs`
 

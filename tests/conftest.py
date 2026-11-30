@@ -1,5 +1,6 @@
 """Pytest configuration and shared fixtures for all tests."""
 
+import http.client
 import importlib
 import json
 import os
@@ -7,6 +8,8 @@ import shutil
 import ssl
 import sys
 import tempfile
+import urllib.request
+from collections.abc import Callable
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -43,6 +46,12 @@ def empty_mcp_stats() -> dict[str, int]:
         'unchanged_count': 0,
         'strict_hidden_count': 0,
     }
+
+
+# What the release channel answers in unit tests (_mock_profile_release_resolution):
+# the release the latest pointer names, and the size of every release
+UNIT_TEST_LATEST_RELEASE = '2.1.900'
+UNIT_TEST_RELEASE_SIZE = 400_000_000
 
 
 @pytest.fixture(autouse=True)
@@ -762,6 +771,72 @@ def _mock_node_upgrade_planning(request: pytest.FixtureRequest, monkeypatch: pyt
                 'install', reason='not found', installs=('the stubbed installer of the unit tests',),
             ),
         )
+
+
+@pytest.fixture(autouse=True)
+def _mock_profile_release_resolution(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make main()-flow unit tests resolve a fixed Claude Code release, asking no channel and running no binary.
+
+    A run whose configuration says claude-code-binary: profile reads the
+    release channel before the summary (the latest pointer and the manifest
+    of the release it downloads) and probes the release the profile already
+    holds by running its binary. The replacements make the latest pointer
+    name UNIT_TEST_LATEST_RELEASE, give every release UNIT_TEST_RELEASE_SIZE
+    and find no installed release, so a unit test neither reaches the network
+    nor runs a file under the real ~/.claude. Both module objects are patched
+    (see _mock_npm_shadowing_check). E2E tests read a FakeReleaseChannel and
+    probe stub releases instead. Tests of the readers and the probe call the
+    references they capture at import time.
+    """
+    if 'e2e' in request.path.parts:
+        return
+    for module_name in ('setup_environment', 'scripts.setup_environment'):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        monkeypatch.setattr(module, 'read_latest_release', lambda _fetch: UNIT_TEST_LATEST_RELEASE)
+        monkeypatch.setattr(
+            module, 'read_release_manifest',
+            lambda version, _platform_path, _fetch, _module=module: _module.ProfileRelease(
+                version, UNIT_TEST_RELEASE_SIZE, '0' * 64,
+            ),
+        )
+        monkeypatch.setattr(module, 'probe_profile_release', lambda _binary: None)
+
+
+@pytest.fixture(autouse=True)
+def _guard_release_bucket(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail a unit test that sends a request to the Claude Code release bucket.
+
+    _mock_profile_release_resolution keeps main()-flow unit tests off the
+    release channel; this guard catches every other way a unit test could
+    reach the bucket, such as a reader captured at import time called with
+    the real fetcher. Every HTTP request of the setup goes through _urlopen,
+    which the guard wraps: a URL below the bucket fails the test, any other
+    request goes through. Both module objects are patched (see
+    _mock_npm_shadowing_check). E2E tests point the setup at a
+    FakeReleaseChannel instead.
+    """
+    if 'e2e' in request.path.parts:
+        return
+    for module_name in ('setup_environment', 'scripts.setup_environment'):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+
+        def _guarded(
+            target: str | urllib.request.Request, *, timeout: float | None, context: ssl.SSLContext | None,
+            _real: Callable[..., http.client.HTTPResponse] = module._urlopen,
+            _bucket: str = module.CLAUDE_RELEASES_BASE_URL,
+        ) -> http.client.HTTPResponse:
+            url = target if isinstance(target, str) else target.full_url
+            if url.startswith(_bucket):
+                pytest.fail(f'a unit test reached the Claude Code release bucket: {url}')
+            return _real(target, timeout=timeout, context=context)
+
+        monkeypatch.setattr(module, '_urlopen', _guarded)
 
 
 @pytest.fixture(autouse=True)

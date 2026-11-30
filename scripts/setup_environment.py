@@ -142,6 +142,7 @@ KNOWN_CONFIG_KEYS: frozenset[str] = frozenset({
     'command-names',
     'base-url',
     'claude-code-version',
+    'claude-code-binary',
     'install-nodejs',
     'link-dirs',
     'link-from',
@@ -502,12 +503,10 @@ STATUS_LINE_YAML_KEYS: frozenset[str] = frozenset({
 })
 
 
-# Platform-specific imports with proper type checking support
-if sys.platform == 'win32':
+# winreg exists only on Windows; type checkers on the other platforms read its
+# stub, so they still understand the winreg calls of the Windows branches
+if sys.platform == 'win32' or TYPE_CHECKING:
     import winreg
-elif TYPE_CHECKING:
-    # This allows type checkers on non-Windows platforms to understand winreg types
-    import winreg  # noqa: F401
 
 
 # Helper function to detect if we're running in pytest
@@ -1249,6 +1248,12 @@ class InstallationPlan:
     keep_installed_claude: bool = False
     claude_install_reason: str | None = None
     claude_install_warning: str | None = None
+    # Whether the run installs a profile that runs a Claude Code release of
+    # its own (claude-code-binary: profile) and links no content, which
+    # leaves the machine binary alone, and the release that profile holds
+    # once Step 1 has run; None for every other run and under --skip-install
+    runs_own_release: bool = False
+    profile_release: 'ProfileReleasePlan | None' = None
     os_env_variables: dict[str, Any] | None = None
     user_settings: dict[str, Any] | None = None
     global_config: dict[str, Any] | None = None
@@ -1796,6 +1801,8 @@ CLAUDE_RELEASES_BASE_URL = (
     'https://storage.googleapis.com/claude-code-dist-'
     '86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases'
 )
+# How the release bucket names a release (2.1.332)
+EXACT_RELEASE_VERSION_PATTERN = re.compile(r'\d+\.\d+\.\d+')
 
 
 def _get_gcs_platform_path() -> tuple[str, str] | None:
@@ -5526,9 +5533,25 @@ def _installed_claude_version() -> str | None:
     claude_path = find_command('claude')
     if claude_path is None:
         return None
+    return _claude_version_of(claude_path)
+
+
+def _claude_version_of(executable: str) -> str | None:
+    """Report the release a Claude Code executable prints for --version.
+
+    The run writes nothing. An executable that cannot start on this machine
+    (corrupt file or architecture mismatch), times out after 30 seconds,
+    exits with a failure code, or prints no version reports None.
+
+    Args:
+        executable: The executable to run.
+
+    Returns:
+        The release (``X.Y.Z``), or None.
+    """
     try:
         result = subprocess.run(
-            [claude_path, '--version'],
+            [executable, '--version'],
             capture_output=True,
             encoding='utf-8',
             errors='replace',
@@ -5538,8 +5561,8 @@ def _installed_claude_version() -> str | None:
         return None
     if result.returncode != 0:
         return None
-    match = re.search(r'(\d+\.\d+\.\d+)', result.stdout or '')
-    return match.group(1) if match else None
+    match = EXACT_RELEASE_VERSION_PATTERN.search(result.stdout or '')
+    return match.group(0) if match else None
 
 
 class _ClaudeInstallDecision(NamedTuple):
@@ -7644,6 +7667,395 @@ def _urlopen(
     else:
         response = urlopen(request, timeout=timeout, context=context)
     return cast(http.client.HTTPResponse, response)
+
+
+# claude-code-binary: which Claude Code an isolated profile runs. Without the
+# key, or with machine, the profile runs the machine binary
+# (~/.local/bin/claude[.exe]); with profile it runs a release of its own from
+# PROFILE_RELEASE_DIR inside its directory, the release claude-code-version
+# names (latest when absent)
+CLAUDE_CODE_BINARY_KEY = 'claude-code-binary'
+CLAUDE_CODE_BINARY_PROFILE = 'profile'
+CLAUDE_CODE_BINARY_VALUES = ('machine', CLAUDE_CODE_BINARY_PROFILE)
+PROFILE_RELEASE_DIR = 'bin'
+# The first Claude Code release that honors DISABLE_UPDATES, the control that
+# keeps a profile's own release from replacing itself through `claude update`
+# or `claude install`
+PROFILE_RELEASE_MIN_VERSION = '2.1.118'
+# Seconds one read of the release channel (a pointer or a manifest) may take
+RELEASE_CHANNEL_TIMEOUT_SECONDS = 30
+
+
+def claude_code_binary_errors(config: dict[str, Any]) -> list[str]:
+    """Validate the claude-code-binary value of a resolved configuration.
+
+    The runtime twin of the EnvironmentConfig field: machine, profile and no
+    value are accepted and anything else is refused, so a misspelled value
+    never installs as the machine binary.
+
+    Args:
+        config: The resolved configuration.
+
+    Returns:
+        The error; empty when the value is accepted.
+    """
+    value = config.get(CLAUDE_CODE_BINARY_KEY)
+    if value is None or (isinstance(value, str) and value in CLAUDE_CODE_BINARY_VALUES):
+        return []
+    return [f'claude-code-binary must be machine or profile, got {value!r}']
+
+
+def runs_profile_release(config: dict[str, Any]) -> bool:
+    """Report whether a resolved configuration gives its profile a Claude Code release of its own.
+
+    Args:
+        config: The resolved configuration.
+
+    Returns:
+        True for claude-code-binary: profile.
+    """
+    return config.get(CLAUDE_CODE_BINARY_KEY) == CLAUDE_CODE_BINARY_PROFILE
+
+
+def _release_number(version: str) -> tuple[int, ...]:
+    """Return a release X.Y.Z as integers, so releases compare in release order."""
+    return tuple(int(part) for part in version.split('.'))
+
+
+def _switched_off_update_controls(user_settings: object) -> list[str]:
+    """Name each update control user-settings.env sets to a value that switches it off.
+
+    The settings of the session's own config.json reach the process
+    environment over the launcher's exports, so such a value would let the
+    profile's release update itself. A null deletes the entry instead and
+    leaves the launcher's export in force.
+
+    Args:
+        user_settings: The configuration's user-settings, of any shape.
+
+    Returns:
+        One refusal per control switched off.
+    """
+    if not isinstance(user_settings, dict):
+        return []
+    env = cast(dict[str, Any], user_settings).get('env')
+    if not isinstance(env, dict):
+        return []
+    env_values = cast(dict[str, Any], env)
+    return [
+        (
+            f'user-settings.env.{key} is {str(env_values[key])!r}, which switches the control off, while '
+            "claude-code-binary: profile needs it on so the profile's own release never updates itself; "
+            'remove the entry, or set claude-code-binary: machine'
+        )
+        for key, _value in AUTO_UPDATE_ENV_CONTROLS
+        if env_values.get(key) is not None and not _env_control_enabled(env_values[key])
+    ]
+
+
+def profile_release_refusals(config: dict[str, Any], *, isolated: bool) -> list[str]:
+    """Name every reason the run cannot install a profile that runs its own Claude Code release.
+
+    Only the launcher of an isolated profile starts a release of its own.
+    The release channel names releases X.Y.Z, and a release older than
+    PROFILE_RELEASE_MIN_VERSION cannot keep itself from updating. The checks
+    read the resolved configuration before user-settings is validated, so
+    they accept a user-settings of any shape.
+
+    Args:
+        config: The resolved configuration.
+        isolated: Whether the run installs an isolated profile.
+
+    Returns:
+        One refusal per reason, each naming its remedy; empty outside
+        claude-code-binary: profile.
+    """
+    if not runs_profile_release(config):
+        return []
+    refusals: list[str] = []
+    if not isolated:
+        refusals.append(
+            "claude-code-binary: profile needs an isolated profile, whose launcher starts the profile's own "
+            'Claude Code release, and this run installs the base profile; add --command-names NAME (or '
+            'command-names to the configuration), or set claude-code-binary: machine',
+        )
+    requested = normalized_claude_code_version(config.get('claude-code-version'))
+    if requested is not None and not EXACT_RELEASE_VERSION_PATTERN.fullmatch(requested):
+        refusals.append(
+            f"claude-code-version '{requested}' is not a release claude-code-binary: profile can install; "
+            'use latest or an exact release X.Y.Z, such as 2.1.332',
+        )
+    elif requested is not None and _release_number(requested) < _release_number(PROFILE_RELEASE_MIN_VERSION):
+        refusals.append(
+            f'claude-code-version {requested} is older than {PROFILE_RELEASE_MIN_VERSION}, the first Claude Code '
+            "release that honors DISABLE_UPDATES, which keeps a profile's own release from updating itself; "
+            f'use {PROFILE_RELEASE_MIN_VERSION} or a later release, latest, or claude-code-binary: machine',
+        )
+    refusals.extend(_switched_off_update_controls(config.get('user-settings')))
+    return refusals
+
+
+class ReleaseChannelError(Exception):
+    """The release channel could not answer a question about a Claude Code release.
+
+    Attributes:
+        missing: Whether the channel answered that the release, or its build
+            for this platform, does not exist.
+    """
+
+    def __init__(self, reason: str, *, missing: bool = False) -> None:
+        """Initialize the error.
+
+        Args:
+            reason: What failed, for the user.
+            missing: Whether the release, or its build, does not exist.
+        """
+        super().__init__(reason)
+        self.missing = missing
+
+
+class ProfileRelease(NamedTuple):
+    """A Claude Code release as the release channel's manifest describes it for one platform.
+
+    Attributes:
+        version: The release (``X.Y.Z``).
+        size: The size of the platform's binary in bytes.
+        sha256: The sha256 checksum of the platform's binary.
+    """
+
+    version: str
+    size: int
+    sha256: str
+
+
+def release_channel_fetcher(opener: CertificateFallbackOpener) -> Callable[[str], bytes]:
+    """Return a reader of paths below the release bucket (CLAUDE_RELEASES_BASE_URL).
+
+    Every read goes through one opener, so a certificate that fails
+    verification is reported once for the run.
+
+    Args:
+        opener: The opener every read uses.
+
+    Returns:
+        A function that returns the body of a path such as ``latest`` or
+        ``2.1.332/manifest.json``, and raises ReleaseChannelError when the
+        path cannot be read (with ``missing`` set for HTTP 404).
+    """
+
+    def fetch(path: str) -> bytes:
+        url = f'{CLAUDE_RELEASES_BASE_URL}/{path}'
+        try:
+            with opener.open(url, timeout=RELEASE_CHANNEL_TIMEOUT_SECONDS) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            raise ReleaseChannelError(f'{url}: HTTP {exc.code}', missing=exc.code == 404) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise ReleaseChannelError(f'{url}: {exc}') from exc
+
+    return fetch
+
+
+def read_latest_release(fetch: Callable[[str], bytes]) -> str:
+    """Return the release the release channel's latest pointer names.
+
+    Args:
+        fetch: Reads a path below the release bucket (release_channel_fetcher()).
+
+    Returns:
+        The release (``X.Y.Z``).
+
+    Raises:
+        ReleaseChannelError: The pointer could not be read, or names no release.
+    """
+    raw = fetch('latest')
+    try:
+        text = raw.decode('ascii').strip()
+    except UnicodeDecodeError as exc:
+        raise ReleaseChannelError(f'the latest pointer is not text: {exc}') from exc
+    if not EXACT_RELEASE_VERSION_PATTERN.fullmatch(text):
+        raise ReleaseChannelError(f'the latest pointer names no release: {text!r}')
+    return text
+
+
+def read_release_manifest(version: str, platform_path: str, fetch: Callable[[str], bytes]) -> ProfileRelease:
+    """Return what the manifest of a release says about its binary for one platform.
+
+    Args:
+        version: The release (``X.Y.Z``).
+        platform_path: The manifest's platform key (_get_gcs_platform_path()).
+        fetch: Reads a path below the release bucket (release_channel_fetcher()).
+
+    Returns:
+        The release with the size and checksum of the platform's binary.
+
+    Raises:
+        ReleaseChannelError: The manifest could not be read or does not
+            describe the binary; ``missing`` is set when the release, or its
+            build for the platform, does not exist.
+    """
+    raw = fetch(f'{version}/manifest.json')
+    try:
+        manifest: object = json.loads(raw)
+    except ValueError as exc:
+        raise ReleaseChannelError(f'the manifest of Claude Code {version} is not JSON: {exc}') from exc
+    platforms = cast(dict[str, Any], manifest).get('platforms') if isinstance(manifest, dict) else None
+    if not isinstance(platforms, dict):
+        raise ReleaseChannelError(f'the manifest of Claude Code {version} lists no platforms')
+    entry: object = cast(dict[str, Any], platforms).get(platform_path)
+    if entry is None:
+        raise ReleaseChannelError(f'Claude Code {version} has no build for {platform_path}', missing=True)
+    try:
+        fields = cast(dict[str, Any], entry)
+        return ProfileRelease(version, int(fields['size']), str(fields['checksum']))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ReleaseChannelError(
+            f'the manifest of Claude Code {version} has no size and checksum for {platform_path}: {exc!r}',
+        ) from exc
+
+
+def profile_release_binary(profile_dir: Path) -> Path:
+    """Return the file a profile that runs its own Claude Code release runs it from.
+
+    Args:
+        profile_dir: The profile directory.
+
+    Returns:
+        ``<profile>/bin/claude.exe`` on Windows, ``<profile>/bin/claude`` elsewhere.
+    """
+    return profile_dir / PROFILE_RELEASE_DIR / ('claude.exe' if sys.platform == 'win32' else 'claude')
+
+
+def probe_profile_release(binary: Path) -> str | None:
+    """Report the release a profile's own binary holds, by running it with --version.
+
+    Args:
+        binary: The profile's binary (profile_release_binary()).
+
+    Returns:
+        The release, or None when the file is missing or does not run as a
+        Claude Code release.
+    """
+    return _claude_version_of(str(binary)) if binary.is_file() else None
+
+
+def format_release_size(size: int) -> str:
+    """Render a download size in decimal units, as the installation summary names it.
+
+    Args:
+        size: The size in bytes.
+
+    Returns:
+        The size with one decimal in GB, MB or kB, or in bytes below 1 kB.
+    """
+    for unit, scale in (('GB', 1_000_000_000), ('MB', 1_000_000), ('kB', 1_000)):
+        if size >= scale:
+            return f'{size / scale:.1f} {unit}'
+    return f'{size} bytes'
+
+
+class ProfileReleaseError(Exception):
+    """The run cannot settle the release a profile that runs its own release is to hold."""
+
+
+@dataclass(frozen=True)
+class ProfileReleasePlan:
+    """The Claude Code release a profile that runs its own release holds once Step 1 has run.
+
+    Attributes:
+        binary: The file the profile runs the release from.
+        version: The release the profile runs after Step 1.
+        latest: Whether the configuration asks for the latest release.
+        installed: The release the binary reported before the run; None
+            when there is none.
+        download: The channel's entry of the release Step 1 downloads; None
+            when the profile already holds the release.
+        warning: Why the profile keeps its installed release instead of the
+            latest one; None otherwise.
+    """
+
+    binary: Path
+    version: str
+    latest: bool
+    installed: str | None
+    download: ProfileRelease | None
+    warning: str | None = None
+
+    def summary_line(self) -> str:
+        """Render the installation summary row of the release.
+
+        Returns:
+            The row, without its bullet.
+        """
+        details = ['claude-code-binary: profile']
+        if self.latest and self.warning is None:
+            details.append(f'latest resolves to {self.version}')
+        details.append('installed' if self.download is None else f'download {format_release_size(self.download.size)}')
+        if self.warning is not None:
+            details.append('latest could not be read')
+        return f'Claude Code: {self.version} for this profile only ({"; ".join(details)}) -> {self.binary}'
+
+
+def plan_profile_release(
+    requested: str | None,
+    binary: Path,
+    *,
+    profile_name: str,
+    platform_path: str,
+    fetch: Callable[[str], bytes],
+) -> ProfileReleasePlan:
+    """Settle the release a profile that runs its own Claude Code release holds after Step 1.
+
+    The release the profile already holds is probed first, and the release
+    channel is asked only what the run needs: the latest pointer for the
+    latest release, and the manifest of a release Step 1 downloads. A latest
+    release the channel cannot name leaves the profile on the release it
+    holds, with a warning.
+
+    Args:
+        requested: The release claude-code-version names (``X.Y.Z``), or None
+            for the latest release.
+        binary: The profile's binary (profile_release_binary()).
+        profile_name: The profile's name, for the messages.
+        platform_path: The manifest's platform key (_get_gcs_platform_path()).
+        fetch: Reads a path below the release bucket (release_channel_fetcher()).
+
+    Returns:
+        The plan.
+
+    Raises:
+        ProfileReleaseError: The latest release cannot be read and the
+            profile holds none, or the requested release is not in the
+            channel or cannot be read from it.
+    """
+    installed = probe_profile_release(binary)
+    if requested is None:
+        try:
+            version = read_latest_release(fetch)
+            download = None if version == installed else read_release_manifest(version, platform_path, fetch)
+        except ReleaseChannelError as exc:
+            reason = f'The latest Claude Code release could not be read ({exc})'
+            if installed is None:
+                raise ProfileReleaseError(
+                    f'{reason}: profile "{profile_name}" has no release installed to keep',
+                ) from exc
+            return ProfileReleasePlan(
+                binary, installed, latest=True, installed=installed, download=None,
+                warning=f'{reason}; profile "{profile_name}" keeps its installed release {installed}',
+            )
+        return ProfileReleasePlan(binary, version, latest=True, installed=installed, download=download)
+    if requested == installed:
+        return ProfileReleasePlan(binary, requested, latest=False, installed=installed, download=None)
+    try:
+        download = read_release_manifest(requested, platform_path, fetch)
+    except ReleaseChannelError as exc:
+        if exc.missing:
+            raise ProfileReleaseError(
+                f'Claude Code {requested} is not in the release channel ({exc}); name a published release in '
+                'claude-code-version',
+            ) from exc
+        raise ProfileReleaseError(f'Claude Code {requested} could not be read from the release channel ({exc})') from exc
+    return ProfileReleasePlan(binary, requested, latest=False, installed=installed, download=download)
 
 
 class FileValidator:
@@ -10582,14 +10994,20 @@ def display_installation_summary(
         _print('  * Claude Code: skip (--skip-install)')
     elif source_work is not None:
         _print(f'  * Claude Code: skip (left to source profile "{source_work.source}")')
+    elif plan.profile_release is not None:
+        _print(f'  * {plan.profile_release.summary_line()}')
+        if plan.profile_release.warning is not None:
+            _print(f'    {Colors.YELLOW}Warning: {plan.profile_release.warning}{Colors.NC}')
     elif plan.keep_installed_claude:
         _print(f'  * Claude Code: keep the installed version {plan.claude_code_version} ({plan.claude_install_reason})')
     else:
         version_str = plan.claude_code_version or 'latest'
         reason_str = f' ({plan.claude_install_reason})' if plan.claude_install_reason else ''
         _print(f'  * Claude Code: install (version: {version_str}){reason_str}')
-    if not plan.skip_install and source_work is None and plan.claude_install_warning:
+    if not plan.skip_install and source_work is None and plan.profile_release is None and plan.claude_install_warning:
         _print(f'    {Colors.YELLOW}Warning: {plan.claude_install_warning}{Colors.NC}')
+    if plan.runs_own_release:
+        _print('  * Machine Claude Code binary: left unchanged')
     # An isolated run lists its pin among the machine-wide writes below
     if plan.pin_effect and not plan.command_names:
         _print(f'  * {plan.pin_effect}')
@@ -28155,6 +28573,20 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             primary_command_name, config.get('user-settings'),
         )
 
+        # A claude-code-binary the run cannot honor is refused here, before
+        # any prompt, request or write: a value other than machine or
+        # profile, and a profile that is to run its own release on a base
+        # run, with a version the release channel does not name, a release
+        # that cannot keep itself from updating, or an update control
+        # user-settings.env switches off
+        release_refusals = claude_code_binary_errors(config) or profile_release_refusals(
+            config, isolated=bool(primary_command_name),
+        )
+        if release_refusals:
+            for err in release_refusals:
+                error(err)
+            sys.exit(1)
+
         # An isolated run keeps every path that names the base config home
         # inside its own profile. The rerooter is built as soon as the
         # target directory is known, because the leftovers below compare the
@@ -28405,6 +28837,31 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             manifest=target_manifest,
             scheduled_run=args.scheduled_run,
         )
+
+        # The release of a profile that runs its own Claude Code release,
+        # settled once before the elevation gate and the summary: a probe of
+        # the release the profile holds, then the latest pointer and the
+        # manifest of a release Step 1 downloads. A profile that links
+        # content runs its source's release, and --skip-install downloads
+        # nothing, so neither asks the release channel
+        owns_profile_release = runs_profile_release(config) and dependent_of is None
+        profile_release: ProfileReleasePlan | None = None
+        if owns_profile_release and not args.skip_install:
+            gcs_platform = _get_gcs_platform_path()
+            if gcs_platform is None:
+                error('This machine has no Claude Code release build to install; set claude-code-binary: machine')
+                sys.exit(1)
+            try:
+                profile_release = plan_profile_release(
+                    normalized_claude_code_version(config.get('claude-code-version')),
+                    profile_release_binary(target_config_dir),
+                    profile_name=profile_name,
+                    platform_path=gcs_platform[0],
+                    fetch=release_channel_fetcher(CertificateFallbackOpener()),
+                )
+            except ProfileReleaseError as exc:
+                error(str(exc))
+                sys.exit(1)
 
         # What Step 5 does with the one Node.js of the machine, decided once
         # before the elevation gate (an upgrade of the machine-wide Windows
@@ -28705,6 +29162,8 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         plan.claude_install_reason = claude_install_decision.reason
         if claude_install_decision.note_is_warning:
             plan.claude_install_warning = claude_install_decision.note
+        plan.runs_own_release = owns_profile_release
+        plan.profile_release = profile_release
         plan.rerooted_paths = rerooted_paths
         plan.scheduled_update = scheduled_update_plan
         plan.last_scheduled_run = last_scheduled_run_line(scheduler_platform, scheduled_update_plan.name)

@@ -198,15 +198,25 @@ class TestSudoFallbackHelpersIdentity:
         self._assert_function_bodies_identical('needs_sudo_for_npm')
 
 
-def _module_constant(source: str, name: str) -> object:
-    """Return the literal value a module-level assignment gives ``name``."""
+def _module_assignment_value(source: str, name: str) -> ast.expr:
+    """Return the expression a module-level assignment gives ``name``."""
     for node in ast.parse(source).body:
         if isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id == name for target in node.targets
         ):
-            return ast.literal_eval(node.value)
+            return node.value
     msg = f'Module constant {name!r} not found'
     raise ValueError(msg)
+
+
+def _module_constant(source: str, name: str) -> object:
+    """Return the literal value a module-level assignment gives ``name``."""
+    return ast.literal_eval(_module_assignment_value(source, name))
+
+
+def _module_assignment(source: str, name: str) -> str:
+    """Return the expression a module-level assignment gives ``name``, as normalized source text."""
+    return ast.unparse(_module_assignment_value(source, name))
 
 
 class TestReleaseInstallHelpersIdentity:
@@ -226,6 +236,15 @@ class TestReleaseInstallHelpersIdentity:
         assert ic_value == se_value, (
             f'CLAUDE_RELEASES_BASE_URL diverged: install_claude={ic_value!r} vs setup_environment={se_value!r}'
         )
+
+    def test_exact_release_version_pattern_identical(self) -> None:
+        ic_value = _module_assignment(_read_source(INSTALL_CLAUDE), 'EXACT_RELEASE_VERSION_PATTERN')
+        se_value = _module_assignment(_read_source(SETUP_ENVIRONMENT), 'EXACT_RELEASE_VERSION_PATTERN')
+
+        assert ic_value == se_value, (
+            f'EXACT_RELEASE_VERSION_PATTERN diverged: install_claude={ic_value} vs setup_environment={se_value}'
+        )
+        assert ic_value == "re.compile('\\\\d+\\\\.\\\\d+\\\\.\\\\d+')"
 
 
 class TestShellConfigFilesIdentity:
