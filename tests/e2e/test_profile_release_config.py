@@ -327,6 +327,23 @@ class TestRefusals:
         assert "claude-code-binary must be machine or profile, got 'Profile'" in output
 
     @pytest.mark.parametrize('mode', [DRY, ['--yes']], ids=['dry-run', 'run'])
+    def test_machine_without_a_release_build(
+        self, e2e_isolated_home: dict[str, Path], channel: FakeReleaseChannel, configs: Path,
+        capsys: pytest.CaptureFixture[str], no_elevation: list[str], monkeypatch: pytest.MonkeyPatch,
+        mode: list[str],
+    ) -> None:
+        """A machine whose architecture the release channel builds nothing for cannot hold a release of its own."""
+        monkeypatch.setattr(setup_environment, '_get_gcs_platform_path', lambda: None)
+        cfg = write_config(configs, 'own.yaml', _profile_config('2.1.900'))
+
+        output = self._assert_refused(
+            [str(cfg), *mode], home=e2e_isolated_home['home'], channel=channel, reached=no_elevation, capsys=capsys,
+        )
+
+        assert 'This machine has no Claude Code release build to install' in output
+        assert 'claude-code-binary: machine' in output
+
+    @pytest.mark.parametrize('mode', [DRY, ['--yes']], ids=['dry-run', 'run'])
     def test_base_run(
         self, e2e_isolated_home: dict[str, Path], channel: FakeReleaseChannel, configs: Path,
         capsys: pytest.CaptureFixture[str], no_elevation: list[str], mode: list[str],
