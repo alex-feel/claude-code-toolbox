@@ -3,7 +3,9 @@
 This module provides comprehensive fixtures for E2E testing of setup_environment.py.
 Every fixture uses function scope for complete test isolation, except
 stub_releases, a session-wide builder of stub Claude Code releases whose
-programs every test may run.
+programs every test may run, and second_release, a real Claude Code release
+other than the machine's, downloaded once per session for the real-binary
+tests.
 """
 
 import shutil
@@ -18,6 +20,7 @@ import pytest
 import yaml
 
 from scripts import setup_environment
+from tests.e2e import linked_entries_support
 from tests.e2e.fake_scheduler import REGISTRY_VARIABLE
 from tests.e2e.fake_scheduler import FakeScheduler
 from tests.e2e.fake_scheduler import fake_platform
@@ -31,7 +34,9 @@ from tests.e2e.node_upgrade_support import RECORD_VARIABLE as NODE_RECORD_VARIAB
 from tests.e2e.node_upgrade_support import NodeCommandRecorder
 from tests.e2e.node_upgrade_support import replacements as node_upgrade_replacements
 from tests.e2e.release_channel_support import FakeReleaseChannel
+from tests.e2e.release_channel_support import RealRelease
 from tests.e2e.release_channel_support import StubReleases
+from tests.e2e.release_channel_support import install_second_release
 from tests.e2e.user_environment_fake import ENVIRONMENT_VARIABLE as USER_ENVIRONMENT_VARIABLE
 from tests.e2e.user_environment_fake import FakeUserEnvironment
 from tests.e2e.user_environment_fake import replacements as user_environment_replacements
@@ -572,3 +577,18 @@ def release_channel() -> Iterator[FakeReleaseChannel]:
         yield channel
     finally:
         channel.stop()
+
+
+@pytest.fixture(scope='session')
+def second_release(tmp_path_factory: pytest.TempPathFactory) -> RealRelease:
+    """Install a real Claude Code release other than the machine's, once for the whole session.
+
+    The installer downloads it from the release bucket in target mode, verified
+    against the bucket's manifest, into a session temporary directory; tests
+    serve it from a FakeReleaseChannel or copy it, and never change it.
+
+    Returns:
+        The release; requesting it needs the machine's claude binary.
+    """
+    assert linked_entries_support.CLAUDE_CMD is not None, 'the second release is chosen against the machine binary'
+    return install_second_release(tmp_path_factory.mktemp('second-release'), linked_entries_support.CLAUDE_CMD)

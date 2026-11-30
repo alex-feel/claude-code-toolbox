@@ -1425,6 +1425,7 @@ class TestMainFunction:
         assert 'usage: install_claude.py' in out
         assert 'CLAUDE_CODE_TOOLBOX_INSTALL_METHOD' in out
         assert 'CLAUDE_CODE_TOOLBOX_VERSION' in out
+        assert 'CLAUDE_CODE_TOOLBOX_INSTALL_DIR' in out
 
     @patch('platform.system', return_value='Windows')
     @patch('install_claude.ensure_git_bash_windows', return_value='C:\\Git\\bash.exe')
@@ -2538,8 +2539,8 @@ class TestWindowsFileLockHandling:
         old_file = local_bin / 'claude.exe.old'
         old_file.write_text('old content')
 
-        with patch('sys.platform', 'win32'), patch('pathlib.Path.home', return_value=tmp_path):
-            _real_cleanup_old_claude_files()
+        with patch('sys.platform', 'win32'):
+            _real_cleanup_old_claude_files(local_bin)
 
         assert not old_file.exists()
 
@@ -2552,8 +2553,8 @@ class TestWindowsFileLockHandling:
         old_1.write_text('old 1')
         old_2.write_text('old 2')
 
-        with patch('sys.platform', 'win32'), patch('pathlib.Path.home', return_value=tmp_path):
-            _real_cleanup_old_claude_files()
+        with patch('sys.platform', 'win32'):
+            _real_cleanup_old_claude_files(local_bin)
 
         assert not old_1.exists()
         assert not old_2.exists()
@@ -2575,11 +2576,10 @@ class TestWindowsFileLockHandling:
 
         with (
             patch('sys.platform', 'win32'),
-            patch('pathlib.Path.home', return_value=tmp_path),
             patch.object(Path, 'unlink', mock_unlink),
         ):
             # Should not raise
-            _real_cleanup_old_claude_files()
+            _real_cleanup_old_claude_files(local_bin)
 
         # File should still exist
         assert old_file.exists()
@@ -2591,19 +2591,17 @@ class TestWindowsFileLockHandling:
         old_file = local_bin / 'claude.exe.old'
         old_file.write_text('content')
 
-        with patch('sys.platform', 'linux'), patch('pathlib.Path.home', return_value=tmp_path):
-            _real_cleanup_old_claude_files()
+        with patch('sys.platform', 'linux'):
+            _real_cleanup_old_claude_files(local_bin)
 
         # File should still exist (no cleanup on non-Windows)
         assert old_file.exists()
 
     def test_cleanup_old_claude_files_directory_not_exists(self, tmp_path: Path) -> None:
         """Test cleanup handles missing .local/bin directory gracefully."""
-        # No .local/bin directory created
-
-        with patch('sys.platform', 'win32'), patch('pathlib.Path.home', return_value=tmp_path):
+        with patch('sys.platform', 'win32'):
             # Should not raise
-            _real_cleanup_old_claude_files()
+            _real_cleanup_old_claude_files(tmp_path / '.local' / 'bin')
 
     @patch('sys.platform', 'win32')
     @patch('install_claude._handle_windows_file_lock')
@@ -2680,8 +2678,8 @@ class TestWindowsFileLockHandling:
 
             install_claude.install_claude_native_windows(version='latest')
 
-            # Verify cleanup was called
-            mock_cleanup.assert_called_once()
+            # Verify cleanup was called on the native install directory
+            mock_cleanup.assert_called_once_with(install_claude.get_real_user_home() / '.local' / 'bin')
             # Verify installer was called after cleanup
             mock_installer.assert_called_once_with(version='latest')
 

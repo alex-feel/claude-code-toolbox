@@ -198,6 +198,36 @@ class TestSudoFallbackHelpersIdentity:
         self._assert_function_bodies_identical('needs_sudo_for_npm')
 
 
+def _module_constant(source: str, name: str) -> object:
+    """Return the literal value a module-level assignment gives ``name``."""
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == name for target in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    msg = f'Module constant {name!r} not found'
+    raise ValueError(msg)
+
+
+class TestReleaseInstallHelpersIdentity:
+    """Enforce that the release-bucket and running-binary helpers are identical in both scripts."""
+
+    @pytest.mark.parametrize(
+        'func_name',
+        ['_get_gcs_platform_path', '_cleanup_old_file_before_rename', '_get_unique_old_path', '_rename_running_file_aside'],
+    )
+    def test_function_bodies_identical(self, func_name: str) -> None:
+        TestSudoFallbackHelpersIdentity._assert_function_bodies_identical(func_name)
+
+    def test_releases_base_url_identical(self) -> None:
+        ic_value = _module_constant(_read_source(INSTALL_CLAUDE), 'CLAUDE_RELEASES_BASE_URL')
+        se_value = _module_constant(_read_source(SETUP_ENVIRONMENT), 'CLAUDE_RELEASES_BASE_URL')
+
+        assert ic_value == se_value, (
+            f'CLAUDE_RELEASES_BASE_URL diverged: install_claude={ic_value!r} vs setup_environment={se_value!r}'
+        )
+
+
 class TestShellConfigFilesIdentity:
     """Enforce that shell config file lists are identical in both scripts."""
 

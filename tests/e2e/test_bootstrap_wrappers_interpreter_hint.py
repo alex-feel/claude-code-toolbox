@@ -18,10 +18,8 @@ documented one-liner.
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
-import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -34,6 +32,7 @@ from tests.e2e.bootstrap_wrapper_support import UNIX_WRAPPERS
 from tests.e2e.bootstrap_wrapper_support import WINDOWS_INSTALL_WRAPPER
 from tests.e2e.bootstrap_wrapper_support import WINDOWS_SETUP_WRAPPER
 from tests.e2e.bootstrap_wrapper_support import run_unix_wrapper
+from tests.e2e.bootstrap_wrapper_support import run_windows_wrapper
 from tests.e2e.bootstrap_wrapper_support import unix_install_wrapper
 from tests.e2e.bootstrap_wrapper_support import unix_setup_wrapper
 
@@ -158,13 +157,6 @@ exec "$E2E_PYTHON" "$E2E_UV_RECORDER" "$@"
 '''
 
 WINDOWS_UV_SHIM = '@"%E2E_PYTHON%" "%E2E_UV_RECORDER%" %*\r\n'
-
-WINDOWS_DOWNLOAD_STAND_IN = '''\
-function Invoke-WebRequest {
-    param($Uri, $OutFile, [switch]$UseBasicParsing)
-    Set-Content -LiteralPath $OutFile -Value ''
-}
-'''
 
 # (exit code of uv run, its stderr, exit code of uv python find)
 SCRIPT_FAILS = (1, SCRIPT_FAILED, 0)
@@ -296,34 +288,12 @@ def _run_windows(
     Returns:
         The wrapper's exit code and its plain output.
     """
-    fake_bin = tmp_path / 'fake-bin'
-    fake_bin.mkdir()
-    (fake_bin / 'uv.cmd').write_bytes(WINDOWS_UV_SHIM.encode('ascii'))
-    home = tmp_path / 'home'
-    home.mkdir()
-    env = {**os.environ, **_recorder_environment(tmp_path, answers)}
-    env['PATH'] = f'{fake_bin}{os.pathsep}{os.environ["PATH"]}'
-    env['USERPROFILE'] = str(home)
-    for variable in [name for name in env if name.startswith('CLAUDE_CODE_TOOLBOX_')]:
-        del env[variable]
+    extra_env = _recorder_environment(tmp_path, answers)
     if one_liner:
-        env.update(kind.one_liner_environment)
-        invocation = f"iex (Get-Content -LiteralPath '{kind.windows_wrapper}' -Raw)"
-    else:
-        quoted_arguments = ''.join(f" '{argument}'" for argument in kind.arguments)
-        invocation = f"& '{kind.windows_wrapper}'{quoted_arguments}"
-    command = f'{WINDOWS_DOWNLOAD_STAND_IN}\n{invocation}\nexit $LASTEXITCODE'
-    # PowerShell writes its module analysis cache relative to the working
-    # directory when the profile directories it expects are absent, so the
-    # process runs inside the test's temporary directory
-    result = subprocess.run(
-        [shell, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
-        env=env,
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
+        extra_env.update(kind.one_liner_environment)
+    result = run_windows_wrapper(
+        tmp_path, kind.windows_wrapper, list(kind.arguments), extra_env,
+        shell=shell, uv_stand_in=WINDOWS_UV_SHIM, one_liner=one_liner,
     )
     return result.returncode, _plain(result.stdout + result.stderr)
 
