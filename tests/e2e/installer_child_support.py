@@ -127,6 +127,10 @@ class InstallerSandbox:
             'PYTHONPATH': str(REPO_ROOT),
             RECORD_VARIABLE: str(self.record),
         })
+        if sys.platform != 'win32':
+            # The ~/.local/bin PATH step creates the profile of the login shell
+            # SHELL names, so a run without the variable would write nothing
+            env.setdefault('SHELL', '/bin/bash')
         if release_url is not None:
             env[RELEASE_URL_VARIABLE] = release_url
         env.update(variables)
