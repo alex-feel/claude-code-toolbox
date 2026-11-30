@@ -108,7 +108,7 @@ The installer first prepares the machine as a regular install does: on Windows i
 
 This mode never installs or changes `~/.local/bin/claude`, never records an installation method in `~/.claude.json`, and never uses npm, winget or the official installer. A failed download or verification leaves the directory's binary as it was, and the installer exits 1.
 
-It keeps a second release beside the one on your PATH, for example to compare two releases while tracking down a regression; run the release from its directory (`~/claude-releases/2.1.326/claude`).
+It keeps a second release beside the one on your PATH, for example to compare two releases while tracking down a regression; run the release from its directory (`~/claude-releases/2.1.326/claude`). The environment setup installs the release of a profile with [`claude-code-binary: profile`](environment-configuration-guide.md#claude-code-binary) the same way, into the profile's `bin` directory.
 
 **Linux/macOS example:**
 

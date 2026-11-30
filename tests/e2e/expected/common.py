@@ -63,6 +63,7 @@ EXPECTED_JSON_KEYS: Final[dict[str, list[str]]] = {
         'name',
         'version',
         'claude_code_version',
+        'claude_code_binary',
         'config_source',
         'config_source_url',
         'config_source_type',

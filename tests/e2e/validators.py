@@ -1768,6 +1768,42 @@ def _link_record_errors(link: object, yaml_values: object, config: dict[str, Any
     return errors
 
 
+def _release_record_errors(record: object, runs_own_release: bool, requested: str) -> list[str]:
+    """Check the claude_code_binary record of a manifest against the configuration.
+
+    Args:
+        record: The manifest's claude_code_binary value.
+        runs_own_release: Whether the configuration says claude-code-binary: profile.
+        requested: The release the configuration asks for: an exact release or 'latest'.
+
+    Returns:
+        List of error strings (empty if the record fits).
+    """
+    if not runs_own_release:
+        return [] if record is None else [f'Manifest claude_code_binary: expected None, got {record!r}']
+    if not isinstance(record, dict):
+        return [f'Manifest claude_code_binary: expected a record, got {record!r}']
+    fields = cast(dict[str, object], record)
+    if sorted(fields) != sorted(('version', 'requested', 'path', 'owner', 'identity')):
+        return [f'Manifest claude_code_binary: unexpected fields {sorted(fields)}']
+    errors = [
+        f'Manifest claude_code_binary.{name}: expected non-empty text, got {value!r}'
+        for name, value in fields.items()
+        if not isinstance(value, str) or not value
+    ]
+    if errors:
+        return errors
+    if not re.fullmatch(r'\d+\.\d+\.\d+', str(fields['version'])):
+        errors.append(f"Manifest claude_code_binary.version: expected a release X.Y.Z, got {fields['version']!r}")
+    if fields['requested'] != requested:
+        errors.append(f"Manifest claude_code_binary.requested: expected {requested!r}, got {fields['requested']!r}")
+    release_file = Path(str(fields['path']))
+    in_bin = release_file.parent.name == 'bin' and release_file.name in ('claude', 'claude.exe')
+    if not release_file.is_absolute() or not in_bin:
+        errors.append(f'Manifest claude_code_binary.path: expected an absolute .../bin/claude[.exe], got {release_file}')
+    return errors
+
+
 def validate_manifest(path: Path, config: dict[str, Any]) -> list[str]:
     """Validate manifest.json structure and content.
 
@@ -1839,15 +1875,20 @@ def validate_manifest(path: Path, config: dict[str, Any]) -> list[str]:
         )
 
     # Claude Code version pin check: the manifest records the NORMALIZED pin,
-    # so 'latest' and an absent key both land as None.
+    # so 'latest' and an absent key both land as None. A profile that runs a
+    # release of its own pins no machine binary: its release is the
+    # claude_code_binary record instead.
     raw_pin = config.get('claude-code-version')
     pin_str = str(raw_pin).strip() if raw_pin is not None else ''
-    expected_pin = None if not pin_str or pin_str.lower() == 'latest' else pin_str
+    requested = None if not pin_str or pin_str.lower() == 'latest' else pin_str
+    runs_own_release = config.get('claude-code-binary') == 'profile'
+    expected_pin = None if runs_own_release else requested
     if data['claude_code_version'] != expected_pin:
         errors.append(
             f'Manifest claude_code_version: expected {expected_pin!r}, '
             f"got {data['claude_code_version']!r}",
         )
+    errors.extend(_release_record_errors(data['claude_code_binary'], runs_own_release, requested or 'latest'))
 
     # config_source_type validation
     valid_types = {'url', 'local', 'repo'}

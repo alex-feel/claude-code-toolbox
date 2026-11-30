@@ -31,6 +31,11 @@ INSTALL_DIR_VARIABLE = 'CLAUDE_CODE_TOOLBOX_INSTALL_DIR'
 VERSION_VARIABLE = 'CLAUDE_CODE_TOOLBOX_VERSION'
 INSTALL_METHOD_VARIABLE = 'CLAUDE_CODE_TOOLBOX_INSTALL_METHOD'
 
+# A release channel address nothing listens on: a test that names no
+# FakeReleaseChannel makes every release request fail instead of reaching the
+# release bucket
+UNREACHABLE_RELEASE_URL = 'http://127.0.0.1:9'
+
 # Seconds an installer child may run: a real release is a few hundred
 # megabytes, downloaded or served locally, then hashed and probed
 INSTALLER_TIMEOUT_SECONDS = 600
@@ -156,7 +161,7 @@ class InstallerSandbox:
         Returns:
             The finished run with the calls it recorded.
         """
-        recorded_before = len(_read_records(self.record))
+        recorded_before = len(read_records(self.record))
         command = [sys.executable, str(INSTALLER_CHILD)]
         if via_cli:
             command.append(VIA_CLI_ARGUMENT)
@@ -174,11 +179,20 @@ class InstallerSandbox:
         return InstallerRun(
             returncode=result.returncode,
             output=result.stdout + result.stderr,
-            records=_read_records(self.record)[recorded_before:],
+            records=read_records(self.record)[recorded_before:],
         )
 
 
-def _read_records(record: Path) -> list[dict[str, Any]]:
+def read_records(record: Path) -> list[dict[str, Any]]:
+    """Return every call the installer children recorded into ``record``, oldest first.
+
+    Args:
+        record: The file RECORD_VARIABLE named.
+
+    Returns:
+        One dict per recorded call; a ``start`` record opens each child's
+        calls. Empty when no child recorded into the file.
+    """
     if not record.is_file():
         return []
     return [json.loads(line) for line in record.read_text(encoding='utf-8').splitlines() if line]

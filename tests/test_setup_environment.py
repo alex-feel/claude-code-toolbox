@@ -16,6 +16,7 @@ import urllib.error
 import zipfile
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -5470,7 +5471,7 @@ class TestWriteManifest:
 
         data = json.loads((tmp_path / 'manifest.json').read_text(encoding='utf-8'))
         assert set(data) == {
-            'name', 'version', 'claude_code_version', 'config_source',
+            'name', 'version', 'claude_code_version', 'claude_code_binary', 'config_source',
             'config_source_url', 'config_source_type', 'config_identity', 'config_digest',
             'installed_at', 'command_names', 'components', 'link', 'origins', 'yaml_values',
             'machine_wide_destinations', 'os_env_written', 'settings_written',
@@ -5480,6 +5481,7 @@ class TestWriteManifest:
         assert data['auto_update'] is None
         assert data['version'] == '1.2.0'
         assert data['claude_code_version'] == '2.1.85'
+        assert data['claude_code_binary'] is None
         assert data['command_names'] == command_names
         assert data['config_identity'] == setup_environment.config_identity_of('test.yaml')
         assert data['config_digest'] is None
@@ -5605,7 +5607,7 @@ class TestInstallClaude:
 
         assert result is True
         mock_request.assert_not_called()
-        mock_run.assert_called_once_with([sys.executable, str(installer)], capture_output=False)
+        mock_run.assert_called_once_with([sys.executable, str(installer)], capture_output=False, env=ANY)
 
     @patch('platform.system', return_value='Darwin')
     @patch('pathlib.Path.is_file', return_value=False)

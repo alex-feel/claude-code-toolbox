@@ -8,6 +8,7 @@ other than the machine's, downloaded once per session for the real-binary
 tests.
 """
 
+import os
 import shutil
 import sys
 from collections.abc import Generator
@@ -24,10 +25,15 @@ from tests.e2e import linked_entries_support
 from tests.e2e.fake_scheduler import REGISTRY_VARIABLE
 from tests.e2e.fake_scheduler import FakeScheduler
 from tests.e2e.fake_scheduler import fake_platform
+from tests.e2e.fixtures.installer_child import RECORD_VARIABLE as INSTALLER_RECORD_VARIABLE
+from tests.e2e.fixtures.installer_child import RELEASE_URL_VARIABLE
 from tests.e2e.hook_sync_recorder import FAILING_VARIABLE
 from tests.e2e.hook_sync_recorder import INTERPRETER_MISSING_VARIABLE
 from tests.e2e.hook_sync_recorder import RECORDER_VARIABLE
 from tests.e2e.hook_sync_recorder import HookSyncRecorder
+from tests.e2e.installer_child_support import INSTALLER_CHILD
+from tests.e2e.installer_child_support import REPO_ROOT
+from tests.e2e.installer_child_support import UNREACHABLE_RELEASE_URL
 from tests.e2e.node_upgrade_support import ALL_VARIABLES as NODE_UPGRADE_VARIABLES
 from tests.e2e.node_upgrade_support import CONFINEMENT_VARIABLE as NODE_CONFINEMENT_VARIABLE
 from tests.e2e.node_upgrade_support import RECORD_VARIABLE as NODE_RECORD_VARIABLE
@@ -96,6 +102,37 @@ def fake_scheduler(
     _install_fake_scheduler(fake, monkeypatch)
     monkeypatch.setenv(REGISTRY_VARIABLE, str(registry))
     return fake
+
+
+@pytest.fixture(autouse=True)
+def installer_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Run every Claude Code installer a setup run starts as the confined installer child.
+
+    Step 1 runs the installer as a child process. In every E2E test that
+    child is tests/e2e/fixtures/installer_child.py, which keeps the installer
+    inside the isolated home and records its machine-wide steps (Git Bash,
+    the PowerShell policy and the user PATH entry on Windows, and the
+    installation of the machine's binary) into the file this fixture names,
+    which child runs of the setup inherit. The setup and the installer read
+    releases from an address nothing listens on, so no run reaches the
+    release bucket; setup_release_channel points both at a FakeReleaseChannel.
+
+    Returns:
+        The record file the installer children append to.
+    """
+    record = tmp_path / 'installer-record.jsonl'
+    command = [sys.executable, str(INSTALLER_CHILD)]
+    for module in _setup_modules():
+        monkeypatch.setattr(module, 'installer_command', lambda: list(command))
+        monkeypatch.setattr(module, 'CLAUDE_RELEASES_BASE_URL', UNREACHABLE_RELEASE_URL)
+    monkeypatch.setenv(INSTALLER_RECORD_VARIABLE, str(record))
+    monkeypatch.setenv(RELEASE_URL_VARIABLE, UNREACHABLE_RELEASE_URL)
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join(filter(None, [str(REPO_ROOT), os.environ.get('PYTHONPATH')])))
+    if sys.platform != 'win32' and not os.environ.get('SHELL'):
+        # The ~/.local/bin PATH step of the installer writes the profile of
+        # the shell SHELL names, and writes nothing without one
+        monkeypatch.setenv('SHELL', '/bin/bash')
+    return record
 
 
 @pytest.fixture(autouse=True)
@@ -577,6 +614,19 @@ def release_channel() -> Iterator[FakeReleaseChannel]:
         yield channel
     finally:
         channel.stop()
+
+
+@pytest.fixture
+def setup_release_channel(release_channel: FakeReleaseChannel, monkeypatch: pytest.MonkeyPatch) -> FakeReleaseChannel:
+    """The fake release channel, read by the setup run and by every installer child it starts.
+
+    Returns:
+        The channel; a test adds its releases and moves its pointers.
+    """
+    for module in _setup_modules():
+        monkeypatch.setattr(module, 'CLAUDE_RELEASES_BASE_URL', release_channel.url)
+    monkeypatch.setenv(RELEASE_URL_VARIABLE, release_channel.url)
+    return release_channel
 
 
 @pytest.fixture(scope='session')

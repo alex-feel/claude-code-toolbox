@@ -15,6 +15,7 @@ import tempfile
 import urllib.error
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -886,7 +887,7 @@ class TestInstallClaudeLocalCopy:
             result = setup_environment.install_claude()
 
         assert result is True
-        mock_run.assert_called_once_with([sys.executable, self.SIBLING], capture_output=False)
+        mock_run.assert_called_once_with([sys.executable, self.SIBLING], capture_output=False, env=ANY)
 
     @pytest.mark.parametrize(
         ('keep_installed', 'expected_line', 'absent_line'),
@@ -917,8 +918,8 @@ class TestInstallClaudeLocalCopy:
         out = capsys.readouterr().out
         assert expected_line in out
         assert absent_line not in out
-        assert os.environ['CLAUDE_CODE_TOOLBOX_VERSION'] == '2.1.80'
-        monkeypatch.delenv('CLAUDE_CODE_TOOLBOX_VERSION', raising=False)
+        assert mock_run.call_args[1]['env']['CLAUDE_CODE_TOOLBOX_VERSION'] == '2.1.80'
+        assert 'CLAUDE_CODE_TOOLBOX_VERSION' not in os.environ
 
     @pytest.mark.parametrize('system', ['Linux', 'Darwin', 'Windows'])
     @patch('setup_environment.run_command')

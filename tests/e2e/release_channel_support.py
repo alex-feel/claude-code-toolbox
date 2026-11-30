@@ -17,7 +17,8 @@ network and without real binaries:
 - FakeReleaseChannel serves the bucket's layout from 127.0.0.1: the
   ``latest`` and ``stable`` pointers, ``{version}/manifest.json`` and
   ``{version}/{platform}/{binary}``, from stub releases or from release
-  files on disk, and records every request.
+  files on disk, and records every request; an unavailable channel answers
+  every request with HTTP 503.
 - install_second_release() installs a real release other than the
   machine's -- the bucket's ``stable`` pointer first, else the first of
   SECOND_RELEASE_CANDIDATES that differs -- through the installer's target
@@ -292,6 +293,9 @@ class _ChannelHandler(BaseHTTPRequestHandler):
 
     def _serve(self, *, send_body: bool) -> None:
         self.channel.requests.append(ChannelRequest(self.command, self.path))
+        if self.channel.unavailable:
+            self._send(503, 'text/plain', b'service unavailable', send_body=send_body)
+            return
         found = self.channel.resolve(self.path.split('?', 1)[0])
         if found is None:
             self._send(404, 'text/plain', b'not found', send_body=send_body)
@@ -323,6 +327,8 @@ class FakeReleaseChannel:
     Attributes:
         latest: The version the ``latest`` pointer names, or None for a 404.
         stable: The version the ``stable`` pointer names, or None for a 404.
+        unavailable: Whether every request is answered with HTTP 503, as
+            a channel that cannot be read answers.
         requests: Every request received, in order.
     """
 
@@ -331,6 +337,7 @@ class FakeReleaseChannel:
         self.platform_path, self.binary_name = _platform()
         self.latest: str | None = None
         self.stable: str | None = None
+        self.unavailable = False
         self.requests: list[ChannelRequest] = []
         self._releases: dict[str, _Release] = {}
 

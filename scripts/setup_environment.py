@@ -1249,11 +1249,14 @@ class InstallationPlan:
     claude_install_reason: str | None = None
     claude_install_warning: str | None = None
     # Whether the run installs a profile that runs a Claude Code release of
-    # its own (claude-code-binary: profile) and links no content, which
-    # leaves the machine binary alone, and the release that profile holds
-    # once Step 1 has run; None for every other run and under --skip-install
+    # its own (claude-code-binary: profile), which leaves the machine binary
+    # alone; the release a profile that owns its release holds once Step 1
+    # has run (None for every other run and under --skip-install); and the
+    # summary row of a profile that links its content and runs its source's
+    # release (None for every other run)
     runs_own_release: bool = False
     profile_release: 'ProfileReleasePlan | None' = None
+    source_release_line: str | None = None
     os_env_variables: dict[str, Any] | None = None
     user_settings: dict[str, Any] | None = None
     global_config: dict[str, Any] | None = None
@@ -7981,6 +7984,11 @@ class ProfileReleasePlan:
     download: ProfileRelease | None
     warning: str | None = None
 
+    @property
+    def installs(self) -> bool:
+        """Whether Step 1 downloads the release: the profile does not hold it yet."""
+        return self.version != self.installed
+
     def summary_line(self) -> str:
         """Render the installation summary row of the release.
 
@@ -8056,6 +8064,285 @@ def plan_profile_release(
             ) from exc
         raise ProfileReleaseError(f'Claude Code {requested} could not be read from the release channel ({exc})') from exc
     return ProfileReleasePlan(binary, requested, latest=False, installed=installed, download=download)
+
+
+# The manifest field that records the Claude Code release a profile runs, and
+# the fields of its record; null for a profile that runs the machine's binary
+PROFILE_RELEASE_RECORD_KEY = 'claude_code_binary'
+PROFILE_RELEASE_RECORD_FIELDS = ('version', 'requested', 'path', 'owner', 'identity')
+LATEST_RELEASE_REQUEST = 'latest'
+
+
+class ProfileReleaseRecord(NamedTuple):
+    """The Claude Code release a profile runs, as its manifest records it.
+
+    Attributes:
+        version: The release the file holds (``X.Y.Z``).
+        requested: What claude-code-version asks for: ``latest`` or an
+            exact release.
+        path: The release file.
+        owner: The profile whose run installs the file: the profile itself,
+            or the source of a profile that links its content.
+        identity: The file's stat identity (entry_identity()) when the run
+            recorded it.
+    """
+
+    version: str
+    requested: str
+    path: Path
+    owner: str
+    identity: str
+
+    def manifest_record(self) -> dict[str, str]:
+        """Render the record the manifest's claude_code_binary field holds.
+
+        Returns:
+            The record, its path as text.
+        """
+        return {
+            'version': self.version, 'requested': self.requested, 'path': str(self.path), 'owner': self.owner,
+            'identity': self.identity,
+        }
+
+
+def profile_release_record(manifest: dict[str, Any] | None) -> ProfileReleaseRecord | None:
+    """Read the Claude Code release a profile manifest records its profile runs.
+
+    Args:
+        manifest: The profile's manifest, or None when it has none.
+
+    Returns:
+        The record, or None when the manifest records none (a profile that
+        runs the machine's binary).
+
+    Raises:
+        ValueError: The record has another shape than the one this setup
+            writes.
+    """
+    value = (manifest or {}).get(PROFILE_RELEASE_RECORD_KEY)
+    if value is None:
+        return None
+    if not isinstance(value, dict) or sorted(cast(dict[str, Any], value)) != sorted(PROFILE_RELEASE_RECORD_FIELDS):
+        raise ValueError(f'{PROFILE_RELEASE_RECORD_KEY} is not a record of {", ".join(PROFILE_RELEASE_RECORD_FIELDS)}')
+    fields = cast(dict[str, object], value)
+    texts = [fields[name] for name in PROFILE_RELEASE_RECORD_FIELDS]
+    if not all(isinstance(text, str) and text for text in texts):
+        raise ValueError(f'{PROFILE_RELEASE_RECORD_KEY} holds a field that is not text')
+    version, requested, path, owner, identity = (str(text) for text in texts)
+    if not EXACT_RELEASE_VERSION_PATTERN.fullmatch(version):
+        raise ValueError(f'{PROFILE_RELEASE_RECORD_KEY}.version names no release: {version!r}')
+    if requested != LATEST_RELEASE_REQUEST and not EXACT_RELEASE_VERSION_PATTERN.fullmatch(requested):
+        raise ValueError(f'{PROFILE_RELEASE_RECORD_KEY}.requested names no release: {requested!r}')
+    if not Path(path).is_absolute():
+        raise ValueError(f'{PROFILE_RELEASE_RECORD_KEY}.path is not absolute: {path!r}')
+    return ProfileReleaseRecord(version, requested, Path(path), owner, identity)
+
+
+def release_record_of(version: str, requested: str, path: Path, owner: str) -> ProfileReleaseRecord:
+    """Record the release file a profile runs, with the identity it has now.
+
+    Args:
+        version: The release the file holds.
+        requested: What claude-code-version asks for.
+        path: The release file.
+        owner: The profile whose run installs the file.
+
+    Returns:
+        The record.
+
+    Raises:
+        ProfileReleaseError: Nothing is at path.
+    """
+    identity = entry_identity(path)
+    if identity is None:
+        raise ProfileReleaseError(
+            f'Claude Code for profile "{owner}" is missing ({path}); run the setup with --profile {owner}',
+        )
+    return ProfileReleaseRecord(version, requested, path, owner, identity)
+
+
+def install_profile_release(
+    plan: ProfileReleasePlan, *, profile_name: str, requested: str,
+) -> tuple[ProfileReleaseRecord, str | None]:
+    """Run Step 1 of a profile that owns its Claude Code release.
+
+    The installer runs in target mode on every run: it prepares the machine
+    and installs the planned release into the profile's bin directory,
+    downloading it only when the file does not hold it yet. When it fails
+    while the file still runs a release, the profile keeps running that
+    release and the run goes on.
+
+    Args:
+        plan: The release the profile is to hold (plan_profile_release()).
+        profile_name: The profile's name.
+        requested: What claude-code-version asks for.
+
+    Returns:
+        The record of the release the profile runs after the step, and the
+        failure the run goes on past (None when the installer succeeded).
+
+    Raises:
+        ProfileReleaseError: The installer failed and the profile holds no
+            release that runs.
+    """
+    if install_claude(plan.version, install_dir=plan.binary.parent):
+        return release_record_of(plan.version, requested, plan.binary, profile_name), None
+    held = probe_profile_release(plan.binary)
+    if held is None:
+        raise ProfileReleaseError(f'Claude Code {plan.version} could not be installed for profile "{profile_name}"')
+    warning(f'Profile "{profile_name}" keeps running Claude Code {held}')
+    failure = (
+        f'Claude Code release {plan.version} for this profile could not be installed; '
+        f'profile "{profile_name}" keeps running {held}'
+        if plan.installs else f'The Claude Code installer failed for profile "{profile_name}", which keeps running {held}'
+    )
+    return release_record_of(held, requested, plan.binary, profile_name), failure
+
+
+def check_profile_release(binary: Path, *, profile_name: str, requested: str) -> ProfileReleaseRecord:
+    """Run Step 1 of a --skip-install run of a profile that owns its release: check the file it runs.
+
+    Args:
+        binary: The profile's release file.
+        profile_name: The profile's name.
+        requested: What claude-code-version asks for.
+
+    Returns:
+        The record of the release the file holds.
+
+    Raises:
+        ProfileReleaseError: The file is missing or does not run.
+    """
+    version = probe_profile_release(binary)
+    if version is None:
+        raise ProfileReleaseError(
+            f'Claude Code for profile "{profile_name}" is missing or does not run ({binary}); install it by running '
+            f'the setup with --profile {profile_name} and without --skip-install',
+        )
+    return release_record_of(version, requested, binary, profile_name)
+
+
+def source_release_record(source: 'LinkSource', *, profile_name: str) -> ProfileReleaseRecord:
+    """Return the Claude Code release a profile that links its content from source runs: the source's own.
+
+    Args:
+        source: The source profile, with its manifest.
+        profile_name: The name of the profile that links from it.
+
+    Returns:
+        The release the source's manifest records.
+
+    Raises:
+        ProfileReleaseError: The source's manifest records no release, or
+            records it in a shape this setup cannot read.
+    """
+    runs = f'Profile "{profile_name}" runs the Claude Code release of profile "{source.name}"'
+    remedy = f're-run the source first: --profile {source.name}'
+    try:
+        record = profile_release_record(source.manifest)
+    except ValueError as exc:
+        raise ProfileReleaseError(
+            f'{runs}, whose manifest records it in a form this setup cannot read ({exc}); {remedy}',
+        ) from exc
+    if record is None:
+        raise ProfileReleaseError(f'{runs}, whose manifest records no Claude Code release of its own; {remedy}')
+    return record
+
+
+def source_release_line(source_name: str, record: ProfileReleaseRecord | None, default_path: Path) -> str:
+    """Render the installation summary row of a profile that runs its source's release.
+
+    Args:
+        source_name: The source profile.
+        record: The release the source's manifest records, or None while the
+            refresh of the source this run starts is still to come.
+        default_path: The source's release file, named while its record is
+            still to come.
+
+    Returns:
+        The row, without its bullet.
+    """
+    if record is None:
+        return (
+            f'Claude Code: the release of profile "{source_name}" once its refresh has run '
+            f'(claude-code-binary: profile) -> {default_path}'
+        )
+    return (
+        f'Claude Code: {record.version}, the release of profile "{source_name}" (claude-code-binary: profile) '
+        f'-> {record.path}'
+    )
+
+
+def profile_release_status(record: ProfileReleaseRecord, *, profile_name: str, skipped: bool) -> str:
+    """Render what Step 1 did for a profile that runs a release of its own, for the completion summary.
+
+    Args:
+        record: The release the profile runs after Step 1.
+        profile_name: The profile's name.
+        skipped: Whether --skip-install kept the installer from running.
+
+    Returns:
+        The status after ``Claude Code installation: ``.
+    """
+    if record.owner != profile_name:
+        return f'Not needed (this profile runs Claude Code {record.version} of profile "{record.owner}": {record.path})'
+    if skipped:
+        return f'Skipped (this profile runs Claude Code {record.version}: {record.path})'
+    return f'Completed (Claude Code {record.version} for this profile only: {record.path})'
+
+
+def run_profile_release_step(
+    *,
+    profile_name: str,
+    requested: str,
+    binary: Path,
+    plan: ProfileReleasePlan | None,
+    source: 'LinkSource | None',
+) -> tuple[ProfileReleaseRecord, str | None]:
+    """Run Step 1 of a profile that runs a Claude Code release of its own.
+
+    A profile that links its content runs its source's release: the step
+    reads the source's manifest as it is now, after any refresh of the
+    source this run started, and checks that the file it records is there.
+    A profile that owns its release checks its file under --skip-install
+    and installs the planned release otherwise (install_profile_release()).
+
+    Args:
+        profile_name: The profile's name.
+        requested: What claude-code-version asks for: an exact release or
+            ``latest``.
+        binary: The profile's own release file (profile_release_binary()).
+        plan: The release a profile that owns its release is to hold, or
+            None under --skip-install and for a profile that links content.
+        source: The source of a profile that links its content, or None for
+            a profile that owns its release.
+
+    Returns:
+        The record of the release the profile runs, and the failure the run
+        goes on past (None when there is none).
+
+    Raises:
+        ProfileReleaseError: The profile has no release to run.
+    """
+    if source is not None:
+        print(f'{Colors.CYAN}Step 1: Checking the Claude Code release of profile "{source.name}"...{Colors.NC}')
+        try:
+            manifest = read_profile_manifest(source.directory / MANIFEST_FILENAME)
+        except ValueError as exc:
+            raise ProfileReleaseError(
+                f'The manifest of profile "{source.name}" cannot be read ({exc}); re-run the source first: '
+                f'--profile {source.name}',
+            ) from exc
+        recorded = source_release_record(LinkSource(source.name, source.directory, manifest), profile_name=profile_name)
+        record = release_record_of(recorded.version, recorded.requested, recorded.path, recorded.owner)
+    elif plan is None:
+        print(f'{Colors.CYAN}Step 1: Skipping Claude Code installation (skip-install mode){Colors.NC}')
+        record = check_profile_release(binary, profile_name=profile_name, requested=requested)
+    else:
+        print(f'{Colors.CYAN}Step 1: Installing the Claude Code release of this profile...{Colors.NC}')
+        return install_profile_release(plan, profile_name=profile_name, requested=requested)
+    info(f'Profile "{profile_name}" runs Claude Code {record.version} from {record.path}')
+    return record, None
 
 
 class FileValidator:
@@ -10591,6 +10878,7 @@ def collect_machine_wide_writes(
     node_upgrade: 'NodeUpgradePlan | None' = None,
     leftover_destinations: Sequence[str] = (),
     leftover_mcp_servers: Sequence[str] = (),
+    installer_preparation: bool = False,
 ) -> list[str]:
     """Name every write of an isolated run that reaches beyond its profile.
 
@@ -10633,11 +10921,23 @@ def collect_machine_wide_writes(
             Step 23 removes as leftovers of earlier runs (--remove-leftovers).
         leftover_mcp_servers: The project-scope MCP servers Step 23 removes
             as leftovers from the working directory's .mcp.json.
+        installer_preparation: Whether Step 1 runs the installer for a
+            profile's own release, which prepares the machine (Git for
+            Windows, the PowerShell execution policy and the user PATH on
+            Windows, the shell profile elsewhere) and leaves the machine's
+            binary as it is.
 
     Returns:
         One line per machine-wide write, in execution order.
     """
     writes: list[str] = []
+    if installer_preparation:
+        local_bin = get_real_user_home() / '.local' / 'bin'
+        prepared = (
+            f'Git for Windows, the PowerShell execution policy and {local_bin} on the user PATH'
+            if sys.platform == 'win32' else f'{local_bin} on PATH in the shell profile'
+        )
+        writes.append(f"Claude Code installer: {prepared} (the machine's Claude Code binary is left unchanged)")
     if not skip_install:
         version = install_version or 'latest'
         if keep_installed:
@@ -10990,7 +11290,9 @@ def display_installation_summary(
     # Claude Code installation
     _print()
     source_work = plan.source_work
-    if plan.skip_install:
+    if plan.source_release_line is not None:
+        _print(f'  * {plan.source_release_line}')
+    elif plan.skip_install:
         _print('  * Claude Code: skip (--skip-install)')
     elif source_work is not None:
         _print(f'  * Claude Code: skip (left to source profile "{source_work.source}")')
@@ -15037,115 +15339,142 @@ def process_skills(
     return all(results)
 
 
-# Every exception raised inside install_claude() is caught by its own
-# catch-all handler and reported as a False return, so the docstring carries
-# no Raises section; DOC501 cannot see the catch-all.
-def install_claude(version: str | None = None, *, keep_installed: bool = False) -> bool:
-    """Install Claude Code if needed.
+def installer_command() -> list[str] | None:
+    """Return the command that runs the installer shipped beside this file.
+
+    The PyPI wheel ships install_claude.py beside this file, and every
+    bootstrap wrapper stages the two scripts together. The installer runs
+    under the interpreter already running the setup, on every platform,
+    because it needs only the standard library. It is never launched through
+    ``uv run``: under uvx it lives inside uv's cache, and uv refuses to run a
+    script whose directory is inside the cache.
+
+    Returns:
+        ``[sys.executable, <install_claude.py>]``, or None when no installer
+        sits beside this file.
+    """
+    local_installer = Path(__file__).resolve().parent / 'install_claude.py'
+    return [sys.executable, str(local_installer)] if local_installer.is_file() else None
+
+
+# The variables the installer reads: the directory target mode installs one
+# release into, the release, and how the machine's binary is installed
+INSTALL_DIR_VARIABLE = 'CLAUDE_CODE_TOOLBOX_INSTALL_DIR'
+INSTALL_VERSION_VARIABLE = 'CLAUDE_CODE_TOOLBOX_VERSION'
+INSTALL_METHOD_VARIABLE = 'CLAUDE_CODE_TOOLBOX_INSTALL_METHOD'
+
+
+def installer_environment(version: str | None, *, install_dir: Path | None = None) -> dict[str, str]:
+    """Compose the environment of the installer Step 1 starts.
+
+    The installer reads its request from the environment. A profile's own
+    release names the directory and the release, and leaves the install
+    method out, because that method decides how the machine's binary is
+    installed and target mode refuses npm. A run of the machine's binary
+    leaves the directory out, so a value left in the shell never redirects
+    the machine install, names its version when it has one, and otherwise
+    passes an inherited version on. The setup process's own environment
+    stays as it is.
+
+    Args:
+        version: The release to install, or None for the release the
+            installer decides on.
+        install_dir: The directory of a profile's own release, or None for
+            the machine's binary.
+
+    Returns:
+        The environment for the installer process.
+    """
+    env = dict(os.environ)
+    if install_dir is None:
+        env.pop(INSTALL_DIR_VARIABLE, None)
+    else:
+        env[INSTALL_DIR_VARIABLE] = str(install_dir)
+        env.pop(INSTALL_METHOD_VARIABLE, None)
+    if version:
+        env[INSTALL_VERSION_VARIABLE] = version
+    return env
+
+
+def _run_installer(env: dict[str, str]) -> int:
+    """Run the installer beside this file, or else the platform's bootstrap script, with env.
+
+    Args:
+        env: The installer's environment (installer_environment()).
+
+    Returns:
+        The installer's exit code.
+    """
+    local_installer = installer_command()
+    if local_installer is not None:
+        info('Using local installer script')
+        return run_command(local_installer, capture_output=False, env=env).returncode
+    system = platform.system()
+    if system == 'Windows':
+        installer_url = 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1'
+        with tempfile.NamedTemporaryFile(suffix='.ps1', delete=False, mode='w') as tmp:
+            tmp.write(CertificateFallbackOpener().open(installer_url).read().decode('utf-8'))
+            temp_installer = tmp.name
+        try:
+            return run_command(
+                ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', temp_installer],
+                capture_output=False,
+                env=env,
+            ).returncode
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_installer)
+    platform_dir, script = ('macos', 'install-claude-macos.sh') if system == 'Darwin' else ('linux', 'install-claude-linux.sh')
+    installer_url = f'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/{platform_dir}/{script}'
+    return run_command(['bash', '-c', f'curl -fsSL {installer_url} | bash'], capture_output=False, env=env).returncode
+
+
+def install_claude(version: str | None = None, *, keep_installed: bool = False, install_dir: Path | None = None) -> bool:
+    """Run the Claude Code installer: for the machine's binary, or for one profile's own release.
 
     When install_claude.py sits beside this file (the PyPI wheel ships both
     scripts and every bootstrap wrapper stages them together), it runs under
     the interpreter already executing this setup, on every platform: the
     installer needs only the standard library. Without a sibling copy, the
-    platform bootstrap script is downloaded and executed.
+    platform bootstrap script is downloaded and executed. Either way the
+    installer gets the environment installer_environment() composes, and
+    this process's own environment stays as it was.
 
     Args:
         version: Specific Claude Code version to install (e.g., "1.0.128").
                 If None, installs the latest version.
         keep_installed: Whether version is the version already installed,
                 so the installer runs to keep it rather than to change it.
+        install_dir: The directory a profile's own release is installed
+                into (the installer's target mode, which needs version),
+                or None for the machine's binary.
 
     Returns:
         True if installation succeeded, False otherwise.
-    """  # noqa: DOC501
-    if version:
-        if keep_installed:
-            info(f'Running the installer to keep Claude Code version {version}...')
-        else:
-            info(f'Installing Claude Code version {version}...')
-        # Set environment variable for the installer scripts to use
-        os.environ['CLAUDE_CODE_TOOLBOX_VERSION'] = version
+    """
+    if install_dir is not None:
+        info(f'Installing Claude Code {version} into {install_dir}...')
+    elif version and keep_installed:
+        info(f'Running the installer to keep Claude Code version {version}...')
+    elif version:
+        info(f'Installing Claude Code version {version}...')
     else:
         info('Installing Claude Code (latest version)...')
 
-    system = platform.system()
-    temp_installer: str | None = None
-
     try:
-        # The sibling installer runs under this process's own interpreter.
-        # It is never launched through `uv run`: under uvx the sibling lives
-        # inside uv's cache, and uv refuses to run a script whose directory
-        # is inside the cache.
-        local_installer = Path(__file__).resolve().parent / 'install_claude.py'
-        if local_installer.is_file():
-            info('Using local installer script')
-            result = run_command([sys.executable, str(local_installer)], capture_output=False)
-            if result.returncode == 0:
-                success('Claude Code installation complete')
-                return True
-            raise Exception(f'Installation failed with exit code: {result.returncode}')
-
-        # Download the appropriate installer script
-        if system == 'Windows':
-            installer_url = 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1'
-            with tempfile.NamedTemporaryFile(suffix='.ps1', delete=False, mode='w') as tmp:
-                content = CertificateFallbackOpener().open(installer_url).read().decode('utf-8')
-                tmp.write(content)
-                temp_installer = tmp.name
-
-            # Run PowerShell installer
-            result = run_command(
-                [
-                    'powershell',
-                    '-NoProfile',
-                    '-ExecutionPolicy',
-                    'Bypass',
-                    '-File',
-                    temp_installer,
-                ],
-                capture_output=False,
-            )
-
-        elif system == 'Darwin':  # macOS
-            installer_url = (
-                'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/macos/install-claude-macos.sh'
-            )
-            result = run_command(
-                [
-                    'bash',
-                    '-c',
-                    f'curl -fsSL {installer_url} | bash',
-                ],
-                capture_output=False,
-            )
-
-        else:  # Linux
-            installer_url = (
-                'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh'
-            )
-            result = run_command(
-                [
-                    'bash',
-                    '-c',
-                    f'curl -fsSL {installer_url} | bash',
-                ],
-                capture_output=False,
-            )
-
-        # Clean up temp file on Windows
-        if system == 'Windows' and temp_installer:
-            with contextlib.suppress(Exception):
-                os.unlink(temp_installer)
-
-        if result.returncode == 0:
-            success('Claude Code installation complete')
-            return True
-        raise Exception(f'Installation failed with exit code: {result.returncode}')
-
-    except Exception as e:
+        returncode = _run_installer(installer_environment(version, install_dir=install_dir))
+    except (OSError, http.client.HTTPException, ValueError) as e:
         error(f'Failed to install Claude Code: {e}')
-        info('You can retry manually or use --skip-install if Claude Code is already installed')
+        if install_dir is None:
+            info('You can retry manually or use --skip-install if Claude Code is already installed')
         return False
+    if returncode != 0:
+        error(f'Failed to install Claude Code: the installer exited with code {returncode}')
+        if install_dir is None:
+            info('You can retry manually or use --skip-install if Claude Code is already installed')
+        return False
+    success('Claude Code installation complete')
+    return True
 
 
 def verify_nodejs_available() -> str | None:
@@ -23020,6 +23349,7 @@ def write_manifest(
     command_names: list[str],
     claude_code_version: str | None,
     *,
+    claude_code_binary: dict[str, str] | None = None,
     resolved_config: dict[str, Any] | None = None,
     origins: dict[str, str | None] | None = None,
     components: dict[str, str | None] | None = None,
@@ -23066,8 +23396,13 @@ def write_manifest(
         config_source_url: Resolved fetch URL, or None for local sources
         command_names: List of all command names (primary + aliases), empty
             for the base profile
-        claude_code_version: Claude Code version this profile pins, or None
-            when the profile tracks the latest release
+        claude_code_version: Claude Code version this profile pins on the
+            machine's binary, or None when the profile tracks the latest
+            release or runs a release of its own
+        claude_code_binary: The release a profile that runs its own release
+            runs (ProfileReleaseRecord.manifest_record(): the release, the
+            request, the file, the profile that installs it and the file's
+            identity), or None for a profile that runs the machine's binary
         resolved_config: The resolved, component-selected configuration this
             run installed, or None to leave resolved-config.yaml untouched
         origins: Origin per remembered key ('command_names', 'components')
@@ -23120,6 +23455,7 @@ def write_manifest(
         'name': command_name,
         'version': config_version,
         MANIFEST_VERSION_PIN_KEY: claude_code_version,
+        PROFILE_RELEASE_RECORD_KEY: claude_code_binary,
         'config_source': config_source,
         'config_source_url': config_source_url,
         'config_source_type': config_source_type,
@@ -28842,9 +29178,19 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # settled once before the elevation gate and the summary: a probe of
         # the release the profile holds, then the latest pointer and the
         # manifest of a release Step 1 downloads. A profile that links
-        # content runs its source's release, and --skip-install downloads
-        # nothing, so neither asks the release channel
-        owns_profile_release = runs_profile_release(config) and dependent_of is None
+        # content runs its source's release, which the source's manifest
+        # records (read again after a refresh of the source this run starts
+        # first), and --skip-install downloads nothing, so neither asks the
+        # release channel
+        profile_mode = runs_profile_release(config)
+        owns_profile_release = profile_mode and dependent_of is None
+        source_release: ProfileReleaseRecord | None = None
+        if profile_mode and dependent_of is not None and source_refresh is None:
+            try:
+                source_release = source_release_record(dependent_of, profile_name=profile_name)
+            except ProfileReleaseError as exc:
+                error(str(exc))
+                sys.exit(1)
         profile_release: ProfileReleasePlan | None = None
         if owns_profile_release and not args.skip_install:
             gcs_platform = _get_gcs_platform_path()
@@ -28965,8 +29311,9 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             info(_pinned_elsewhere_message(profile_pin_scan))
         # Only an unpinned run that installs next to a pinned profile needs to
         # know what is installed, so the probe does not run a binary on any
-        # other run.
-        claude_install_decision = _decide_claude_install(
+        # other run. A profile that runs a release of its own leaves the
+        # machine's binary as it is, so it decides nothing about it.
+        claude_install_decision = None if profile_mode else _decide_claude_install(
             claude_code_version_normalized,
             profile_pin_scan,
             installed_version=(
@@ -29157,13 +29504,18 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         plan.files_to_download = [
             cast(dict[str, Any], entry) for entry in downloads_to_process if isinstance(entry, dict)
         ]
-        plan.claude_code_version = claude_install_decision.version
-        plan.keep_installed_claude = claude_install_decision.kept
-        plan.claude_install_reason = claude_install_decision.reason
-        if claude_install_decision.note_is_warning:
-            plan.claude_install_warning = claude_install_decision.note
-        plan.runs_own_release = owns_profile_release
+        if claude_install_decision is not None:
+            plan.claude_code_version = claude_install_decision.version
+            plan.keep_installed_claude = claude_install_decision.kept
+            plan.claude_install_reason = claude_install_decision.reason
+            if claude_install_decision.note_is_warning:
+                plan.claude_install_warning = claude_install_decision.note
+        plan.runs_own_release = profile_mode
         plan.profile_release = profile_release
+        if profile_mode and dependent_of is not None:
+            plan.source_release_line = source_release_line(
+                dependent_of.name, source_release, profile_release_binary(dependent_of.directory),
+            )
         plan.rerooted_paths = rerooted_paths
         plan.scheduled_update = scheduled_update_plan
         plan.last_scheduled_run = last_scheduled_run_line(scheduler_platform, scheduled_update_plan.name)
@@ -29179,9 +29531,10 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
 
         # A pin holds or moves the one binary the other installed profiles
         # use, so the summary names them; the installed version is probed
-        # only when the pin has other profiles to affect
+        # only when the pin has other profiles to affect. The release of a
+        # profile that runs its own is no machine pin.
         other_profile_names = [profile.name for profile in installed if profile.name != profile_name]
-        if claude_code_version_normalized is not None:
+        if claude_code_version_normalized is not None and not profile_mode:
             plan.pin_effect = pin_effect_line(
                 claude_code_version_normalized,
                 _installed_claude_version() if other_profile_names and not skip_claude_install else None,
@@ -29197,17 +29550,21 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         pre_consent_profile_dir = target_config_dir if primary_command_name else None
         os_level_env, _ = partition_os_env_variables(os_env_variables or {}, isolated=bool(primary_command_name))
         if primary_command_name:
-            # Step 2 installs the extension only for a pinned run without
-            # --skip-install; detection is read-only, so the summary can name
-            # the IDEs Step 2 will write into
-            step_2_runs = claude_code_version_normalized is not None and not skip_claude_install
+            # Step 2 installs the extension only for a pinned run of the
+            # machine's binary without --skip-install; detection is
+            # read-only, so the summary can name the IDEs Step 2 will write
+            # into. A profile that runs a release of its own writes no
+            # machine binary, installMethod, pin or IDE extension; the
+            # installer it starts only prepares the machine.
+            step_2_runs = claude_code_version_normalized is not None and not skip_claude_install and not profile_mode
             plan.machine_wide_writes = collect_machine_wide_writes(
                 profile_dir=target_config_dir,
                 command_names=command_names or [],
-                skip_install=skip_claude_install,
-                install_version=claude_install_decision.version,
-                keep_installed=claude_install_decision.kept,
-                pinned_version=claude_code_version_normalized,
+                skip_install=skip_claude_install or claude_install_decision is None,
+                install_version=claude_install_decision.version if claude_install_decision is not None else None,
+                keep_installed=claude_install_decision.kept if claude_install_decision is not None else False,
+                pinned_version=None if profile_mode else claude_code_version_normalized,
+                installer_preparation=owns_profile_release and not args.skip_install,
                 ide_clis=[name for name, _ in _detect_vscode_family_ides()] if step_2_runs else [],
                 os_level_env=os_level_env,
                 mcp_servers=plan.mcp_servers,
@@ -29363,8 +29720,21 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
 
         # Step 1: Install Claude Code if needed (MUST be first - provides uv,
         # git bash, node). A run that leaves the install to its source only
-        # checks that the binary is present.
-        if not skip_claude_install:
+        # checks that the binary is present. A profile that runs a release
+        # of its own installs it into its bin directory (or, linking its
+        # source's content, checks the source's), and leaves the machine's
+        # binary as it is.
+        release_record: ProfileReleaseRecord | None = None
+        release_failure: str | None = None
+        if profile_mode:
+            release_record, release_failure = run_profile_release_step(
+                profile_name=profile_name,
+                requested=claude_code_version_normalized or LATEST_RELEASE_REQUEST,
+                binary=profile_release_binary(artifact_base_dir),
+                plan=profile_release,
+                source=dependent_of,
+            )
+        elif not skip_claude_install and claude_install_decision is not None:
             if claude_install_decision.kept:
                 print(f'{Colors.CYAN}Step 1: Keeping the installed Claude Code...{Colors.NC}')
             else:
@@ -29397,8 +29767,17 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                     )
                 raise Exception('Claude Code not found')
 
-        # Step 2: Install IDE extensions (version-pinned)
-        if claude_code_version_normalized is not None and not skip_claude_install:
+        # Step 2: Install IDE extensions (version-pinned). A profile that runs
+        # a release of its own installs none: its launcher keeps Claude Code
+        # from installing one, and the machine's extension stays as it is.
+        if release_record is not None:
+            print()
+            runs = (
+                'its own Claude Code release' if release_record.owner == profile_name
+                else f'the Claude Code release of profile "{release_record.owner}"'
+            )
+            print(f'{Colors.CYAN}Step 2: Skipping IDE extensions (this profile runs {runs}){Colors.NC}')
+        elif claude_code_version_normalized is not None and not skip_claude_install:
             print()
             print(f'{Colors.CYAN}Step 2: Installing IDE extensions...{Colors.NC}')
             if not install_ide_extensions(claude_code_version_normalized):
@@ -29817,10 +30196,11 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 config_source_type=config_source_type,
                 config_source_url=config_source_url,
                 command_names=command_names or [primary_command_name],
-                claude_code_version=claude_code_version_normalized,
+                claude_code_version=None if profile_mode else claude_code_version_normalized,
                 **manifest_records,
                 **profile_records,
                 leftovers=leftovers_manifest_record(leftover_report, run_at=datetime.now(UTC).isoformat()),
+                claude_code_binary=release_record.manifest_record() if release_record is not None else None,
             )
 
             # Step 21: Create launcher script
@@ -29833,6 +30213,9 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 prompt_filename = Path(clean_prompt).name
             launcher_result = create_launcher_script(
                 artifact_base_dir, primary_command_name, prompt_filename, mode, has_profile_mcp_servers,
+                claude_binary=(
+                    ProfileBinary(release_record.path, release_record.owner) if release_record is not None else None
+                ),
             )
 
             # Step 22: Register global command(s); the wrappers of aliases the
@@ -30104,7 +30487,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         dependent_failures = [result for result in dependent_results if result.code != 0]
         leftover_failures = leftover_removal.failed() if leftover_removal is not None else []
         if (
-            download_failures or node_step.failure or dependency_failures or hook_environments.failed
+            release_failure or download_failures or node_step.failure or dependency_failures or hook_environments.failed
             or dependent_failures or source_refresh_code or scheduled_update_failure or leftover_failures
         ):
             print()
@@ -30112,6 +30495,11 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             print(f'{Colors.RED}              Setup Completed with Errors{Colors.NC}')
             print(f'{Colors.RED}========================================================================{Colors.NC}')
             print()
+            if release_failure:
+                error('The Claude Code release of this profile was not installed:')
+                error(f'  - {release_failure}')
+                error(f'    retry with --profile {profile_name}')
+                print()
             if download_failures:
                 error('The following resources failed to download:')
                 for failure in download_failures:
@@ -30209,11 +30597,15 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
 
         print(f'{Colors.YELLOW}Summary:{Colors.NC}')
         print(f'   * Environment: {environment_name}')
-        if args.skip_install:
+        if release_record is not None:
+            claude_install_status = profile_release_status(
+                release_record, profile_name=profile_name, skipped=bool(args.skip_install),
+            )
+        elif args.skip_install:
             claude_install_status = 'Skipped'
         elif source_work is not None:
             claude_install_status = f'Skipped (left to source profile "{source_work.source}")'
-        elif claude_install_decision.kept:
+        elif claude_install_decision is not None and claude_install_decision.kept:
             claude_install_status = (
                 f'Kept at {claude_install_decision.version} ({claude_install_decision.reason})'
             )
