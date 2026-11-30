@@ -1642,7 +1642,7 @@ class TestCreateLauncherScriptEdgeCases:
             shared_script = claude_dir / 'launch.sh'
             content = shared_script.read_text()
             assert '--append-system-prompt-file' in content
-            assert 'exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file' in content
+            assert 'exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file' in content
 
     @patch('platform.system', return_value='Windows')
     def test_create_launcher_windows_mode_replace(self, _mock_system):
@@ -2060,6 +2060,11 @@ class TestDeriveBaseURLEdgeCases:
         assert result == 'https://{path}'
 
 
+def _exec_starts(text: str) -> list[str]:
+    """Return every line of launch.sh text that starts the Claude Code CLAUDE_BIN names, stripped."""
+    return [line.strip() for line in text.splitlines() if line.strip().startswith(('exec "$CLAUDE_BIN" ', '"$CLAUDE_BIN" "'))]
+
+
 class TestSystemPromptWithUserFlags:
     """Launchers pass the profile's options first and the caller's arguments last.
 
@@ -2073,9 +2078,9 @@ class TestSystemPromptWithUserFlags:
     @pytest.mark.parametrize(
         ('system', 'start', 'settings_variable'),
         [
-            ('Windows', 'exec claude', 'SETTINGS_WIN'),
-            ('Linux', 'claude', 'SETTINGS_PATH'),
-            ('Darwin', 'claude', 'SETTINGS_PATH'),
+            ('Windows', 'exec "$CLAUDE_BIN"', 'SETTINGS_WIN'),
+            ('Linux', '"$CLAUDE_BIN"', 'SETTINGS_PATH'),
+            ('Darwin', '"$CLAUDE_BIN"', 'SETTINGS_PATH'),
         ],
     )
     @pytest.mark.parametrize(
@@ -2121,7 +2126,7 @@ class TestSystemPromptWithUserFlags:
 
         assert result is not None
         content = (tmp_path / 'launch.sh').read_text().replace(setup_environment.FIRST_ARGUMENT_COMMANDS_GUARD, '')
-        starts = [line.strip() for line in content.splitlines() if line.strip().startswith(('exec claude ', 'claude "'))]
+        starts = _exec_starts(content)
         assert starts
         for line in starts:
             assert line.endswith(' "$@"'), line
@@ -2155,7 +2160,7 @@ class TestSystemPromptWithUserFlags:
             content = shared_script.read_text()
 
             assert 'if [ $# -gt 0 ]' not in content
-            assert 'exec claude' in content
+            assert 'exec "$CLAUDE_BIN"' in content
             assert '"$@"' in content
             assert '--system-prompt-file' in content or '--append-system-prompt-file' in content
 
@@ -2216,32 +2221,19 @@ class TestConditionalSystemPromptLoading:
             assert 'else' in content
             assert 'fi' in content
 
-            # Verify correct behavior in both branches
-            lines = content.split('\n')
-            in_continue_branch = False
-            in_new_session_branch = False
+            # The continuation branch runs from its elif to the top-level
+            # else, the new-session branch from there to the top-level fi
+            continue_start = content.index('\nelif [ "$HAS_CONTINUE" = true ]; then\n')
+            new_session_start = content.index('\nelse\n', continue_start)
+            new_session_end = content.index('\nfi\n', new_session_start)
+            continue_starts = _exec_starts(content[continue_start:new_session_start])
+            new_session_starts = _exec_starts(content[new_session_start:new_session_end])
 
-            for line in lines:
-                if 'if [ "$HAS_CONTINUE" = true ]' in line:
-                    in_continue_branch = True
-                    in_new_session_branch = False
-                elif 'else' in line and in_continue_branch:
-                    in_continue_branch = False
-                    in_new_session_branch = True
-                elif 'fi' in line and (in_continue_branch or in_new_session_branch):
-                    break
-
-                # In continue branch: should use --append-system-prompt-file (only flag that works with --continue)
-                if in_continue_branch and 'exec claude' in line:
-                    assert '--append-system-prompt-file' in line
-                    assert 'PROMPT_PATH' in line
-                    assert '--system-prompt-file' not in line or '--append-system-prompt-file' in line
-
-                # In new session branch: should use --system-prompt-file to replace
-                if in_new_session_branch and 'exec claude' in line:
-                    assert '--system-prompt-file' in line
-                    assert 'PROMPT_PATH' in line
-                    assert '--append-system-prompt-file' not in line
+            # Continuation: --append-system-prompt-file, the only prompt flag that works with --continue
+            assert '--append-system-prompt-file "$PROMPT_PATH"' in continue_starts[0]
+            # New session: --system-prompt-file replaces the prompt
+            assert '--system-prompt-file "$PROMPT_PATH"' in new_session_starts[0]
+            assert '--append-system-prompt-file' not in new_session_starts[0]
 
     @patch('platform.system', return_value='Windows')
     def test_windows_launcher_append_mode_conditional(self, _mock_system):
@@ -2502,19 +2494,12 @@ class TestConditionalSystemPromptLoading:
             shared_script = claude_dir / 'launch.sh'
             content = shared_script.read_text()
 
-            # Find the continue branch
-            lines = content.split('\n')
-            in_continue_branch = False
-
-            for line in lines:
-                if 'if [ "$HAS_CONTINUE" = true ]' in line:
-                    in_continue_branch = True
-                elif 'else' in line:
-                    break
-
-                # Continue branch should still use settings
-                if in_continue_branch and 'exec claude' in line:
-                    assert '--settings "$SETTINGS_WIN"' in line
+            # Every start of the continuation branch still applies the settings
+            continue_start = content.index('\nelif [ "$HAS_CONTINUE" = true ]; then\n')
+            starts = _exec_starts(content[continue_start:content.index('\nelse\n', continue_start)])
+            assert len(starts) == 3, starts
+            for line in starts:
+                assert '--settings "$SETTINGS_WIN"' in line
 
     @patch('platform.system', return_value='Linux')
     def test_linux_continue_branch_preserves_settings(self, _mock_system):
@@ -2531,19 +2516,12 @@ class TestConditionalSystemPromptLoading:
 
             content = launcher.read_text()
 
-            # Find the continue branch
-            lines = content.split('\n')
-            in_continue_branch = False
-
-            for line in lines:
-                if 'if [ "$HAS_CONTINUE" = true ]' in line:
-                    in_continue_branch = True
-                elif 'else' in line:
-                    break
-
-                # Continue branch should still use settings
-                if in_continue_branch and 'claude ' in line:
-                    assert '--settings "$SETTINGS_PATH"' in line
+            # Every start of the continuation branch still applies the settings
+            continue_start = content.index('\nelif [ "$HAS_CONTINUE" = true ]; then\n')
+            starts = _exec_starts(content[continue_start:content.index('\nelse\n', continue_start)])
+            assert len(starts) == 3, starts
+            for line in starts:
+                assert '--settings "$SETTINGS_PATH"' in line
 
     @patch('platform.system', return_value='Linux')
     def test_linux_continue_mode_message(self, _mock_system):

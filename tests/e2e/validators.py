@@ -21,6 +21,7 @@ from typing import cast
 
 from scripts.setup_environment import FIRST_ARGUMENT_COMMANDS_GUARD
 from scripts.setup_environment import HOME_FOLDER_SETTINGS_GUARD
+from scripts.setup_environment import WINDOWS_SLASH_ARGUMENTS_GUARD
 from scripts.setup_environment import WINDOWS_WORKING_DIRECTORY_SPELLING_GUARD
 from scripts.setup_environment import _hook_file_basename
 from tests.e2e.expected import EXPECTED_JSON_KEYS
@@ -941,6 +942,8 @@ def validate_launcher_script(
     path: Path,
     command_name: str,
     platform: str | None = None,
+    *,
+    binary: str | None = None,
 ) -> list[str]:
     """Validate launcher script content.
 
@@ -953,6 +956,8 @@ def validate_launcher_script(
         path: Path to the launcher script
         command_name: The command name (used for validation)
         platform: Platform override for testing (defaults to sys.platform)
+        binary: How launch.sh must spell the release file the profile runs,
+            or None for a profile that runs the machine's binary from PATH
 
     Returns:
         List of error strings (empty if validation passes)
@@ -977,6 +982,81 @@ def validate_launcher_script(
         errors.extend(validate_launcher_passes_caller_arguments_last(path))
         errors.extend(validate_launcher_limits_home_folder_settings(path))
         errors.extend(validate_launcher_starts_in_the_long_working_directory(path, windows=current_platform == 'win32'))
+        errors.extend(validate_launcher_runs_profile_release(path, binary=binary, windows=current_platform == 'win32'))
+    return errors
+
+
+# The exports with which a launcher that starts a profile's own release turns
+# off Claude Code's updates and its IDE extension install.
+PROFILE_RELEASE_EXPORTS = 'export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1'
+
+
+def validate_launcher_runs_profile_release(launch_sh: Path, *, binary: str | None, windows: bool) -> list[str]:
+    """Validate which Claude Code launch.sh starts, and what it sets up for a profile's own release.
+
+    Every launch.sh assigns CLAUDE_BIN exactly once, before every guard and
+    every line that runs claude, and names claude only through it. A profile
+    that runs the machine's binary assigns ``CLAUDE_BIN=claude`` and exports
+    no update control. A profile that runs its own release assigns the
+    release file's spelling and, in the same block, stops with the remedy
+    when the file is missing, puts its directory first on PATH (on Windows
+    also on ORIGINAL_PATH) and exports the update controls once. No launcher
+    exports FORCE_AUTOUPDATE_PLUGINS.
+
+    Args:
+        launch_sh: The generated launch.sh.
+        binary: The expected spelling of the release file inside a
+            double-quoted bash string, or None for the machine's binary.
+        windows: Whether launch_sh is the Windows launcher.
+
+    Returns:
+        List of error strings (empty if validation passes)
+    """
+    try:
+        content = launch_sh.read_text(encoding='utf-8')
+    except OSError as e:
+        return [f'Failed to read launcher {launch_sh}: {e}']
+    errors: list[str] = []
+    assignments = [line for line in content.splitlines() if line.startswith('CLAUDE_BIN=')]
+    expected = 'CLAUDE_BIN=claude' if binary is None else f'CLAUDE_BIN="{binary}"'
+    if assignments != [expected]:
+        return [f'{launch_sh}: expected the single assignment {expected!r}, found {assignments}']
+    assigned = content.index(f'\n{expected}\n')
+    guards = [HOME_FOLDER_SETTINGS_GUARD, FIRST_ARGUMENT_COMMANDS_GUARD]
+    if windows:
+        guards += [WINDOWS_WORKING_DIRECTORY_SPELLING_GUARD, WINDOWS_SLASH_ARGUMENTS_GUARD]
+    errors.extend(
+        f'{launch_sh}: CLAUDE_BIN is assigned after a guard' for guard in guards if content.find(guard) < assigned
+    )
+    uses = [index for index in range(len(content)) if content.startswith('"$CLAUDE_BIN"', index)]
+    if not uses or uses[0] < assigned:
+        errors.append(f'{launch_sh}: CLAUDE_BIN is not assigned before every line that runs it')
+    bare = [line.strip() for line in content.splitlines() if re.match(r'\s*(exec\s+)?claude\s', line)]
+    if bare:
+        errors.append(f'{launch_sh}: lines run claude by name instead of "$CLAUDE_BIN": {bare}')
+    if 'FORCE_AUTOUPDATE_PLUGINS' in content:
+        errors.append(f'{launch_sh}: exports FORCE_AUTOUPDATE_PLUGINS')
+    if binary is None:
+        if PROFILE_RELEASE_EXPORTS in content or 'ORIGINAL_PATH' in content:
+            errors.append(f'{launch_sh}: a machine-binary launcher sets up a profile release')
+        return errors
+    block_end = content.index('\n\n', assigned + 1)
+    block = content[assigned:block_end]
+    test = '-f' if windows else '-x'
+    fragments = [
+        f'if [ ! {test} "$CLAUDE_BIN" ]; then',
+        '; run the setup with --profile ',
+        '  exit 1',
+        'export PATH="$CLAUDE_BIN_DIR:$PATH"' if windows else 'export PATH="',
+        PROFILE_RELEASE_EXPORTS,
+    ]
+    if windows:
+        fragments.append('export ORIGINAL_PATH="$CLAUDE_BIN_DIR:$ORIGINAL_PATH"')
+    errors.extend(
+        f'{launch_sh}: the profile-release block lacks {fragment!r}' for fragment in fragments if fragment not in block
+    )
+    if content.count(PROFILE_RELEASE_EXPORTS) != 1:
+        errors.append(f'{launch_sh}: expected the update-control exports exactly once')
     return errors
 
 
@@ -1025,8 +1105,8 @@ def validate_launcher_limits_home_folder_settings(launch_sh: Path) -> list[str]:
 
 
 def _is_claude_start(line: str) -> bool:
-    """Return whether a launch.sh line starts claude."""
-    return line.strip().startswith(('exec claude ', 'claude "'))
+    """Return whether a launch.sh line starts the Claude Code CLAUDE_BIN names (the version probe aside)."""
+    return line.strip().startswith(('exec "$CLAUDE_BIN" ', '"$CLAUDE_BIN" "'))
 
 
 def _profile_option_starts(content: str) -> list[str]:
@@ -1188,7 +1268,7 @@ def validate_launcher_keeps_slash_arguments(launch_sh: Path, *, windows: bool) -
         for marker in markers
         if content.count(marker) != 1
     ]
-    starts = [index for index in range(len(content)) if content.startswith('exec claude ', index)]
+    starts = [index for index in range(len(content)) if content.startswith('exec "$CLAUDE_BIN" ', index)]
     if not starts:
         errors.append(f'{launch_sh}: no line starts claude')
     elif not errors and any(start < content.index(markers[-1]) for start in starts):
@@ -2598,6 +2678,7 @@ def validate_launcher_profile_spelling(
     windows_launchers: bool,
     local_bin: Path | None = None,
     wrapper_names: tuple[str, ...] = (),
+    binary_dir: str | None = None,
 ) -> list[str]:
     """Validate that launchers and wrappers name the profile directory.
 
@@ -2605,7 +2686,9 @@ def validate_launcher_profile_spelling(
     config.json, mcp.json, the system prompt, the env.sh loader and launch.sh
     -- must be spelled from profile_dir: home-relative ($HOME, %USERPROFILE%,
     $env:USERPROFILE) when profile_dir lies below the home directory, absolute
-    otherwise. No other home-relative path may appear, and no CMD or
+    otherwise. The one other path launch.sh may name is the directory of the
+    release file it starts, which can belong to the profile a profile links
+    its content from. No other home-relative path may appear, and no CMD or
     PowerShell script names a loader, because those run in the calling shell.
 
     Args:
@@ -2616,6 +2699,9 @@ def validate_launcher_profile_spelling(
         windows_launchers: Whether start.ps1 and start.cmd were generated.
         local_bin: Directory holding the global wrappers, when checked.
         wrapper_names: Command names whose Windows wrappers are checked.
+        binary_dir: The expected bash spelling of the directory holding the
+            release file launch.sh starts, or None when it starts the
+            machine's binary from PATH.
 
     Returns:
         List of error strings (empty if validation passes)
@@ -2650,7 +2736,11 @@ def validate_launcher_profile_spelling(
         if 'PROMPT_PATH=' in content:
             expect(content, launch_sh, [f'PROMPT_PATH="{posix_dir}/prompts/'])
         # The home-folder guard names $HOME itself, never a path below it
-        expect_only_profile(content.replace(HOME_FOLDER_SETTINGS_GUARD, ''), launch_sh, '$HOME', posix_dir)
+        checked = content.replace(HOME_FOLDER_SETTINGS_GUARD, '')
+        if binary_dir is not None:
+            expect(content, launch_sh, [f'CLAUDE_BIN="{binary_dir}/'])
+            checked = checked.replace(binary_dir, '')
+        expect_only_profile(checked, launch_sh, '$HOME', posix_dir)
 
     def expect_no_loader(content: str, path: Path, loader: str) -> None:
         if loader in content:
