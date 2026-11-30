@@ -58,7 +58,6 @@ from typing import Any
 from typing import Literal
 from typing import NamedTuple
 from typing import TextIO
-from typing import TypeVar
 from typing import cast
 from urllib.request import Request
 from urllib.request import urlopen
@@ -541,11 +540,6 @@ def debug_log(message: str) -> None:
         print(f'  [DEBUG] {message}', file=sys.stderr)
 
 
-# Parallel execution helpers
-# Type variable for generic parallel execution
-T = TypeVar('T')
-R = TypeVar('R')
-
 # Type alias for JSON-compatible values used in deep merge operations
 # Recursive type representing dict, list, or primitive values
 type JsonValue = str | int | float | bool | None | list['JsonValue'] | dict[str, 'JsonValue']
@@ -588,7 +582,7 @@ def is_parallel_mode_enabled() -> bool:
     return sequential_mode not in ('1', 'true', 'yes')
 
 
-def execute_parallel(
+def execute_parallel[T, R](
     items: list[T],
     func: Callable[[T], R],
     max_workers: int | None = None,
@@ -669,7 +663,7 @@ def execute_parallel(
     return final_results
 
 
-def execute_parallel_safe(
+def execute_parallel_safe[T, R](
     items: list[T],
     func: Callable[[T], R],
     default_on_error: R,
@@ -2835,8 +2829,10 @@ def _validate_effort_level_entry(effort_level: object, model: object) -> list[st
     """
     if effort_level not in EFFORT_LEVEL_VALUES:
         return [
-            f'user-settings.effortLevel must be one of '
-            f'{sorted(EFFORT_LEVEL_VALUES)}, got {effort_level!r}.',
+            (
+                f'user-settings.effortLevel must be one of '
+                f'{sorted(EFFORT_LEVEL_VALUES)}, got {effort_level!r}.'
+            ),
         ]
 
     if effort_level not in ('xhigh', 'max'):
@@ -2847,8 +2843,10 @@ def _validate_effort_level_entry(effort_level: object, model: object) -> list[st
 
     if not isinstance(model, str) or not model.strip():
         return [
-            f"user-settings.effortLevel '{effort_level}' requires user-settings.model "
-            f'to be specified. This effort level is only available for {families}.',
+            (
+                f"user-settings.effortLevel '{effort_level}' requires user-settings.model "
+                f'to be specified. This effort level is only available for {families}.'
+            ),
         ]
 
     model_lower = model.lower()
@@ -2856,9 +2854,11 @@ def _validate_effort_level_entry(effort_level: object, model: object) -> list[st
     # model names that merely contain 'best' are not accepted.
     if model_lower != 'best' and not any(marker in model_lower for marker in markers):
         return [
-            f"user-settings.effortLevel '{effort_level}' is only available for "
-            f"{families}, but model is set to '{model}'. "
-            "Use 'low', 'medium', or 'high' for other models.",
+            (
+                f"user-settings.effortLevel '{effort_level}' is only available for "
+                f"{families}, but model is set to '{model}'. "
+                "Use 'low', 'medium', or 'high' for other models."
+            ),
         ]
 
     return []
@@ -6307,8 +6307,10 @@ def apply_skills_sync_settings(
     if user_settings[SKILLS_SYNC_KEY] == SKILLS_SYNC_DISABLED_VALUE:
         return user_settings, [], []
     return user_settings, [
-        f'User set user-settings.{SKILLS_SYNC_KEY} to {user_settings[SKILLS_SYNC_KEY]!r} '
-        f'(linked skills intent is {SKILLS_SYNC_DISABLED_VALUE!r}). Respecting user value.',
+        (
+            f'User set user-settings.{SKILLS_SYNC_KEY} to {user_settings[SKILLS_SYNC_KEY]!r} '
+            f'(linked skills intent is {SKILLS_SYNC_DISABLED_VALUE!r}). Respecting user value.'
+        ),
     ], []
 
 
@@ -15978,8 +15980,10 @@ def _split_alias_drop(tokens: list[str], source: str) -> tuple[list[str], bool, 
         return tokens[:1], True, []
     names = [token for index, token in enumerate(tokens) if index not in positions]
     return names, False, [
-        f'"{DROP_ALIASES_TOKEN}" in {source} drops every alias of the profile and must follow '
-        f'the primary name alone: NAME,{DROP_ALIASES_TOKEN}',
+        (
+            f'"{DROP_ALIASES_TOKEN}" in {source} drops every alias of the profile and must follow '
+            f'the primary name alone: NAME,{DROP_ALIASES_TOKEN}'
+        ),
     ]
 
 
@@ -16034,14 +16038,18 @@ def resolve_command_names(
             return CommandNames(names, origin), errors
         if profile == 'base':
             return CommandNames(names, origin), [
-                f'{source} names the profile "{names[0]}", but {profile_source} selects the base '
-                f'profile, which has no command names; clear {source} to re-run the base profile.',
+                (
+                    f'{source} names the profile "{names[0]}", but {profile_source} selects the base '
+                    f'profile, which has no command names; clear {source} to re-run the base profile.'
+                ),
             ]
         if profile and names[0].casefold() != profile.casefold():
             return CommandNames(names, origin), [
-                f'{source} names the profile "{names[0]}", but {profile_source} selects "{profile}"; '
-                f'clear {source}, or pass {source} {profile}[,ALIAS...] to change the aliases of '
-                f'"{profile}".',
+                (
+                    f'{source} names the profile "{names[0]}", but {profile_source} selects "{profile}"; '
+                    f'clear {source}, or pass {source} {profile}[,ALIAS...] to change the aliases of '
+                    f'"{profile}".'
+                ),
             ]
         if len(names) > 1 or drops_aliases or manifest is None:
             return CommandNames(names, origin), []
@@ -16056,10 +16064,12 @@ def resolve_command_names(
     if profile == 'base':
         if yaml_names:
             return CommandNames([], None), [
-                f'The configuration declares command-names {", ".join(yaml_names)}, but '
-                f'{profile_source} base re-runs the base profile, which has none; pass '
-                f'--command-names {yaml_names[0]} to re-run that profile, or remove command-names '
-                'from the configuration.',
+                (
+                    f'The configuration declares command-names {", ".join(yaml_names)}, but '
+                    f'{profile_source} base re-runs the base profile, which has none; pass '
+                    f'--command-names {yaml_names[0]} to re-run that profile, or remove command-names '
+                    'from the configuration.'
+                ),
             ]
         return CommandNames([], None), []
 
@@ -16069,10 +16079,12 @@ def resolve_command_names(
         if yaml_names:
             if yaml_names[0].casefold() != profile.casefold():
                 return CommandNames([], None), [
-                    f"The configuration's command-names start with \"{yaml_names[0]}\", but "
-                    f'{profile_source} selects "{profile}"; pass --command-names {profile}[,ALIAS...] '
-                    f'to keep the profile under its name, or install the configuration under its '
-                    f'own names without {profile_source}.',
+                    (
+                        f"The configuration's command-names start with \"{yaml_names[0]}\", but "
+                        f'{profile_source} selects "{profile}"; pass --command-names {profile}[,ALIAS...] '
+                        f'to keep the profile under its name, or install the configuration under its '
+                        f'own names without {profile_source}.'
+                    ),
                 ]
             return CommandNames(yaml_names, 'yaml'), command_name_errors(yaml_names, yaml_source)
         return CommandNames([profile], 'default'), []
@@ -16198,8 +16210,10 @@ def parse_link_dirs(value: object, source: str) -> tuple[list[str], list[str]]:
     unknown = [token for token in tokens if token.casefold() not in LINKABLE_PROFILE_DIRS]
     if unknown:
         return [], [
-            f'{source} names unknown entries: {", ".join(unknown)}; '
-            f'use all, none, or any of: {", ".join(LINKABLE_PROFILE_DIRS)}',
+            (
+                f'{source} names unknown entries: {", ".join(unknown)}; '
+                f'use all, none, or any of: {", ".join(LINKABLE_PROFILE_DIRS)}'
+            ),
         ]
     if len(set(lowered)) != len(lowered):
         return [], [f'{source} lists an entry twice']
@@ -16633,8 +16647,10 @@ def guard_environment_link_change(
         question=f'Change the links of profile "{profile_name}" to {_format_names(spec.dirs)} from {spec.source}?',
         remedy=[
             f'Pass --link-dirs {",".join(spec.dirs) or LINK_NONE_TOKEN} --link-from {spec.source} to change them.',
-            f'Clear {clear_variables_text([LINK_DIRS_SOURCES["env"], LINK_FROM_SOURCES["env"]])} to keep '
-            f'{_format_names(recorded_dirs)} from {recorded_source}.',
+            (
+                f'Clear {clear_variables_text([LINK_DIRS_SOURCES["env"], LINK_FROM_SOURCES["env"]])} to keep '
+                f'{_format_names(recorded_dirs)} from {recorded_source}.'
+            ),
         ],
     )
 
@@ -18083,8 +18099,10 @@ class HookEnvironmentResult(NamedTuple):
         return [
             f'uv cannot provide Python {HOOK_LAUNCHER_PYTHON_VERSION}, which the hooks run on; {same_at_launch}',
             f'Install it with: {HOOK_INTERPRETER_REPAIR_COMMAND}',
-            f'This installs Python {HOOK_LAUNCHER_PYTHON_VERSION}, or replaces a uv-managed copy whose files are '
-            'missing; then re-run the setup or the retry commands above.',
+            (
+                f'This installs Python {HOOK_LAUNCHER_PYTHON_VERSION}, or replaces a uv-managed copy whose files are '
+                'missing; then re-run the setup or the retry commands above.'
+            ),
         ]
 
 
@@ -18565,8 +18583,10 @@ def resolve_link_source(spec: LinkSpec, home_dir: Path) -> tuple[LinkSource | No
             else 'install it first, or name an installed profile'
         )
         return None, [
-            f'{link_source_value_text(spec)} names the profile "{spec.source}", but no profile of that name is '
-            f'installed ({directory} does not exist); {remedy}.',
+            (
+                f'{link_source_value_text(spec)} names the profile "{spec.source}", but no profile of that name is '
+                f'installed ({directory} does not exist); {remedy}.'
+            ),
         ]
     try:
         manifest = read_profile_manifest(directory / MANIFEST_FILENAME)
@@ -18608,16 +18628,20 @@ def link_request_errors(
     clear_remedy = f'clear {clear_variables_text(variables)}' if variables else None
     if primary_command_name is None:
         remedies = [
-            'pass --command-names NAME (or set CLAUDE_CODE_TOOLBOX_COMMAND_NAMES) so the links are created inside '
-            '~/.claude/NAME',
+            (
+                'pass --command-names NAME (or set CLAUDE_CODE_TOOLBOX_COMMAND_NAMES) so the links are created inside '
+                '~/.claude/NAME'
+            ),
         ]
         if clear_remedy:
             remedies.append(f'{clear_remedy} to run the base profile without links')
         elif spec.dirs_origin == 'yaml' and not spec.dirs_remembered:
             remedies.append(f'remove {LINK_DIRS_SOURCES["yaml"]} from the configuration')
         return [
-            f'{link_dirs_value_text(spec)} needs an isolated profile: {", or ".join(remedies)}; the base profile '
-            'cannot link.',
+            (
+                f'{link_dirs_value_text(spec)} needs an isolated profile: {", or ".join(remedies)}; the base profile '
+                'cannot link.'
+            ),
         ]
     if spec.source != LINK_SOURCE_BASE and spec.source.casefold() == primary_command_name.casefold():
         remedies = []
@@ -18630,8 +18654,10 @@ def link_request_errors(
             )
         remedies.append('name another profile in --link-from')
         return [
-            f'Profile "{primary_command_name}" cannot link from itself: {link_source_value_text(spec)} names the '
-            f'profile this run installs; {", or ".join(remedies)}.',
+            (
+                f'Profile "{primary_command_name}" cannot link from itself: {link_source_value_text(spec)} names the '
+                f'profile this run installs; {", or ".join(remedies)}.'
+            ),
         ]
     if source is None:
         return []
@@ -27019,11 +27045,15 @@ def snapshot_origin_lines(source: LinkSource) -> list[str]:
     """
     installed_at = source.manifest.get('installed_at') if source.manifest is not None else None
     return [
-        f'The file list comes from profile "{source.name}": this run applies its {RESOLVED_CONFIG_FILENAME} '
-        f'({source.directory / RESOLVED_CONFIG_FILENAME}), installed {installed_at or "at an unknown time"}, '
-        'not the configuration itself.',
-        f'Re-run the source first (--profile {source.name}; a source run also refreshes every profile already '
-        'linking content from it), then run this command again.',
+        (
+            f'The file list comes from profile "{source.name}": this run applies its {RESOLVED_CONFIG_FILENAME} '
+            f'({source.directory / RESOLVED_CONFIG_FILENAME}), installed {installed_at or "at an unknown time"}, '
+            'not the configuration itself.'
+        ),
+        (
+            f'Re-run the source first (--profile {source.name}; a source run also refreshes every profile already '
+            'linking content from it), then run this command again.'
+        ),
     ]
 
 
