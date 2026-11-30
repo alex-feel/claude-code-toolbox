@@ -49,6 +49,10 @@ function Invoke-WebRequest {
 }
 '''
 
+# Toolbox variables every Unix wrapper run receives besides the test's own:
+# the root override lets the wrapper run where the tests run as root
+UNIX_WRAPPER_VARIABLES = {'CLAUDE_CODE_TOOLBOX_ALLOW_ROOT': '1'}
+
 UNIX_WRAPPERS = [
     pytest.param(
         'linux',
@@ -104,7 +108,7 @@ def run_unix_wrapper(
         'HOME': str(home),
         'E2E_SCRIPTS_DIR': str(SCRIPTS_DIR),
         'E2E_PYTHON': sys.executable,
-        'CLAUDE_CODE_TOOLBOX_ALLOW_ROOT': '1',
+        **UNIX_WRAPPER_VARIABLES,
         **extra_env,
     }
     bash = shutil.which('bash')

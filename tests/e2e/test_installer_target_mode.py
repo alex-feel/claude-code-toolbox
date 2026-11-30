@@ -32,6 +32,7 @@ from typing import Any
 
 import pytest
 
+from tests.e2e.bootstrap_wrapper_support import UNIX_WRAPPER_VARIABLES
 from tests.e2e.bootstrap_wrapper_support import UNIX_WRAPPERS
 from tests.e2e.bootstrap_wrapper_support import WINDOWS_INSTALL_WRAPPER
 from tests.e2e.bootstrap_wrapper_support import run_unix_wrapper
@@ -420,7 +421,7 @@ class TestEntryPaths:
         assert result.returncode == 0, result.stdout + result.stderr
         calls = _uv_run_calls(tmp_path)
         assert [Path(str(call['args'][-1])).name for call in calls] == ['install_claude.py']
-        assert calls[0]['variables'] == variables
+        assert calls[0]['variables'] == {**UNIX_WRAPPER_VARIABLES, **variables}
 
     @pytest.mark.skipif(not WINDOWS, reason='the PowerShell wrapper runs only on Windows')
     @pytest.mark.parametrize('one_liner', [False, True], ids=['script', 'iex'])
