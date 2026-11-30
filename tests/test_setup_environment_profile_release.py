@@ -317,12 +317,25 @@ class TestPlanProfileRelease:
         with pytest.raises(ProfileReleaseError, match='Claude Code 2.1.320 is not in the release channel'):
             _plan(monkeypatch, '2.1.320', FakeChannel({}), installed=installed)
 
-    @pytest.mark.parametrize('installed', [None, '2.1.900'])
-    def test_exact_release_unreadable_is_refused(self, monkeypatch: pytest.MonkeyPatch, installed: str | None) -> None:
+    def test_exact_release_unreadable_without_a_release_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
         channel = FakeChannel({'2.1.901/manifest.json': ReleaseChannelError('manifest: timed out')})
 
         with pytest.raises(ProfileReleaseError, match='Claude Code 2.1.901 could not be read from the release channel'):
-            _plan(monkeypatch, '2.1.901', channel, installed=installed)
+            _plan(monkeypatch, '2.1.901', channel, installed=None)
+
+    def test_exact_release_unreadable_beside_a_working_release_is_downloaded_unsized(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        channel = FakeChannel({'2.1.901/manifest.json': ReleaseChannelError('manifest: timed out')})
+
+        plan = _plan(monkeypatch, '2.1.901', channel, installed='2.1.900')
+
+        assert plan.version == '2.1.901'
+        assert plan.installs
+        assert plan.download is None
+        assert plan.warning is not None
+        assert 'Claude Code 2.1.901 could not be read from the release channel (manifest: timed out)' in plan.warning
+        assert 'profile "own" keeps its installed release 2.1.900 when the download fails' in plan.warning
 
 
 class TestSummaryLine:
@@ -339,7 +352,9 @@ class TestSummaryLine:
          'latest resolves to 2.1.901; installed'),
         (ProfileReleasePlan(BINARY, '2.1.900', latest=True, installed='2.1.900', download=None, warning='w'),
          'installed; latest could not be read'),
-    ], ids=['exact', 'latest', 'exact-installed', 'latest-installed', 'kept'])
+        (ProfileReleasePlan(BINARY, '2.1.901', latest=False, installed='2.1.900', download=None, warning='w'),
+         'download of unknown size; the release channel could not be read'),
+    ], ids=['exact', 'latest', 'exact-installed', 'latest-installed', 'kept', 'unsized'])
     def test_row(self, plan: ProfileReleasePlan, details: str) -> None:
         assert plan.summary_line() == (
             f'Claude Code: {plan.version} for this profile only (claude-code-binary: profile; {details}) -> {BINARY}'

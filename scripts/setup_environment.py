@@ -7972,9 +7972,11 @@ class ProfileReleasePlan:
         installed: The release the binary reported before the run; None
             when there is none.
         download: The channel's entry of the release Step 1 downloads; None
-            when the profile already holds the release.
-        warning: Why the profile keeps its installed release instead of the
-            latest one; None otherwise.
+            when the profile already holds the release, or when the channel
+            could not be read for it (the download's size is then unknown).
+        warning: Why the profile may keep its installed release: the latest
+            release could not be read, or the release Step 1 downloads
+            could not be read from the channel; None otherwise.
     """
 
     binary: Path
@@ -7998,9 +8000,14 @@ class ProfileReleasePlan:
         details = ['claude-code-binary: profile']
         if self.latest and self.warning is None:
             details.append(f'latest resolves to {self.version}')
-        details.append('installed' if self.download is None else f'download {format_release_size(self.download.size)}')
+        if not self.installs:
+            details.append('installed')
+        elif self.download is not None:
+            details.append(f'download {format_release_size(self.download.size)}')
+        else:
+            details.append('download of unknown size')
         if self.warning is not None:
-            details.append('latest could not be read')
+            details.append('latest could not be read' if self.latest else 'the release channel could not be read')
         return f'Claude Code: {self.version} for this profile only ({"; ".join(details)}) -> {self.binary}'
 
 
@@ -8018,7 +8025,11 @@ def plan_profile_release(
     channel is asked only what the run needs: the latest pointer for the
     latest release, and the manifest of a release Step 1 downloads. A latest
     release the channel cannot name leaves the profile on the release it
-    holds, with a warning.
+    holds, with a warning. An exact release the channel cannot be read for
+    (any failure but an answer that the release or its build does not
+    exist) is still downloaded by Step 1, with its size unknown and a
+    warning, when the profile holds a release that runs: Step 1 keeps that
+    release if the download fails.
 
     Args:
         requested: The release claude-code-version names (``X.Y.Z``), or None
@@ -8033,8 +8044,9 @@ def plan_profile_release(
 
     Raises:
         ProfileReleaseError: The latest release cannot be read and the
-            profile holds none, or the requested release is not in the
-            channel or cannot be read from it.
+            profile holds none, the requested release is not in the
+            channel, or it cannot be read from the channel and the profile
+            holds none.
     """
     installed = probe_profile_release(binary)
     if requested is None:
@@ -8062,7 +8074,16 @@ def plan_profile_release(
                 f'Claude Code {requested} is not in the release channel ({exc}); name a published release in '
                 'claude-code-version',
             ) from exc
-        raise ProfileReleaseError(f'Claude Code {requested} could not be read from the release channel ({exc})') from exc
+        reason = f'Claude Code {requested} could not be read from the release channel ({exc})'
+        if installed is None:
+            raise ProfileReleaseError(reason) from exc
+        return ProfileReleasePlan(
+            binary, requested, latest=False, installed=installed, download=None,
+            warning=(
+                f'{reason}; Step 1 downloads it, and profile "{profile_name}" keeps its installed release '
+                f'{installed} when the download fails'
+            ),
+        )
     return ProfileReleasePlan(binary, requested, latest=False, installed=installed, download=download)
 
 
