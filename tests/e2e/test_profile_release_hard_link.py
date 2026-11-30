@@ -94,6 +94,32 @@ class TestHardLinkReuse:
             VERSION, VERSION, first, 'first',
         ), "the link leaves the first profile's recorded identity true"
 
+    def test_moving_one_profile_to_another_release_leaves_the_other_one_on_its_own(
+        self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
+        stub_releases: StubReleases, configs: Path,
+    ) -> None:
+        """The next release replaces the second profile's name, never the file the first profile still runs."""
+        claude_dir = e2e_isolated_home['claude_dir']
+        for version in (VERSION, '2.1.901'):
+            setup_release_channel.add_release(version, stub_releases.payload(version))
+        setup_release_channel.latest = VERSION
+        cfg = write_config(configs, 'own.yaml', profile_config('latest', name=None))
+        assert run_main([str(cfg), '--command-names', 'first', *INSTALL]) == 0
+        assert run_main([str(cfg), '--command-names', 'second', *INSTALL]) == 0
+        first, second = release_binary(claude_dir, 'first'), release_binary(claude_dir, 'second')
+        assert _shares_one_file(first, second)
+        setup_release_channel.latest = '2.1.901'
+
+        assert run_main([str(cfg), '--command-names', 'second', *INSTALL]) == 0
+
+        assert second.read_bytes() == stub_releases.payload('2.1.901')
+        assert first.read_bytes() == stub_releases.payload(VERSION)
+        assert first.stat().st_nlink == 1
+        assert read_manifest(claude_dir / 'first')['claude_code_binary'] == expected_record(
+            VERSION, 'latest', first, 'first',
+        ), "dropping the second name leaves the first profile's recorded identity true"
+        assert setup_release_channel.binary_downloads() == [VERSION, '2.1.901']
+
     def test_refused_link_falls_back_to_a_download(
         self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
         stub_releases: StubReleases, configs: Path, monkeypatch: pytest.MonkeyPatch,
