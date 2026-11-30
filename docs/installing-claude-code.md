@@ -75,7 +75,7 @@ Invalid values default to `auto` with a warning.
 **Linux/macOS example:**
 
 ```bash
-CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=native curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | bash
+curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=native bash
 ```
 
 **Windows example:**
@@ -91,7 +91,7 @@ Specify a particular version to install (e.g., `2.0.76`). All installation metho
 **Linux/macOS example:**
 
 ```bash
-CLAUDE_CODE_TOOLBOX_VERSION=2.0.76 curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | bash
+curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | CLAUDE_CODE_TOOLBOX_VERSION=2.0.76 bash
 ```
 
 **Windows example:**
@@ -105,7 +105,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:CLAUDE_CODE_TOOLBOX
 Set to exactly `1` to allow running as root on Linux/macOS. Only the exact string `1` is accepted -- `true`, `yes`, and empty strings do NOT work. By default, the installer refuses to run as root because running as root creates configuration under `/root/` instead of the regular user's home directory. Use this for Docker containers, CI/CD pipelines, or other legitimate root execution environments.
 
 ```bash
-CLAUDE_CODE_TOOLBOX_ALLOW_ROOT=1 curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | bash
+curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | CLAUDE_CODE_TOOLBOX_ALLOW_ROOT=1 bash
 ```
 
 ## What the Installer Does
