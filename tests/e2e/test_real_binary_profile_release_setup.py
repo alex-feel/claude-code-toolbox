@@ -14,7 +14,10 @@ installer's target mode, run as the confined installer child:
   channel served;
 - the control runs the machine's binary the same way and gets the machine's
   version, which shows that a launcher reaching the machine's binary would
-  be told apart.
+  be told apart;
+- the run sets none of the update controls in the OS environment (the fake
+  user environment the child writes on Windows, the isolated home's shell
+  files elsewhere), because the profile holds its release with its own files.
 
 Skipped when the binary is absent; CLAUDE_CODE_TOOLBOX_REQUIRE_REAL_BINARY=1
 (set in CI) turns absence into a failure instead of a silent skip.
@@ -30,6 +33,7 @@ import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -43,6 +47,8 @@ from tests.e2e.release_channel_support import RealRelease
 from tests.e2e.release_channel_support import binary_name
 from tests.e2e.release_channel_support import reported_version
 from tests.e2e.shells import find_powershell
+from tests.e2e.user_environment_fake import ENVIRONMENT_VARIABLE as USER_ENVIRONMENT_VARIABLE
+from tests.e2e.user_environment_fake import FakeUserEnvironment
 
 _REQUIRE_REAL_BINARY = os.environ.get('CLAUDE_CODE_TOOLBOX_REQUIRE_REAL_BINARY') == '1'
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -78,6 +84,7 @@ class Installed:
     release: RealRelease
     machine_binary: Path
     machine_sha256_before: str
+    user_environment: FakeUserEnvironment
 
     def env(self) -> dict[str, str]:
         """The environment of a shell that starts the profile: its wrappers first on PATH, then the machine's binary."""
@@ -105,6 +112,7 @@ def installed(tmp_path_factory: pytest.TempPathFactory, second_release: RealRele
         channel.add_release(second_release.version, second_release.binary)
         home = root / 'home'
         home.mkdir()
+        user_environment = FakeUserEnvironment(root / 'user-environment.json')
         config = root / 'own.yaml'
         config.write_text(yaml.safe_dump({
             'name': 'Own Release',
@@ -117,6 +125,7 @@ def installed(tmp_path_factory: pytest.TempPathFactory, second_release: RealRele
             'PYTHONPATH': str(_REPO_ROOT),
             RELEASE_URL_VARIABLE: channel.url,
             INSTALLER_RECORD_VARIABLE: str(root / 'installer-record.jsonl'),
+            USER_ENVIRONMENT_VARIABLE: str(user_environment.path),
         })
         if sys.platform != 'win32':
             env.setdefault('SHELL', '/bin/bash')
@@ -133,6 +142,7 @@ def installed(tmp_path_factory: pytest.TempPathFactory, second_release: RealRele
             release=second_release,
             machine_binary=machine_binary,
             machine_sha256_before=machine_sha256_before,
+            user_environment=user_environment,
         )
     finally:
         channel.stop()
@@ -203,3 +213,20 @@ def test_control_the_machine_binary_reports_another_version(installed: Installed
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert installed.release.version not in completed.stdout
     assert reported_version(installed.machine_binary) in completed.stdout
+
+
+def test_the_run_sets_no_os_level_control(installed: Installed) -> None:
+    """None of the three update controls holds a value where Step 7 writes the OS environment."""
+    controls = (*(key for key, _ in setup_environment.AUTO_UPDATE_ENV_CONTROLS), setup_environment.IDE_SKIP_AUTO_INSTALL_KEY)
+    if sys.platform == 'win32':
+        # The run deleted the controls there, so the file exists: the child wrote to it
+        assert installed.user_environment.path.is_file()
+        values = installed.user_environment.values()
+        assert {name: installed.user_environment.read(name) for name in controls} == dict.fromkeys(controls), values
+        return
+    with patch.object(setup_environment, 'get_real_user_home', lambda: installed.home):
+        files = [path for path in setup_environment.get_all_shell_config_files() if path.is_file()]
+    # The installer's PATH step wrote the shell files these reads cover
+    assert any('.local/bin' in path.read_text(encoding='utf-8') for path in files), files
+    values = {name: setup_environment._read_shell_export_values(files, name) for name in controls}
+    assert values == dict.fromkeys(controls, ())

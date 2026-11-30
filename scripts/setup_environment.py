@@ -5308,16 +5308,31 @@ IDE_AUTO_INSTALL_KEY = 'autoInstallIdeExtension'
 IDE_AUTO_INSTALL_DISABLED_VALUE = False
 IDE_SKIP_AUTO_INSTALL_KEY = 'CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL'
 IDE_SKIP_AUTO_INSTALL_VALUE = '1'
-# The environment controls that hold the one Claude Code binary this
-# machine has: the two auto-update controls and the IDE extension control.
-# They are machine-wide from any run, so an isolated run writes them to the
-# OS environment while every other os-env-variables entry of that run goes
-# to the profile's env loader files only. Every place that handles the
-# three together reads this tuple.
+# The environment controls that hold the machine's Claude Code binary at a
+# pinned version: the two auto-update controls and the IDE extension
+# control. They are machine-wide from any run, so an isolated run writes
+# them to the OS environment while every other os-env-variables entry of
+# that run goes to the profile's env loader files only. Every place that
+# handles the three together reads this tuple.
 MACHINE_WIDE_ENV_CONTROLS: tuple[str, ...] = (
     *(key for key, _ in AUTO_UPDATE_ENV_CONTROLS),
     IDE_SKIP_AUTO_INSTALL_KEY,
 )
+# The same three controls, each with the value that switches it on, holding
+# the release of a profile that runs its own: its config.json carries them
+# and its launcher exports them to every start, while the OS environment
+# never gets them from such a run.
+PROFILE_RELEASE_ENV_CONTROLS: tuple[tuple[str, str], ...] = (
+    *AUTO_UPDATE_ENV_CONTROLS,
+    (IDE_SKIP_AUTO_INSTALL_KEY, IDE_SKIP_AUTO_INSTALL_VALUE),
+)
+# The installMethod a profile that runs its own release records in its
+# .claude.json: Claude Code classifies a binary at the profile's release
+# path as a native installation.
+PROFILE_RELEASE_INSTALL_METHOD = 'native'
+# The variable that turns plugin auto-update back on where the update
+# controls switched it off, for the marketplaces whose auto-update is on.
+PLUGIN_AUTO_UPDATE_KEY = 'FORCE_AUTOUPDATE_PLUGINS'
 # The .claude.json controls a version pin sets to false; the Step 16 sweep
 # removes a false value the YAML does not declare.
 MACHINE_WIDE_JSON_CONTROLS: tuple[str, ...] = (AUTO_UPDATE_KEY, IDE_AUTO_INSTALL_KEY)
@@ -5745,7 +5760,8 @@ def apply_auto_update_settings(
     does not keep, whoever set them.
     When another installed profile pins a version, the machine-global
     controls stay in force and no removal is scheduled, because that
-    profile shares the one Claude Code binary this machine has.
+    profile runs the machine's binary too. A profile that runs its own
+    release goes through apply_profile_release_settings() instead.
 
     Operates on in-memory dicts ONLY -- has no knowledge of command-names,
     file paths, or environment isolation. The existing write routing
@@ -6046,14 +6062,17 @@ def find_stale_controls_in_other_profiles(
     a key the current YAML declares is not stale -- so the report lists
     exactly what the sweeps would have removed had the file belonged to the
     running profile. Nothing is edited; re-running the owning profile's
-    install removes the copies.
+    install removes the copies. A profile whose manifest records a release
+    of its own (_records_own_release()) holds its controls for that release,
+    so its files are never listed.
 
     Args:
         home_dir: User home directory.
         profile_dir: The running profile's directory, or None for the base
             profile.
-        machine_pinned: Whether any installed profile pins a Claude Code
-            version -- this run's own pin or another profile's.
+        machine_pinned: Whether any installed profile pins a version of the
+            machine's Claude Code binary -- this run's own pin or another
+            profile's.
         user_declared_keys: Control keys the sweeps keep, as returned by
             _collect_user_declared_control_keys().
 
@@ -6081,7 +6100,7 @@ def find_stale_controls_in_other_profiles(
 
     found: list[StaleControlCopy] = []
     for name, directory in profiles:
-        if _normalize_config_dir_key(str(directory)) == own_dir_key:
+        if _normalize_config_dir_key(str(directory)) == own_dir_key or _records_own_release(directory):
             continue
         settings_path, claude_json_path = _profile_control_files(
             home_dir, None if name == 'base' else directory,
@@ -6093,6 +6112,27 @@ def find_stale_controls_in_other_profiles(
         if json_present:
             found.append(StaleControlCopy(name, claude_json_path, json_present))
     return found
+
+
+def _records_own_release(profile_dir: Path) -> bool:
+    """Report whether a profile's manifest records that the profile runs a Claude Code release of its own.
+
+    A record of another shape cannot say which binary the profile runs, so
+    it counts as one: the profile's controls may hold its own release and
+    are not called stale. The pin scan reads such a manifest as one it
+    cannot read, which already keeps every run from sweeping or listing.
+
+    Args:
+        profile_dir: The profile's directory (~/.claude for the base profile).
+
+    Returns:
+        True for a manifest with a claude_code_binary record of any shape.
+    """
+    manifest = _read_json_object(profile_dir / MANIFEST_FILENAME)
+    try:
+        return profile_release_record(manifest) is not None
+    except ValueError:
+        return True
 
 
 def _stale_control_copy_line(copy: StaleControlCopy) -> str:
@@ -6274,8 +6314,9 @@ def _run_stale_controls_cleanup(
     profiles still hold.
 
     Args:
-        machine_pinned: Whether any installed profile pins a Claude Code
-            version -- this run's own pin or another profile's.
+        machine_pinned: Whether any installed profile pins a version of the
+            machine's Claude Code binary -- this run's own pin or another
+            profile's.
         user_declared_keys: Control keys both sweeps keep, computed before
             injection by _collect_user_declared_control_keys().
         profile_dir: The running profile's directory, or None for the base
@@ -6284,8 +6325,7 @@ def _run_stale_controls_cleanup(
     Returns:
         The stale controls found in other profiles, for the final summary.
     """
-    print()
-    print(f'{Colors.CYAN}Step 16: Cleaning stale auto-update and IDE extension controls...{Colors.NC}')
+    _print_stale_controls_heading()
     home = get_real_user_home()
     cleanup_stale_auto_update_controls(
         home_dir=home,
@@ -6299,8 +6339,72 @@ def _run_stale_controls_cleanup(
         user_declared_keys=user_declared_keys,
         profile_dir=profile_dir,
     )
+    return _report_stale_controls_elsewhere(
+        home, machine_pinned=machine_pinned, user_declared_keys=user_declared_keys, profile_dir=profile_dir,
+    )
+
+
+def _keep_profile_release_controls(
+    machine_pinned: bool,
+    user_declared_keys: frozenset[str],
+    profile_dir: Path | None,
+) -> list[StaleControlCopy]:
+    """Execute Step 16 for a run that runs its own Claude Code release.
+
+    The profile's settings.json and .claude.json hold the controls of its
+    own release, which apply_profile_release_settings() just wrote, so
+    nothing in them is stale and nothing is swept. The stale controls other
+    installed profiles still hold are reported, without editing, as an
+    unpinned run of the machine's binary reports them.
+
+    Args:
+        machine_pinned: Whether a profile of the machine's binary pins a
+            version (the release of this run pins none).
+        user_declared_keys: Control keys the configuration declares, computed
+            before injection by _collect_user_declared_control_keys().
+        profile_dir: The running profile's directory.
+
+    Returns:
+        The stale controls found in other profiles, for the final summary.
+    """
+    _print_stale_controls_heading()
+    info('This profile runs its own Claude Code release, so its own files keep their update controls')
+    return _report_stale_controls_elsewhere(
+        get_real_user_home(),
+        machine_pinned=machine_pinned,
+        user_declared_keys=user_declared_keys,
+        profile_dir=profile_dir,
+    )
+
+
+def _print_stale_controls_heading() -> None:
+    """Print the heading of Step 16."""
+    print()
+    print(f'{Colors.CYAN}Step 16: Cleaning stale auto-update and IDE extension controls...{Colors.NC}')
+
+
+def _report_stale_controls_elsewhere(
+    home_dir: Path,
+    *,
+    machine_pinned: bool,
+    user_declared_keys: frozenset[str],
+    profile_dir: Path | None,
+) -> list[StaleControlCopy]:
+    """Warn about the stale controls other installed profiles hold, editing none.
+
+    Args:
+        home_dir: User home directory.
+        machine_pinned: Whether any installed profile pins a version of the
+            machine's Claude Code binary.
+        user_declared_keys: Control keys the configuration declares.
+        profile_dir: The running profile's directory, or None for the base
+            profile.
+
+    Returns:
+        The copies find_stale_controls_in_other_profiles() finds.
+    """
     stale_elsewhere = find_stale_controls_in_other_profiles(
-        home,
+        home_dir,
         profile_dir=profile_dir,
         machine_pinned=machine_pinned,
         user_declared_keys=user_declared_keys,
@@ -6334,8 +6438,9 @@ def apply_ide_extension_settings(
     the machine pins a version, removes the controls the YAML does not
     keep, whoever set them. When
     another installed profile pins a version, the machine-global controls
-    stay in force and no removal is scheduled, because that profile shares
-    the one Claude Code installation this machine has.
+    stay in force and no removal is scheduled, because that profile runs
+    the machine's binary too. A profile that runs its own release goes
+    through apply_profile_release_settings() instead.
 
     Operates on in-memory dicts ONLY -- has no knowledge of command-names,
     file paths, or environment isolation. The existing write routing
@@ -6488,6 +6593,154 @@ def _remove_ide_extension_controls(
         os_env_variables[IDE_SKIP_AUTO_INSTALL_KEY] = None
 
     return global_config, user_settings, os_env_variables
+
+
+def apply_profile_release_settings(
+    global_config: dict[str, Any] | None,
+    user_settings: dict[str, Any] | None,
+    os_env_variables: dict[str, str | None] | None,
+    *,
+    other_profile_pinned: bool,
+) -> tuple[
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    dict[str, str | None] | None,
+    list[str],
+    list[str],
+]:
+    """Hold the Claude Code release of a profile that runs its own with the profile's own files.
+
+    A run in profile mode (claude-code-binary: profile, a profile that links
+    its content from such a source included) runs a release no profile of
+    the machine's binary shares, so the controls that keep it from updating
+    itself and from installing the IDE extension belong to the profile
+    alone, whether claude-code-version names a release or latest:
+    global-config (the profile's .claude.json) gets autoUpdates and
+    autoInstallIdeExtension false and installMethod native
+    (PROFILE_RELEASE_INSTALL_METHOD), and user-settings.env (its
+    config.json) gets every PROFILE_RELEASE_ENV_CONTROLS entry, which the
+    profile's launcher also exports to every start. Nothing goes into
+    os-env-variables. Toward the machine the run is an unpinned run of the
+    machine's binary: while no other installed profile pins a version, it
+    schedules the OS-level deletions _remove_auto_update_controls() and
+    _remove_ide_extension_controls() schedule, each kept from a variable
+    the configuration declares in os-env-variables.
+
+    Injection is gated on key membership (WARN-but-Respect): a value the
+    configuration declares is kept, silently when it matches the intent (an
+    environment value _env_control_enabled() reads as on, or the global-config
+    value the run would inject), with a warning otherwise. A null
+    environment control leaves config.json without the entry while the
+    launcher's export of it stands, which its warning says. A
+    DISABLE_UPDATES or DISABLE_AUTOUPDATER value that switches the control
+    off never reaches here: profile_release_refusals() refuses it before
+    any write.
+
+    Operates on in-memory dicts only; the write routing of an isolated run
+    puts global-config into the profile's .claude.json and user-settings
+    into its config.json.
+
+    Args:
+        global_config: Global config dict (may be None).
+        user_settings: User settings dict (may be None).
+        os_env_variables: OS-level environment variables dict (may be None).
+        other_profile_pinned: Whether another installed profile pins a
+            Claude Code version of the machine's binary, as reported by
+            _ProfilePinScan.other_profile_pinned.
+
+    Returns:
+        Tuple of (global_config, user_settings, os_env_variables,
+        warnings, auto_injected_items); the last item names the launcher's
+        export of the environment controls.
+    """
+    warnings_list: list[str] = []
+    auto_injected: list[str] = []
+    intent = 'this profile runs its own Claude Code release, held with'
+
+    if global_config is None:
+        global_config = {}
+    for key, value, shown in (
+        (AUTO_UPDATE_KEY, AUTO_UPDATE_DISABLED_VALUE, 'false'),
+        (IDE_AUTO_INSTALL_KEY, IDE_AUTO_INSTALL_DISABLED_VALUE, 'false'),
+        (INSTALL_METHOD_KEY, PROFILE_RELEASE_INSTALL_METHOD, PROFILE_RELEASE_INSTALL_METHOD),
+    ):
+        if key not in global_config:
+            global_config[key] = value
+            auto_injected.append(f'global-config.{key}: {shown}')
+        elif global_config[key] != value:
+            warnings_list.append(
+                f'User set global-config.{key} to {global_config[key]!r} ({intent} {value!r}). '
+                'Respecting user value.',
+            )
+
+    if user_settings is None:
+        user_settings = {}
+    env_raw = user_settings.get('env')
+    if not isinstance(env_raw, dict):
+        env_raw = {}
+        user_settings['env'] = env_raw
+    env_section = cast(dict[str, Any], env_raw)
+    for key, value in PROFILE_RELEASE_ENV_CONTROLS:
+        if key not in env_section:
+            env_section[key] = value
+            auto_injected.append(f'user-settings.env.{key}: "{value}"')
+        elif env_section[key] is None:
+            warnings_list.append(
+                f'User set user-settings.env.{key} to null: config.json leaves it out, and the '
+                f"profile's launcher still exports {key}={value} to every session it starts. "
+                'Respecting user value.',
+            )
+        elif not _env_control_enabled(env_section[key]):
+            warnings_list.append(
+                f'User set user-settings.env.{key} to {env_section[key]!r} ({intent} {value!r}). '
+                'Respecting user value.',
+            )
+    auto_injected.append(
+        'launch.sh: export ' + ' '.join(f'{key}={value}' for key, value in PROFILE_RELEASE_ENV_CONTROLS),
+    )
+
+    if not other_profile_pinned:
+        global_config, user_settings, os_env_variables = _remove_auto_update_controls(
+            global_config, user_settings, os_env_variables,
+        )
+        global_config, user_settings, os_env_variables = _remove_ide_extension_controls(
+            global_config, user_settings, os_env_variables,
+        )
+
+    return global_config, user_settings, os_env_variables, warnings_list, auto_injected
+
+
+def profile_release_plugin_note(
+    user_settings: dict[str, Any] | None,
+    os_env_variables: dict[str, Any] | None,
+) -> str | None:
+    """Tell the summary of a profile that runs its own release that its plugins do not update by themselves.
+
+    The DISABLE_AUTOUPDATER and DISABLE_UPDATES the profile's launcher exports
+    also switch Claude Code's plugin auto-update off, and
+    FORCE_AUTOUPDATE_PLUGINS turns it back on for the marketplaces whose
+    auto-update is on; the profile's os-env-variables reach every session
+    through the env loader its launcher sources.
+
+    Args:
+        user_settings: The resolved user-settings section, or None.
+        os_env_variables: The resolved os-env-variables section, or None.
+
+    Returns:
+        The summary row, or None when the configuration declares
+        FORCE_AUTOUPDATE_PLUGINS itself, in user-settings.env or
+        os-env-variables, whatever its value.
+    """
+    env_section = user_settings.get('env') if isinstance(user_settings, dict) else None
+    if isinstance(env_section, dict) and PLUGIN_AUTO_UPDATE_KEY in env_section:
+        return None
+    if isinstance(os_env_variables, dict) and PLUGIN_AUTO_UPDATE_KEY in os_env_variables:
+        return None
+    return (
+        "Plugins: no automatic updates in this profile's sessions, whose launcher switches Claude Code's "
+        f'updates off; {PLUGIN_AUTO_UPDATE_KEY}: "1" in os-env-variables turns them on for the marketplaces '
+        'with auto-update enabled'
+    )
 
 
 def apply_skills_sync_settings(
@@ -11550,6 +11803,9 @@ def display_installation_summary(
         _print(f'    {Colors.YELLOW}Warning: {plan.claude_install_warning}{Colors.NC}')
     if plan.runs_own_release:
         _print('  * Machine Claude Code binary: left unchanged')
+        plugin_note = profile_release_plugin_note(plan.user_settings, plan.os_env_variables)
+        if plugin_note is not None:
+            _print(f'  * {plugin_note}')
     # An isolated run lists its pin among the machine-wide writes below
     if plan.pin_effect and not plan.command_names:
         _print(f'  * {plan.pin_effect}')
@@ -12708,7 +12964,8 @@ def partition_os_env_variables(
     A base run writes every entry to the OS environment, so everything is
     OS-level and nothing goes to a loader. An isolated run writes only the
     MACHINE_WIDE_ENV_CONTROLS entries to the OS environment -- they hold the
-    one Claude Code binary every profile uses -- and every other entry to its
+    machine's Claude Code binary, which every profile without a release of
+    its own runs -- and every other entry to its
     own env loader files, so a profile's variables reach that profile's
     sessions and nothing else on the machine. A machine-wide control never
     enters a loader file: an unset line there would strip the control from
@@ -29612,8 +29869,13 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         elif claude_code_version is not None:
             info(f'Claude Code version specified: {claude_code_version} (will install latest available)')
 
+        # The version this run pins on the machine's Claude Code binary: a
+        # profile that runs its own release pins nothing there, whatever its
+        # claude-code-version names
+        machine_pin = None if profile_mode else claude_code_version_normalized
+
         # Set process env early to prevent CLI auto-install during installation
-        if claude_code_version_normalized is not None:
+        if machine_pin is not None:
             os.environ[IDE_SKIP_AUTO_INSTALL_KEY] = IDE_SKIP_AUTO_INSTALL_VALUE
 
         # What this run leaves to its source, named in the summaries and at
@@ -29634,21 +29896,21 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             user_settings, global_config=global_config,
         )
 
-        # The machine has one Claude Code binary, so the auto-update and
-        # IDE extension controls that hold it at a pinned version are
-        # machine-global. Read the profile manifests once to learn whether
-        # any OTHER installed profile still pins a version; while one does,
-        # this run keeps the controls in place instead of removing them. The
-        # stale source this run refreshes first, and the dependents that
-        # refresh covers, are rewritten to this configuration's pin before
+        # The controls that hold the machine's Claude Code binary at a pinned
+        # version are machine-global, because every profile without a release
+        # of its own runs that binary. Read the profile manifests once to
+        # learn whether any OTHER installed profile still pins a version; while
+        # one does, this run keeps the controls in place instead of removing
+        # them. The stale source this run refreshes first, and the dependents
+        # that refresh covers, are rewritten to this configuration's pin before
         # this profile installs, so their recorded pins are not read.
         profile_pin_scan = _other_profile_pins(
             get_real_user_home(), primary_command_name,
             pending=frozenset(source_refresh.covered_profiles()) if source_refresh is not None else frozenset(),
         )
         other_profile_pinned = profile_pin_scan.other_profile_pinned
-        machine_pinned = claude_code_version_normalized is not None or other_profile_pinned
-        if claude_code_version_normalized is None and other_profile_pinned:
+        machine_pinned = machine_pin is not None or other_profile_pinned
+        if machine_pin is None and other_profile_pinned:
             info(_pinned_elsewhere_message(profile_pin_scan))
         # Only an unpinned run that installs next to a pinned profile needs to
         # know what is installed, so the probe does not run a binary on any
@@ -29664,41 +29926,54 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             ),
         )
 
-        # Apply automatic auto-update settings based on version pinning
-        (
-            global_config,
-            user_settings,
-            os_env_variables,
-            auto_update_warnings,
-            auto_injected_items,
-        ) = apply_auto_update_settings(
-            claude_code_version_normalized,
-            global_config,
-            user_settings,
-            os_env_variables,
-            other_profile_pinned=other_profile_pinned,
-        )
-        for warn_msg in auto_update_warnings:
+        if profile_mode:
+            # A release of the profile's own is held by the profile's own
+            # files alone; toward the machine the run is an unpinned one
+            (
+                global_config,
+                user_settings,
+                os_env_variables,
+                control_warnings,
+                auto_injected_items,
+            ) = apply_profile_release_settings(
+                global_config,
+                user_settings,
+                os_env_variables,
+                other_profile_pinned=other_profile_pinned,
+            )
+        else:
+            # Apply automatic auto-update settings based on version pinning
+            (
+                global_config,
+                user_settings,
+                os_env_variables,
+                control_warnings,
+                auto_injected_items,
+            ) = apply_auto_update_settings(
+                claude_code_version_normalized,
+                global_config,
+                user_settings,
+                os_env_variables,
+                other_profile_pinned=other_profile_pinned,
+            )
+            # Apply automatic IDE extension auto-install settings based on version pinning
+            (
+                global_config,
+                user_settings,
+                os_env_variables,
+                ide_ext_warnings,
+                ide_ext_auto_injected,
+            ) = apply_ide_extension_settings(
+                claude_code_version_normalized,
+                global_config,
+                user_settings,
+                os_env_variables,
+                other_profile_pinned=other_profile_pinned,
+            )
+            control_warnings.extend(ide_ext_warnings)
+            auto_injected_items.extend(ide_ext_auto_injected)
+        for warn_msg in control_warnings:
             warning(warn_msg)
-
-        # Apply automatic IDE extension auto-install settings based on version pinning
-        (
-            global_config,
-            user_settings,
-            os_env_variables,
-            ide_ext_warnings,
-            ide_ext_auto_injected,
-        ) = apply_ide_extension_settings(
-            claude_code_version_normalized,
-            global_config,
-            user_settings,
-            os_env_variables,
-            other_profile_pinned=other_profile_pinned,
-        )
-        for warn_msg in ide_ext_warnings:
-            warning(warn_msg)
-        # Merge auto-injected items from both auto-update and IDE extension management
-        auto_injected_items.extend(ide_ext_auto_injected)
 
         # A linked skills/ directory belongs to the source profile, so the
         # claude.ai skill sync of this profile is switched off
@@ -30402,9 +30677,12 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # Step 15: Write global config
         print()
         print(f'{Colors.CYAN}Step 15: Writing global config...{Colors.NC}')
-        global_config = _propagate_install_method(
-            global_config, primary_command_name, auto_injected_items,
-        )
+        # A profile that runs its own release got its installMethod before the
+        # summary; the machine's recorded one describes the machine's binary
+        if not profile_mode:
+            global_config = _propagate_install_method(
+                global_config, primary_command_name, auto_injected_items,
+            )
         if global_config:
             if write_global_config(
                 global_config,
@@ -30417,9 +30695,11 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             info('No global config to write')
 
         # Step 16: Cleanup stale auto-update and IDE extension controls in
-        # this profile's own files; stale copies in other profiles are
-        # listed and left alone.
-        stale_controls_elsewhere = _run_stale_controls_cleanup(
+        # this profile's own files -- none for a profile that runs its own
+        # release, whose files hold that release; stale copies in other
+        # profiles are listed and left alone.
+        stale_controls_step = _keep_profile_release_controls if profile_mode else _run_stale_controls_cleanup
+        stale_controls_elsewhere = stale_controls_step(
             machine_pinned=machine_pinned,
             user_declared_keys=user_declared_control_keys,
             profile_dir=isolated_config_dir,
