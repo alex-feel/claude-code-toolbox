@@ -5,23 +5,25 @@ mocked tests: every existing confirmation test patched
 _get_user_confirmation to return a clean string, while the real read path
 returned the terminal's queued cursor-position report glued to the typed
 answer (``ESC[24;80Ry``), cancelling the installation on a visually clean
-``y``. These tests exercise the REAL code path: a forked child whose
+``y``. These tests exercise the REAL code path: a child process whose
 controlling terminal is a pty and whose stdin is /dev/null (the curl | bash
 shape), reading through _get_user_confirmation and confirm_installation
 exactly as production does.
 
-The POSIX-only modules (pty) and constants (WNOHANG, SIGKILL) are accessed
-dynamically because the type checkers analyze this file for the Windows
-platform too, where the tests are skipped.
+The child is a fresh interpreter started through subprocess in a session of
+its own, and it takes the pty as its controlling terminal itself before the
+probe code runs, so the test process never runs Python code in a forked copy
+of itself. The POSIX-only pty module is accessed dynamically because the
+type checkers analyze this file for the Windows platform too, where the
+tests are skipped.
 """
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import os
 import select
-import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -35,8 +37,18 @@ pytestmark = pytest.mark.skipif(
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-_WNOHANG: int = getattr(os, 'WNOHANG', 1)
-_SIGKILL: int = getattr(signal, 'SIGKILL', 9)
+
+# Runs first in every probe child. The child starts as the leader of a new
+# session with no controlling terminal; TIOCSCTTY makes the pty slave it
+# received its controlling terminal (and its process group the terminal's
+# foreground group), so the production code reaches the pty through
+# /dev/tty. The passed descriptor is closed afterwards, leaving the probe
+# with only stdin, stdout and stderr open, as in a curl | bash run.
+TAKE_CONTROLLING_TERMINAL = '''
+import fcntl, os, termios
+fcntl.ioctl({tty_fd}, termios.TIOCSCTTY, 0)
+os.close({tty_fd})
+'''
 
 CONFIRMATION_PROBE = '''
 import sys, time
@@ -69,22 +81,13 @@ print('RESULT=' + repr(result))
 '''
 
 
-def _reap_child(pid: int) -> None:
+def _reap_child(process: subprocess.Popen[bytes]) -> None:
     """Wait for the probe child, force-killing it if it lingers."""
-    deadline = time.time() + 10
-    while time.time() < deadline:
-        try:
-            done, _ = os.waitpid(pid, _WNOHANG)
-        except ChildProcessError:
-            return
-        if done:
-            return
-        time.sleep(0.05)
     try:
-        os.kill(pid, _SIGKILL)
-        os.waitpid(pid, 0)
-    except (ProcessLookupError, ChildProcessError, OSError):
-        pass
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def _run_pty_probe(
@@ -98,9 +101,9 @@ def _run_pty_probe(
 ) -> tuple[str, str]:
     """Run a probe in a child whose controlling terminal is a fresh pty.
 
-    The child's stdin is redirected to /dev/null before exec, so the
-    production /dev/tty fallback is the only interactive channel -- the
-    same shape as a curl | bash install.
+    The child's stdin is the null device and its stdout and stderr are the
+    pty, so the production /dev/tty fallback is the only interactive
+    channel -- the same shape as a curl | bash install.
 
     Args:
         code_template: Python source with {repo} and {delay} placeholders.
@@ -124,12 +127,26 @@ def _run_pty_probe(
     """
     pty_module: Any = importlib.import_module('pty')
 
-    pid, master = pty_module.fork()
-    if pid == 0:  # pragma: no cover - child process
-        devnull = os.open(os.devnull, os.O_RDONLY)
-        os.dup2(devnull, 0)
-        code = code_template.format(repo=str(REPO_ROOT), delay=delay)
-        os.execv(sys.executable, [sys.executable, '-c', code])
+    master, slave = pty_module.openpty()
+    code = (TAKE_CONTROLLING_TERMINAL + code_template).format(
+        repo=str(REPO_ROOT), delay=delay, tty_fd=slave,
+    )
+    try:
+        process = subprocess.Popen(
+            [sys.executable, '-c', code],
+            stdin=subprocess.DEVNULL,
+            stdout=slave,
+            stderr=slave,
+            pass_fds=(slave,),
+            start_new_session=True,
+        )
+    except BaseException:
+        os.close(master)
+        raise
+    finally:
+        # The child holds its own copies of the slave; closing this one lets
+        # the master report EOF or EIO as soon as the child exits.
+        os.close(slave)
 
     buffer = b''
     sent = False
@@ -166,10 +183,9 @@ def _run_pty_probe(
                 timed_out = False
                 break
         if timed_out:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                os.kill(pid, _SIGKILL)
+            process.kill()
     finally:
-        _reap_child(pid)
+        _reap_child(process)
         os.close(master)
 
     if timed_out:
