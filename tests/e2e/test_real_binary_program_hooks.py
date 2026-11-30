@@ -25,15 +25,10 @@ Skipped when the binary is absent; CLAUDE_CODE_TOOLBOX_REQUIRE_REAL_BINARY=1
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import os
 import shutil
-import subprocess
-import sys
 import uuid
-import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +38,8 @@ import pytest
 
 from scripts import setup_environment
 from tests.e2e import linked_entries_support as support
+from tests.e2e.console_script_support import ConsoleScriptEnvironment
+from tests.e2e.console_script_support import build_wheel
 from tests.e2e.fake_anthropic_api import FakeAnthropicServer
 
 _REQUIRE_REAL_BINARY = os.environ.get('CLAUDE_CODE_TOOLBOX_REQUIRE_REAL_BINARY') == '1'
@@ -76,41 +73,6 @@ def main() -> None:
 '''
 
 
-def _record_row(name: str, data: bytes) -> str:
-    """Return the RECORD row of one wheel member."""
-    digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode('ascii')
-    return f'{name},sha256={digest},{len(data)}'
-
-
-def _build_wheel(directory: Path, program: str, module: str, marker: Path) -> Path:
-    """Build a wheel whose only console script is ``program``, running ``module``.main().
-
-    Args:
-        directory: Where the wheel is written.
-        program: The console script's name.
-        module: The importable module name, also the distribution name.
-        marker: The file the program appends its records to.
-
-    Returns:
-        The wheel's path.
-    """
-    dist_info = f'{module}-0.0.0.dist-info'
-    members = {
-        f'{module}.py': _PROGRAM_SOURCE.format(marker=str(marker)),
-        f'{dist_info}/METADATA': f'Metadata-Version: 2.1\nName: {module}\nVersion: 0.0.0\n',
-        f'{dist_info}/WHEEL': 'Wheel-Version: 1.0\nGenerator: e2e\nRoot-Is-Purelib: true\nTag: py3-none-any\n',
-        f'{dist_info}/entry_points.txt': f'[console_scripts]\n{program} = {module}:main\n',
-    }
-    rows = [_record_row(name, text.encode('utf-8')) for name, text in members.items()]
-    rows.append(f'{dist_info}/RECORD,,')
-    wheel = directory / f'{module}-0.0.0-py3-none-any.whl'
-    with zipfile.ZipFile(wheel, 'w') as archive:
-        for name, text in members.items():
-            archive.writestr(name, text)
-        archive.writestr(f'{dist_info}/RECORD', '\n'.join(rows) + '\n')
-    return wheel
-
-
 def install_program(directory: Path, program: str, marker: Path) -> Path:
     """Install ``program`` as a console script into a fresh virtual environment, offline.
 
@@ -128,24 +90,13 @@ def install_program(directory: Path, program: str, marker: Path) -> Path:
     """
     uv = shutil.which('uv')
     assert uv is not None, 'the suite runs under uv, so uv is on PATH'
-    directory.mkdir(parents=True)
-    env = {key: value for key, value in os.environ.items() if key != 'VIRTUAL_ENV'}
-    env.update({'UV_CACHE_DIR': str(directory / 'uv-cache'), 'UV_PYTHON_DOWNLOADS': 'never'})
-    wheel = _build_wheel(directory, program, program.replace('-', '_'), marker)
-    venv = directory / 'venv'
-    scripts = venv / ('Scripts' if sys.platform == 'win32' else 'bin')
-    python = scripts / ('python.exe' if sys.platform == 'win32' else 'python')
-    for command in (
-        [uv, 'venv', str(venv), '--python', sys.executable, '--no-config'],
-        [uv, 'pip', 'install', '--python', str(python), '--offline', '--no-config', str(wheel)],
-    ):
-        completed = subprocess.run(
-            command, cwd=directory, env=env, capture_output=True, text=True, check=False, timeout=120,
-        )
-        assert completed.returncode == 0, f'{command}\n{completed.stdout}\n{completed.stderr}'
-    executable = scripts / (f'{program}.exe' if sys.platform == 'win32' else program)
-    assert executable.is_file(), sorted(path.name for path in scripts.iterdir())
-    return scripts
+    module = program.replace('-', '_')
+    environment = ConsoleScriptEnvironment(directory, uv)
+    wheel = build_wheel(
+        directory, module, {f'{module}.py': _PROGRAM_SOURCE.format(marker=str(marker))}, {program: f'{module}:main'},
+    )
+    environment.install(wheel)
+    return environment.executable(program).parent
 
 
 @dataclass

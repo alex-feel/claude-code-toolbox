@@ -1,11 +1,15 @@
 """E2E test fixtures providing filesystem isolation and configuration loading.
 
 This module provides comprehensive fixtures for E2E testing of setup_environment.py.
-All fixtures use function scope for complete test isolation.
+Every fixture uses function scope for complete test isolation, except
+stub_releases, a session-wide builder of stub Claude Code releases whose
+programs every test may run.
 """
 
+import shutil
 import sys
 from collections.abc import Generator
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -26,6 +30,8 @@ from tests.e2e.node_upgrade_support import CONFINEMENT_VARIABLE as NODE_CONFINEM
 from tests.e2e.node_upgrade_support import RECORD_VARIABLE as NODE_RECORD_VARIABLE
 from tests.e2e.node_upgrade_support import NodeCommandRecorder
 from tests.e2e.node_upgrade_support import replacements as node_upgrade_replacements
+from tests.e2e.release_channel_support import FakeReleaseChannel
+from tests.e2e.release_channel_support import StubReleases
 from tests.e2e.user_environment_fake import ENVIRONMENT_VARIABLE as USER_ENVIRONMENT_VARIABLE
 from tests.e2e.user_environment_fake import FakeUserEnvironment
 from tests.e2e.user_environment_fake import replacements as user_environment_replacements
@@ -543,3 +549,26 @@ def mock_repo_path() -> Path:
         )
 
     return repo_path
+
+
+@pytest.fixture(scope='session')
+def stub_releases(tmp_path_factory: pytest.TempPathFactory) -> StubReleases:
+    """Build stub Claude Code releases on demand, once per version for the whole session.
+
+    uv is resolved here, when the fixture is first requested, because a
+    setup run inside a test can rebuild PATH.
+
+    Returns:
+        The builder; its stub programs live in a session temporary directory.
+    """
+    return StubReleases(tmp_path_factory.mktemp('stub-releases'), shutil.which('uv'))
+
+
+@pytest.fixture
+def release_channel() -> Iterator[FakeReleaseChannel]:
+    """Serve releases in the release bucket's layout from 127.0.0.1 for one test."""
+    channel = FakeReleaseChannel().start()
+    try:
+        yield channel
+    finally:
+        channel.stop()
