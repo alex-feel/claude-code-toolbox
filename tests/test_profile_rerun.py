@@ -873,7 +873,7 @@ class TestSummaryLines:
 
     def test_pin_effect_line(self) -> None:
         assert setup_environment.pin_effect_line('2.1.280', None, []) == (
-            'Claude Code version pin 2.1.280: holds the binary every profile uses'
+            'Claude Code version pin 2.1.280: holds the machine binary, which no other installed profile runs'
         )
         assert setup_environment.pin_effect_line('2.1.280', '2.1.280', ['a', 'base']) == (
             'Claude Code version pin 2.1.280: holds the binary at 2.1.280 for the other installed profile(s) a, base'
@@ -1382,11 +1382,11 @@ class TestMachineWideWritesPinEffect:
             writes = setup_environment.collect_machine_wide_writes(
                 profile_dir=tmp_path / '.claude' / 'p', command_names=['p'], skip_install=True, install_version=None,
                 keep_installed=False, pinned_version='2.1.280', ide_clis=[], os_level_env={}, mcp_servers=[],
-                files_to_download=[], has_dependency_commands=False,
+                files_to_download=[], has_dependency_commands=False, machine_binary_users='base, p',
                 pin_effect='Claude Code version pin 2.1.280: holds the binary at 2.1.280 for base',
             )
         assert 'Claude Code version pin 2.1.280: holds the binary at 2.1.280 for base' in writes
-        assert 'Claude Code version pin 2.1.280: holds the binary every profile uses' not in writes
+        assert 'Claude Code version pin 2.1.280: holds the machine binary, which no other installed profile runs' not in writes
 
 
 def _mock_shell_execute() -> MagicMock:

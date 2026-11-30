@@ -5389,13 +5389,19 @@ class _ProfilePinScan(NamedTuple):
 def _read_profile_pin(manifest_path: Path) -> _ProfilePin | None:
     """Classify one profile manifest for the machine-wide pin question.
 
+    A profile whose manifest records a release of its own
+    (claude_code_binary) runs that release, so it holds no pin of the
+    machine's binary; a claude_code_binary record of another shape leaves
+    unknown which binary the profile runs.
+
     Args:
         manifest_path: Path to a profile's manifest.json.
 
     Returns:
         The profile's pin state, _UNDETERMINED_PIN when the file exists but
-        cannot be read or parsed as a JSON object, or None when no manifest
-        exists at the path (no profile is recorded there).
+        cannot be read or parsed as a JSON object or its claude_code_binary
+        record has another shape, or None when no manifest exists at the
+        path (no profile is recorded there).
     """
     try:
         raw = manifest_path.read_text(encoding='utf-8')
@@ -5410,10 +5416,15 @@ def _read_profile_pin(manifest_path: Path) -> _ProfilePin | None:
         return _UNDETERMINED_PIN
     if not isinstance(content, dict):
         return _UNDETERMINED_PIN
+    manifest = cast(dict[str, Any], content)
+    try:
+        own_release = profile_release_record(manifest) is not None
+    except ValueError:
+        return _UNDETERMINED_PIN
 
-    name_raw = content.get('name')
+    name_raw = manifest.get('name')
     name = name_raw.strip() or None if isinstance(name_raw, str) else None
-    pin = content.get(MANIFEST_VERSION_PIN_KEY)
+    pin = None if own_release else manifest.get(MANIFEST_VERSION_PIN_KEY)
     version = pin.strip() or None if isinstance(pin, str) else None
     return _ProfilePin(
         name=name,
@@ -5428,10 +5439,12 @@ def _other_profile_pins(
 ) -> _ProfilePinScan:
     """Read which installed profiles OTHER than this run's pin a Claude Code version.
 
-    One machine has one Claude Code binary, so the controls that hold it at
-    a pinned version (DISABLE_AUTOUPDATER, DISABLE_UPDATES, autoUpdates, and
-    their IDE extension counterparts) are machine-global. A run may
-    therefore remove them only when no installed profile still needs them.
+    The machine's Claude Code binary serves every profile that runs no
+    release of its own, so the controls that hold it at a pinned version
+    (DISABLE_AUTOUPDATER, DISABLE_UPDATES, autoUpdates, and their IDE
+    extension counterparts) are machine-global. A run may therefore remove
+    them only when no installed profile still needs them; a profile that
+    runs its own release (_read_profile_pin()) pins nothing here.
 
     Every toolbox-managed profile records its own pin in a manifest: the
     base profile in ~/.claude/manifest.json, each isolated profile in
@@ -11078,6 +11091,7 @@ def collect_machine_wide_writes(
     mcp_servers: list[dict[str, Any]],
     files_to_download: list[dict[str, Any]],
     has_dependency_commands: bool,
+    machine_binary_users: str,
     pin_effect: str | None = None,
     scheduled_update: 'ScheduledUpdatePlan | None' = None,
     node_upgrade: 'NodeUpgradePlan | None' = None,
@@ -11088,9 +11102,10 @@ def collect_machine_wide_writes(
     """Name every write of an isolated run that reaches beyond its profile.
 
     An isolated run keeps its files inside its profile directory, so the
-    writes that leave it are the ones every profile on the machine shares:
-    the one Claude Code binary and the installMethod the installer records
-    in the base ~/.claude.json, a version pin holding that binary, the IDE
+    writes that leave it are the ones other profiles on the machine share:
+    the machine's Claude Code binary, which every profile that runs no
+    release of its own uses, and the installMethod the installer records in
+    the base ~/.claude.json, a version pin holding that binary, the IDE
     extension Step 2 installs at that pin into every detected VS Code
     family IDE, the Node.js installation or upgrade of Step 5, the
     machine-wide environment controls, the command wrappers in
@@ -11115,6 +11130,9 @@ def collect_machine_wide_writes(
         files_to_download: The resolved files-to-download list.
         has_dependency_commands: Whether any dependency command runs on
             this platform.
+        machine_binary_users: The profiles the machine's binary serves,
+            this run's included (format_machine_binary_users()), named by
+            the binary row.
         pin_effect: The pin_effect_line() of this run's pin, naming the
             other installed profiles, or None to describe the pin alone.
         scheduled_update: The run's decision about the profile's daily
@@ -11145,10 +11163,11 @@ def collect_machine_wide_writes(
         writes.append(f"Claude Code installer: {prepared} (the machine's Claude Code binary is left unchanged)")
     if not skip_install:
         version = install_version or 'latest'
+        served = f'(machine binary; used by {machine_binary_users})'
         if keep_installed:
-            writes.append(f'Claude Code binary: keep the installed version {version} (used by every profile)')
+            writes.append(f'Claude Code binary: keep the installed version {version} {served}')
         else:
-            writes.append(f'Claude Code binary: install or upgrade to {version} (used by every profile)')
+            writes.append(f'Claude Code binary: install or upgrade to {version} {served}')
         writes.append(
             f'{get_real_user_home() / ".claude.json"}: {INSTALL_METHOD_KEY}, recorded by the '
             'Claude Code installer when it installs, upgrades or migrates the binary',
@@ -27407,19 +27426,72 @@ def remove_dropped_command_wrappers(previous_names: list[str], current_names: li
     return dropped
 
 
+def machine_binary_profiles(
+    profiles: Sequence[InstalledProfile], *, this_profile: str, pending: Iterable[str] = (),
+) -> list[str]:
+    """Name the other installed profiles the machine's Claude Code binary serves.
+
+    A profile whose manifest records a release of its own runs that release
+    and is left out. A manifest that cannot be read, or whose record has
+    another shape, cannot say so, and its profile counts as one the
+    machine's binary serves. So do the profiles this run's pipeline
+    rewrites to its own configuration (a stale source refreshed first and
+    the dependents its refresh covers), whatever they record now.
+
+    Args:
+        profiles: The installed profiles (installed_profiles()).
+        this_profile: This run's profile, which is left out.
+        pending: Display names of the profiles this run rewrites to its
+            configuration, compared case-insensitively.
+
+    Returns:
+        The display names, in installed-profile order.
+    """
+    pending_folded = {name.casefold() for name in pending}
+    names: list[str] = []
+    for profile in profiles:
+        if profile.name == this_profile:
+            continue
+        if profile.name.casefold() not in pending_folded:
+            try:
+                if profile_release_record(profile.manifest) is not None:
+                    continue
+            except ValueError:
+                pass  # A record of another shape cannot place the profile on a release of its own
+        names.append(profile.name)
+    return names
+
+
+def format_machine_binary_users(this_profile: str, other_profiles: Iterable[str]) -> str:
+    """Render the profiles the machine's binary serves, for the rows of a run that runs it.
+
+    Args:
+        this_profile: This run's profile.
+        other_profiles: The other profiles the machine's binary serves
+            (machine_binary_profiles()).
+
+    Returns:
+        The names joined by commas, the base profile first and the rest in
+        sorted order.
+    """
+    names = {this_profile, *other_profiles}
+    return ', '.join(sorted(names, key=lambda name: (name != LINK_SOURCE_BASE, name)))
+
+
 def pin_effect_line(pinned_version: str, installed_version: str | None, other_profiles: list[str]) -> str:
-    """Describe what a run's version pin does to the binary other profiles use.
+    """Describe what a run's version pin does to the machine binary other profiles use.
 
     Args:
         pinned_version: The version this run pins.
         installed_version: The version installed now, or None when unknown.
-        other_profiles: Display names of the other installed profiles.
+        other_profiles: Display names of the other installed profiles the
+            machine's binary serves (machine_binary_profiles()).
 
     Returns:
         One summary line.
     """
     if not other_profiles:
-        return f'Claude Code version pin {pinned_version}: holds the binary every profile uses'
+        return f'Claude Code version pin {pinned_version}: holds the machine binary, which no other installed profile runs'
     profiles = ', '.join(other_profiles)
     if installed_version and installed_version != pinned_version:
         return (
@@ -29771,11 +29843,16 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         plan.run_all_commands = args.run_all_commands
         plan.node_upgrade = node_upgrade_plan if runs_nodejs_step else None
 
-        # A pin holds or moves the one binary the other installed profiles
-        # use, so the summary names them; the installed version is probed
-        # only when the pin has other profiles to affect. The release of a
-        # profile that runs its own is no machine pin.
-        other_profile_names = [profile.name for profile in installed if profile.name != profile_name]
+        # A pin holds or moves the machine binary, which the other installed
+        # profiles without a release of their own use, so the summary names
+        # them; the installed version is probed only when the pin has other
+        # profiles to affect. The release of a profile that runs its own is
+        # no machine pin. The stale source this run refreshes first and the
+        # dependents that refresh covers take this run's configuration.
+        other_profile_names = machine_binary_profiles(
+            installed, this_profile=profile_name,
+            pending=source_refresh.covered_profiles() if source_refresh is not None else (),
+        )
         if claude_code_version_normalized is not None and not profile_mode:
             plan.pin_effect = pin_effect_line(
                 claude_code_version_normalized,
@@ -29812,6 +29889,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 mcp_servers=plan.mcp_servers,
                 files_to_download=plan.files_to_download,
                 has_dependency_commands=bool(plan.dependency_commands),
+                machine_binary_users=format_machine_binary_users(profile_name, other_profile_names),
                 pin_effect=plan.pin_effect,
                 scheduled_update=scheduled_update_plan,
                 node_upgrade=plan.node_upgrade,

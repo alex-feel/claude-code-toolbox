@@ -886,7 +886,7 @@ class TestMachineWideRow:
         writes = setup_environment.collect_machine_wide_writes(
             profile_dir=tmp_path / 'p', command_names=[], skip_install=True, install_version=None,
             keep_installed=False, pinned_version=None, ide_clis=[], os_level_env={}, mcp_servers=[],
-            files_to_download=[], has_dependency_commands=False, leftover_mcp_servers=['proj-srv'],
+            files_to_download=[], has_dependency_commands=False, machine_binary_users='p', leftover_mcp_servers=['proj-srv'],
         )
 
         assert writes == ['.mcp.json in the working directory: remove leftover project-scope MCP server(s) proj-srv']

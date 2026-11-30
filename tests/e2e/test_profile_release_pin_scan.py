@@ -1,0 +1,165 @@
+"""E2E tests for what a run of the machine's binary reads from profiles that run a release of their own.
+
+A profile with ``claude-code-binary: profile`` runs its own release, so the
+machine's binary in ``~/.local/bin`` serves only the other profiles. A run
+of the machine's binary names those profiles, and only those, in its
+pin-effect line and its machine-wide binary rows, and its pin scan never
+counts a profile that runs its own release. A manifest whose
+``claude_code_binary`` record has a shape the setup does not write cannot
+say which binary its profile runs: it counts as a manifest that cannot be
+read, so the machine-global controls stay in place and the profile is named
+among the ones the machine's binary serves. Every run goes through main()
+in an isolated home.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.e2e.profile_release_support import INSTALL
+from tests.e2e.profile_release_support import profile_config
+from tests.e2e.profile_release_support import release_binary
+from tests.e2e.profile_support import run_main
+from tests.e2e.profile_support import write_config
+from tests.e2e.release_channel_support import StubReleases
+
+PIN = '2.1.80'
+_ANSI = re.compile(r'\x1b\[[0-9;]*m')
+UNREADABLE = (
+    'An installed profile manifest could not be read, so a version pin on another profile cannot be ruled out; '
+    'auto-update and IDE extension controls are left in place.'
+)
+
+
+@pytest.fixture
+def configs(tmp_path: Path) -> Path:
+    """A directory for the configurations of a test, outside the isolated home."""
+    directory = tmp_path / 'configs'
+    directory.mkdir()
+    return directory
+
+
+def _install_own(claude_dir: Path, stub_releases: StubReleases, configs: Path, name: str = 'own') -> None:
+    """Install the profile ``name`` running its own release 2.1.900, from a file already in place."""
+    stub_releases.write(release_binary(claude_dir, name), '2.1.900')
+    cfg = write_config(configs, f'{name}.yaml', profile_config('2.1.900', name=name))
+    assert run_main([str(cfg), '--skip-install', *INSTALL]) == 0
+
+
+def _install_machine(configs: Path, name: str) -> None:
+    """Install the profile ``name`` running the machine's binary, unpinned."""
+    cfg = write_config(configs, f'{name}.yaml', {'name': name, 'command-names': [name]})
+    assert run_main([str(cfg), '--skip-install', *INSTALL]) == 0
+
+
+def _machine_run(configs: Path, name: str, *, pin: str | None, extra: list[str] | None = None) -> int:
+    """Preview a run of the profile ``name`` on the machine's binary, pinned to ``pin`` or not."""
+    config: dict[str, Any] = {'name': name, 'command-names': [name]}
+    if pin is not None:
+        config['claude-code-version'] = pin
+    cfg = write_config(configs, f'{name}.yaml', config)
+    return run_main([str(cfg), '--dry-run', *(extra or [])])
+
+
+def output(capsys: pytest.CaptureFixture[str]) -> str:
+    """Return everything the run printed, color codes stripped and Windows line endings normalized."""
+    captured = capsys.readouterr()
+    return _ANSI.sub('', captured.out + captured.err).replace('\r\n', '\n')
+
+
+def _set_record(claude_dir: Path, name: str, record: object) -> None:
+    path = claude_dir / name / 'manifest.json'
+    manifest: dict[str, Any] = json.loads(path.read_text(encoding='utf-8'))
+    manifest['claude_code_binary'] = record
+    path.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+
+
+@pytest.mark.usefixtures('e2e_isolated_home')
+class TestPinScan:
+    """The machine's binary serves the profiles that run no release of their own, and only those."""
+
+    def test_pinned_machine_run_names_only_the_profiles_of_the_machine_binary(
+        self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, configs: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A profile running its own release is named neither by the pin nor by the binary row."""
+        _install_own(e2e_isolated_home['claude_dir'], stub_releases, configs)
+        _install_machine(configs, 'mach')
+        capsys.readouterr()
+
+        assert _machine_run(configs, 'pinned', pin=PIN) == 0
+
+        printed = output(capsys)
+        assert f'[machine-wide] Claude Code binary: install or upgrade to {PIN} (machine binary; used by mach, pinned)' in (
+            printed
+        )
+        assert (
+            f'[machine-wide] Claude Code version pin {PIN}: holds the binary at {PIN} for the other installed '
+            'profile(s) mach'
+        ) in printed
+
+    def test_pin_beside_only_own_release_profiles_holds_the_binary_of_this_profile_alone(
+        self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, configs: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """With every other profile on a release of its own, the pin affects no other installed profile."""
+        _install_own(e2e_isolated_home['claude_dir'], stub_releases, configs)
+        capsys.readouterr()
+
+        assert _machine_run(configs, 'pinned', pin=PIN) == 0
+
+        printed = output(capsys)
+        assert f'[machine-wide] Claude Code binary: install or upgrade to {PIN} (machine binary; used by pinned)' in (
+            printed
+        )
+        assert (
+            f'[machine-wide] Claude Code version pin {PIN}: holds the machine binary, which no other installed '
+            'profile runs'
+        ) in printed
+
+    def test_unpinned_run_beside_an_own_release_profile_removes_the_controls(
+        self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, configs: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A profile on its own release holds no machine pin, so an unpinned run may remove the controls."""
+        _install_own(e2e_isolated_home['claude_dir'], stub_releases, configs)
+        capsys.readouterr()
+
+        assert _machine_run(configs, 'mach', pin=None, extra=['--skip-install']) == 0
+
+        printed = output(capsys)
+        assert 'pins a Claude Code version' not in printed
+        assert UNREADABLE not in printed
+        assert '[machine-wide] OS environment: delete DISABLE_UPDATES' in printed
+
+    @pytest.mark.parametrize(
+        'record',
+        [{'version': '2.1.900'}, 'own', ['2.1.900']],
+        ids=['missing-fields', 'text', 'list'],
+    )
+    def test_record_in_another_shape_counts_as_an_unreadable_manifest(
+        self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, configs: Path,
+        capsys: pytest.CaptureFixture[str], record: object,
+    ) -> None:
+        """The scan fails closed: the controls stay, the info line says why, and the profile counts as the machine's."""
+        claude_dir = e2e_isolated_home['claude_dir']
+        _install_own(claude_dir, stub_releases, configs)
+        _set_record(claude_dir, 'own', record)
+        capsys.readouterr()
+
+        assert _machine_run(configs, 'mach', pin=None, extra=['--skip-install']) == 0
+
+        printed = output(capsys)
+        assert UNREADABLE in printed
+        assert '[machine-wide] OS environment: delete DISABLE_UPDATES' not in printed
+
+        assert _machine_run(configs, 'pinned', pin=PIN) == 0
+
+        printed = output(capsys)
+        assert '(machine binary; used by own, pinned)' in printed
+        assert 'for the other installed profile(s) own' in printed

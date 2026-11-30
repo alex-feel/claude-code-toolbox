@@ -13827,7 +13827,7 @@ class TestDisplayInstallationSummary:
         plan = self._make_plan(
             command_names=['team-1'],
             machine_wide_writes=[
-                'Claude Code binary: install or upgrade to 2.1.280 (used by every profile)',
+                'Claude Code binary: install or upgrade to 2.1.280 (machine binary; used by team-1)',
                 'OS environment: DISABLE_UPDATES="1"',
             ],
         )
@@ -13835,7 +13835,7 @@ class TestDisplayInstallationSummary:
         setup_environment.display_installation_summary(plan, output=buf)
         output = buf.getvalue()
         assert 'Machine-wide writes (shared by every profile on this machine):' in output
-        assert '[machine-wide] Claude Code binary: install or upgrade to 2.1.280 (used by every profile)' in output
+        assert '[machine-wide] Claude Code binary: install or upgrade to 2.1.280 (machine binary; used by team-1)' in output
         assert '[machine-wide] OS environment: DISABLE_UPDATES="1"' in output
 
     def test_display_os_env_line_distinguishes_isolated_from_base(self) -> None:
@@ -17085,6 +17085,7 @@ class TestCollectMachineWideWrites:
             'mcp_servers': [],
             'files_to_download': [],
             'has_dependency_commands': False,
+            'machine_binary_users': 'team-1',
         }
         kwargs.update(overrides)
         return setup_environment.collect_machine_wide_writes(**kwargs)
@@ -17097,7 +17098,7 @@ class TestCollectMachineWideWrites:
         writes = self._collect(tmp_path)
 
         assert writes == [
-            'Claude Code binary: install or upgrade to 2.1.280 (used by every profile)',
+            'Claude Code binary: install or upgrade to 2.1.280 (machine binary; used by team-1)',
             (
                 f'{tmp_path / ".claude.json"}: installMethod, recorded by the Claude Code installer '
                 'when it installs, upgrades or migrates the binary'
@@ -17119,8 +17120,8 @@ class TestCollectMachineWideWrites:
             has_dependency_commands=True,
         )
 
-        assert writes[0] == 'Claude Code binary: keep the installed version 2.1.85 (used by every profile)'
-        assert 'Claude Code version pin 2.1.85: holds the binary every profile uses' in writes
+        assert writes[0] == 'Claude Code binary: keep the installed version 2.1.85 (machine binary; used by team-1)'
+        assert 'Claude Code version pin 2.1.85: holds the machine binary, which no other installed profile runs' in writes
         assert 'OS environment: DISABLE_AUTOUPDATER="1"' in writes
         assert 'OS environment: DISABLE_UPDATES="1"' in writes
         assert 'OS environment: delete CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL' in writes
@@ -17136,7 +17137,9 @@ class TestCollectMachineWideWrites:
             tmp_path, install_version='2.1.85', pinned_version='2.1.85', ide_clis=['code', 'cursor'],
         )
 
-        pin_index = writes.index('Claude Code version pin 2.1.85: holds the binary every profile uses')
+        pin_index = writes.index(
+            'Claude Code version pin 2.1.85: holds the machine binary, which no other installed profile runs',
+        )
         assert writes[pin_index + 1] == (
             'IDE extension anthropic.claude-code 2.1.85: installed into code, cursor (used by every profile)'
         )

@@ -313,7 +313,7 @@ class TestMachineWideRows:
         writes = setup_environment.collect_machine_wide_writes(
             profile_dir=tmp_path / 'own', command_names=['own'], skip_install=True, install_version=None,
             keep_installed=False, pinned_version=None, ide_clis=[], os_level_env={}, mcp_servers=[],
-            files_to_download=[], has_dependency_commands=False, installer_preparation=True,
+            files_to_download=[], has_dependency_commands=False, machine_binary_users='own', installer_preparation=True,
         )
 
         [row] = [write for write in writes if write.startswith('Claude Code installer: ')]
