@@ -7963,6 +7963,22 @@ class ProfileReleaseError(Exception):
     """The run cannot settle the release a profile that runs its own release is to hold."""
 
 
+class ReleaseLink(NamedTuple):
+    """The release file of another full profile that Step 1 links instead of downloading the release.
+
+    Attributes:
+        profile: The profile whose run installed the file.
+        path: The file.
+        identity: Its release_file_identity() when its bytes were verified
+            against the release channel's manifest; Step 1 links the file
+            only while it still has that identity.
+    """
+
+    profile: str
+    path: Path
+    identity: str
+
+
 @dataclass(frozen=True)
 class ProfileReleasePlan:
     """The Claude Code release a profile that runs its own release holds once Step 1 has run.
@@ -7973,12 +7989,15 @@ class ProfileReleasePlan:
         latest: Whether the configuration asks for the latest release.
         installed: The release the binary reported before the run; None
             when there is none.
-        download: The channel's entry of the release Step 1 downloads; None
+        download: The channel's entry of the release Step 1 installs; None
             when the profile already holds the release, or when the channel
             could not be read for it (the download's size is then unknown).
         warning: Why the profile may keep its installed release: the latest
             release could not be read, or the release Step 1 downloads
             could not be read from the channel; None otherwise.
+        link: The file of another full profile that holds exactly the
+            release download describes, which Step 1 links in place of the
+            download (find_release_to_link()); None when there is none.
     """
 
     binary: Path
@@ -7987,10 +8006,11 @@ class ProfileReleasePlan:
     installed: str | None
     download: ProfileRelease | None
     warning: str | None = None
+    link: ReleaseLink | None = None
 
     @property
     def installs(self) -> bool:
-        """Whether Step 1 downloads the release: the profile does not hold it yet."""
+        """Whether Step 1 installs the release: the profile does not hold it yet."""
         return self.version != self.installed
 
     def summary_line(self) -> str:
@@ -8004,6 +8024,8 @@ class ProfileReleasePlan:
             details.append(f'latest resolves to {self.version}')
         if not self.installs:
             details.append('installed')
+        elif self.link is not None:
+            details.append(f'hard link from profile "{self.link.profile}"')
         elif self.download is not None:
             details.append(f'download {format_release_size(self.download.size)}')
         else:
@@ -8176,7 +8198,7 @@ def release_record_of(version: str, requested: str, path: Path, owner: str) -> P
     Raises:
         ProfileReleaseError: Nothing is at path.
     """
-    identity = entry_identity(path)
+    identity = release_file_identity(path)
     if identity is None:
         raise ProfileReleaseError(
             f'Claude Code for profile "{owner}" is missing ({path}); run the setup with --profile {owner}',
@@ -8184,16 +8206,173 @@ def release_record_of(version: str, requested: str, path: Path, owner: str) -> P
     return ProfileReleaseRecord(version, requested, path, owner, identity)
 
 
+def _release_stat_identity(status: os.stat_result) -> str:
+    """Digest the identity of a release file from its stat result.
+
+    Args:
+        status: The file's os.lstat() result.
+
+    Returns:
+        The digest of its device, its file ID, its size and its
+        modification time. The inode change time stays out: a hard link
+        made to the file or removed from it changes that time where the
+        platform carries no birth time (Linux), while the file stays the
+        same. A file written again or replaced gets another modification
+        time or file ID.
+    """
+    return leftover_digest([status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns])
+
+
+def release_file_identity(path: Path) -> str | None:
+    """Read the identity of a profile's release file (_release_stat_identity()), without following a link.
+
+    Args:
+        path: The release file.
+
+    Returns:
+        The identity, or None when nothing is at the path.
+
+    Raises:
+        LeftoverReadError: When the path cannot be examined.
+    """
+    try:
+        status = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as e:
+        raise LeftoverReadError(e.strerror or str(e)) from e
+    return _release_stat_identity(status)
+
+
+def find_release_to_link(release: ProfileRelease, *, home_dir: Path, profile_name: str) -> ReleaseLink | None:
+    """Find a file of another full profile that holds exactly the release a run is to install.
+
+    The candidates are the release files the installed manifests record for
+    the profile that owns them (a profile that links its content records
+    its source's file, which is the source's candidate, not its own), in
+    installed-profile order. A candidate holds the release when its size
+    and its sha256 are the ones the release channel's manifest gives; a
+    manifest that cannot be read or a record in another shape offers no
+    candidate.
+
+    Args:
+        release: The release, as the release channel's manifest describes
+            it for this platform.
+        home_dir: The user's home directory.
+        profile_name: The profile the run installs, whose own file is no
+            candidate.
+
+    Returns:
+        The first candidate, or None.
+    """
+    for profile in installed_profiles(home_dir):
+        owner = (profile.manifest or {}).get('name')
+        if not isinstance(owner, str) or owner == profile_name:
+            continue
+        try:
+            record = profile_release_record(profile.manifest)
+        except ValueError:
+            continue
+        if record is None or record.owner != owner or record.version != release.version:
+            continue
+        try:
+            identity = release_file_identity(record.path)
+            if identity is None or not record.path.is_file() or record.path.stat().st_size != release.size:
+                continue
+            if _hash_file(record.path) != release.sha256 or release_file_identity(record.path) != identity:
+                continue
+        except (OSError, LeftoverReadError):
+            continue
+        return ReleaseLink(owner, record.path, identity)
+    return None
+
+
+def link_release_file(source: Path, target: Path) -> None:
+    """Give a profile's release file the file another profile runs, through a hard link.
+
+    The link is made under a staged name beside the target and then takes
+    the target's name, so the target is never missing while a session may
+    start from it. Windows refuses to replace a file a process runs from;
+    that file moves aside first (_rename_running_file_aside()), and the
+    installer's sweep deletes it once nothing runs from it.
+
+    Args:
+        source: The file to link.
+        target: The profile's release file.
+
+    Raises:
+        OSError: The link could not be made (another volume, or a file
+            system without hard links) or could not take the target's name;
+            the target is then as it was, and no staged name is left.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = target.with_name(f'.{target.name}.{os.urandom(8).hex()}.link')
+    os.link(source, staged)
+    try:
+        _move_release_into_place(staged, target)
+    except OSError:
+        staged.unlink(missing_ok=True)
+        raise
+
+
+def _move_release_into_place(staged: Path, target: Path) -> None:
+    """Give a staged release file the name of a profile's release file.
+
+    Args:
+        staged: The staged file, beside the target.
+        target: The profile's release file; on Windows a file a process
+            runs from moves aside first (_rename_running_file_aside()).
+    """
+    if sys.platform == 'win32':
+        try:
+            os.replace(staged, target)
+        except PermissionError:
+            _rename_running_file_aside(target)
+        else:
+            return
+    os.replace(staged, target)
+
+
+def _link_planned_release(plan: ProfileReleasePlan, link: ReleaseLink) -> None:
+    """Link the release of another full profile into a profile's bin directory, or leave it to the download.
+
+    The file is linked only while it still has the identity it had when
+    its bytes were verified. Whatever keeps the link from being made, the
+    installer that runs next downloads the release.
+
+    Args:
+        plan: The release the profile is to hold.
+        link: The file to link (plan.link).
+    """
+    reason: str | None = None
+    try:
+        if release_file_identity(link.path) == link.identity:
+            link_release_file(link.path, plan.binary)
+        else:
+            reason = f'{link.path} changed since it was verified'
+    except (OSError, LeftoverReadError) as exc:
+        reason = str(exc)
+    if reason is not None:
+        info(
+            f'Claude Code {plan.version} of profile "{link.profile}" could not be linked ({reason}); '
+            'downloading it instead',
+        )
+        return
+    success(f'Linked Claude Code {plan.version} of profile "{link.profile}": {plan.binary}')
+
+
 def install_profile_release(
     plan: ProfileReleasePlan, *, profile_name: str, requested: str,
 ) -> tuple[ProfileReleaseRecord, str | None]:
     """Run Step 1 of a profile that owns its Claude Code release.
 
-    The installer runs in target mode on every run: it prepares the machine
-    and installs the planned release into the profile's bin directory,
-    downloading it only when the file does not hold it yet. When it fails
-    while the file still runs a release, the profile keeps running that
-    release and the run goes on.
+    A release another full profile already holds is linked into the
+    profile's bin directory first (plan.link). The installer then runs in
+    target mode on every run: it prepares the machine and installs the
+    planned release into the profile's bin directory, downloading it only
+    when the file does not hold it yet. When it fails while the file still
+    runs a release, the profile keeps running that release and the run goes
+    on.
 
     Args:
         plan: The release the profile is to hold (plan_profile_release()).
@@ -8208,6 +8387,8 @@ def install_profile_release(
         ProfileReleaseError: The installer failed and the profile holds no
             release that runs.
     """
+    if plan.installs and plan.link is not None:
+        _link_planned_release(plan, plan.link)
     if install_claude(plan.version, install_dir=plan.binary.parent):
         return release_record_of(plan.version, requested, plan.binary, profile_name), None
     held = probe_profile_release(plan.binary)
@@ -8217,7 +8398,8 @@ def install_profile_release(
     failure = (
         f'Claude Code release {plan.version} for this profile could not be installed; '
         f'profile "{profile_name}" keeps running {held}'
-        if plan.installs else f'The Claude Code installer failed for profile "{profile_name}", which keeps running {held}'
+        if held != plan.version
+        else f'The Claude Code installer failed for profile "{profile_name}", which keeps running {held}'
     )
     return release_record_of(held, requested, plan.binary, profile_name), failure
 
@@ -29259,6 +29441,15 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             except ProfileReleaseError as exc:
                 error(str(exc))
                 sys.exit(1)
+            # A release another full profile already holds, verified against
+            # the channel's manifest, is linked by Step 1 instead of
+            # downloaded again; without the manifest nothing can be verified
+            if profile_release.installs and profile_release.download is not None:
+                release_link = find_release_to_link(
+                    profile_release.download, home_dir=home_dir, profile_name=profile_name,
+                )
+                if release_link is not None:
+                    profile_release = replace(profile_release, link=release_link)
 
         # What Step 5 does with the one Node.js of the machine, decided once
         # before the elevation gate (an upgrade of the machine-wide Windows

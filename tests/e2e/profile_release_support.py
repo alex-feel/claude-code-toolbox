@@ -80,6 +80,6 @@ def launcher_errors(profile_dir: Path, binary: Path | None) -> list[str]:
 
 def expected_record(version: str, requested: str, binary: Path, owner: str) -> dict[str, str]:
     """Return the claude_code_binary record a manifest holds for a profile that runs ``binary``."""
-    identity = setup_environment.entry_identity(binary)
+    identity = setup_environment.release_file_identity(binary)
     assert identity is not None, f'{binary} does not exist'
     return {'version': version, 'requested': requested, 'path': str(binary), 'owner': owner, 'identity': identity}

@@ -193,7 +193,7 @@ class TestInstallProfileRelease:
         assert calls == [('2.1.901', binary.parent)]
         assert failure is None
         assert record == ProfileReleaseRecord(
-            '2.1.901', 'latest', binary, 'own', setup_environment.entry_identity(binary) or '',
+            '2.1.901', 'latest', binary, 'own', setup_environment.release_file_identity(binary) or '',
         )
 
     @pytest.mark.parametrize(('version', 'expected'), [
