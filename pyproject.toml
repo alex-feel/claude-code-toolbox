@@ -17,7 +17,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "pyyaml>=6.0.3",
+    "pyyaml>=6.0.4",
     "questionary>=2.0.0",
     "truststore>=0.10.5",
 ]
@@ -60,16 +60,16 @@ package = false
 dev = [
     "cryptography>=50.0.2",
     "pre-commit>=4.7.0",
-    "pydantic>=2.14.2",
+    "pydantic>=2.14.4",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "pytest-mock>=3.17.0",
     "pytest-timeout>=2.3.1",
-    "pyyaml>=6.0.3",
+    "pyyaml>=6.0.4",
     "questionary>=2.0.0",
     "truststore>=0.10.5",
-    "types-PyYAML>=6.0.12.20261030",
-    "ty>=0.0.95",
+    "types-PyYAML>=6.0.12.20261122",
+    "ty>=0.0.114",
 ]
 
 [tool.ruff]
@@ -151,7 +151,7 @@ ignore-one-line-docstrings = true
 root = ["./scripts"]
 
 [tool.ty.rules]
-unresolved-import = "ignore"
+import-not-found = "ignore"
 
 [tool.ty.src]
 exclude = ["tests"]

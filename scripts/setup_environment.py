@@ -5,7 +5,7 @@ Downloads and configures development tools for Claude Code based on YAML configu
 
 # /// script
 # dependencies = [
-#   "pyyaml>=6.0.3",
+#   "pyyaml>=6.0.4",
 #   "questionary>=2.0.0",
 #   "truststore>=0.10.5",
 # ]
