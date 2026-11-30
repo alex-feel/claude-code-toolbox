@@ -952,6 +952,13 @@ def _contains_shell_control_chars(command: str) -> bool:
     return any(char in command for char in ';&|<>$`\n')
 
 
+# Why Step 1 needs administrator rights on Windows: the install of the
+# machine's binary, or, for a profile that runs its own release, the install
+# of a missing Git for Windows
+CLAUDE_CODE_INSTALL_ELEVATION_REASON = 'Installing Claude Code (includes Node.js and Git)'
+GIT_FOR_WINDOWS_ELEVATION_REASON = 'Installing Git for Windows (needed by Claude Code)'
+
+
 def admin_elevation_reasons(
     config: dict[str, Any],
     args: argparse.Namespace,
@@ -962,12 +969,18 @@ def admin_elevation_reasons(
 ) -> list[str]:
     """List the operations of this run that need administrator rights on Windows.
 
+    Installing the machine's Claude Code binary needs them. A configuration
+    with claude-code-binary: profile installs a release into the profile's
+    own bin directory instead, which needs them only for Git for Windows,
+    and only while Git Bash is missing.
+
     Args:
         config: Configuration dictionary.
         args: Command line arguments.
-        skip_install: Whether Step 1 skips the Claude Code install; None
+        skip_install: Whether Step 1 starts no Claude Code installer; None
             reads ``args.skip_install``. A run that leaves the install to
-            its link source passes True without the flag being given.
+            its link source, or runs its source's own release, passes True
+            without the flag being given.
         scheduled_update: The run's decision about the profile's daily update
             job, when known; the job runs with the highest privileges, so
             registering, re-registering or removing it needs an elevated
@@ -986,8 +999,11 @@ def admin_elevation_reasons(
 
     reasons: list[str] = []
     if not (args.skip_install if skip_install is None else skip_install):
-        # Installing Node.js and Git typically requires admin on Windows
-        reasons.append('Installing Claude Code (includes Node.js and Git)')
+        if not runs_profile_release(config):
+            # Installing Node.js and Git typically requires admin on Windows
+            reasons.append(CLAUDE_CODE_INSTALL_ELEVATION_REASON)
+        elif find_bash_windows() is None:
+            reasons.append(GIT_FOR_WINDOWS_ELEVATION_REASON)
 
     node_reason = node_upgrade.elevation_reason() if node_upgrade is not None else None
     if node_reason is not None:
@@ -28148,8 +28164,9 @@ class SourceRefresh(NamedTuple):
 
         The source's run starts with ``--no-admin``, because the dependent's
         run decides elevation for both: its Claude Code install unless
-        ``--skip-install``, the Node.js upgrade of its Step 5, and every
-        command of the refreshed snapshot.
+        ``--skip-install`` (the machine's binary, or for a snapshot with
+        claude-code-binary: profile a missing Git for Windows), the Node.js
+        upgrade of its Step 5, and every command of the refreshed snapshot.
 
         Args:
             home_dir: The user's home directory.
@@ -28165,6 +28182,7 @@ class SourceRefresh(NamedTuple):
             self.snapshot, source=self.source, directory=self.directory, home_dir=home_dir,
             profile_names=profile_names,
         )
+        config[CLAUDE_CODE_BINARY_KEY] = self.snapshot.get(CLAUDE_CODE_BINARY_KEY)
         return admin_elevation_reasons(
             config, argparse.Namespace(skip_install=self.skip_install), node_upgrade=node_upgrade,
         )
@@ -28471,10 +28489,15 @@ def refresh_all_elevation_reasons(profiles: list[InstalledProfile], args: argpar
 
     Elevation is decided once, in the parent: a child relaunched through
     UAC opens its own window and exits 0, so the parent would report it as
-    refreshed while it still runs. Without --skip-install every profile
-    installs Claude Code, which needs elevation; with it, each profile's
-    resolved-config.yaml decides, and a profile whose snapshot cannot be
-    read counts as needing it. A profile's daily update job counts only
+    refreshed while it still runs. Without --skip-install a profile of the
+    machine's binary installs that binary, which needs elevation, and so
+    does a profile whose resolved-config.yaml cannot be read; otherwise each
+    profile's snapshot decides, where a profile with claude-code-binary:
+    profile installs its own release, which needs elevation only for a
+    missing Git for Windows (a profile that runs its source's release adds
+    nothing its source does not). A profile whose snapshot cannot be read
+    under --skip-install counts as needing it. A profile's daily update job
+    counts only
     when its run would register, re-register or remove it: the plan is
     decided here from the snapshot, the manifest and the job record, the
     way the child's own run decides it, so an unchanged job prompts for
@@ -28495,13 +28518,15 @@ def refresh_all_elevation_reasons(profiles: list[InstalledProfile], args: argpar
     """
     if args.no_admin or args.dry_run or platform.system() != 'Windows' or is_admin():
         return []
-    if not args.skip_install:
+    snapshots = [(profile, read_resolved_config_snapshot(profile.directory)) for profile in profiles]
+    if not args.skip_install and any(
+        snapshot is None or not runs_profile_release(snapshot) for _profile, snapshot in snapshots
+    ):
         return admin_elevation_reasons({}, args)
     reasons: list[str] = []
     scheduler_platform = default_scheduler_platform()
     node_upgrade: NodeUpgradePlan | None = None
-    for profile in profiles:
-        snapshot = read_resolved_config_snapshot(profile.directory)
+    for profile, snapshot in snapshots:
         if snapshot is None or validate_auto_update(snapshot):
             reasons.append(
                 f'Profile "{profile.name}": {RESOLVED_CONFIG_FILENAME} is missing or unreadable, '
@@ -29536,9 +29561,11 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
 
         # Relaunch elevated on Windows when this configuration needs admin
         # rights. The refresh of a stale source starts with --no-admin, so
-        # this run decides elevation for the source's run too
+        # this run decides elevation for the source's run too. A profile that
+        # runs its source's own release starts no installer at all
         request_admin_elevation_if_needed(
-            config, args, skip_install=skip_claude_install, scheduled_update=scheduled_update_plan,
+            config, args, skip_install=skip_claude_install or (profile_mode and not owns_profile_release),
+            scheduled_update=scheduled_update_plan,
             node_upgrade=node_upgrade_plan if runs_nodejs_step else None,
             source_refresh_reasons=(
                 source_refresh.elevation_reasons(
