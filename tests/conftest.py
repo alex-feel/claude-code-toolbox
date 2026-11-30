@@ -841,7 +841,7 @@ def _mock_old_binary_cleanup(request: pytest.FixtureRequest, monkeypatch: pytest
             module = importlib.import_module(module_name)
         except ImportError:
             continue
-        monkeypatch.setattr(module, '_cleanup_old_claude_files', lambda: None)
+        monkeypatch.setattr(module, '_cleanup_old_claude_files', lambda _directory: None)
 
 
 @pytest.fixture(autouse=True)

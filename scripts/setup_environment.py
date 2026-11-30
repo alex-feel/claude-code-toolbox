@@ -1788,6 +1788,165 @@ def find_command(cmd: str, fallback_paths: list[str] | None = None) -> str | Non
     return None
 
 
+# Release-bucket and running-binary helpers: identical in install_claude.py
+# (Standalone Script Policy; tests/test_standalone_policy.py)
+# The release bucket: {version}/manifest.json and {version}/{platform}/{binary}
+# for every release, and the latest and stable pointers
+CLAUDE_RELEASES_BASE_URL = (
+    'https://storage.googleapis.com/claude-code-dist-'
+    '86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases'
+)
+
+
+def _get_gcs_platform_path() -> tuple[str, str] | None:
+    """Get the GCS platform path and binary name for the current platform.
+
+    Returns:
+        Tuple of (platform_path, binary_name) for GCS URL construction,
+        or None when the machine architecture has no binary in the GCS
+        release manifest. Examples: ('win32-x64', 'claude.exe'),
+        ('darwin-arm64', 'claude'), ('linux-x64-musl', 'claude') on
+        Alpine/musl systems.
+
+    Note:
+        Maps current platform to GCS bucket directory structure. Refusing
+        unrecognized architectures prevents downloading a binary that cannot
+        execute on this machine.
+    """
+    system = platform.system()
+    machine = platform.machine().lower()
+
+    if system == 'Windows':
+        if machine in ('arm64', 'aarch64'):
+            return ('win32-arm64', 'claude.exe')
+        if machine in ('amd64', 'x86_64'):
+            return ('win32-x64', 'claude.exe')
+        error(f'Unsupported Windows architecture for GCS download: {platform.machine()}')
+        return None
+    if system == 'Darwin':
+        # macOS: arm64 for Apple Silicon, x64 for Intel
+        if machine in ('arm64', 'aarch64'):
+            return ('darwin-arm64', 'claude')
+        if machine in ('amd64', 'x86_64'):
+            return ('darwin-x64', 'claude')
+        error(f'Unsupported macOS architecture for GCS download: {platform.machine()}')
+        return None
+    # Linux: select architecture explicitly and use the musl variant on Alpine
+    if machine in ('amd64', 'x86_64'):
+        arch = 'x64'
+    elif machine in ('arm64', 'aarch64'):
+        arch = 'arm64'
+    else:
+        error(f'Unsupported Linux architecture for GCS download: {platform.machine()}')
+        return None
+    musl_suffix = '-musl' if Path('/etc/alpine-release').exists() else ''
+    return (f'linux-{arch}{musl_suffix}', 'claude')
+
+
+def _cleanup_old_file_before_rename(old_path: Path) -> bool:
+    """Remove existing .old file to make room for new rename.
+
+    Handles the multiple installer runs scenario where .old file may already
+    exist from a previous installation. If the .old file is not in use, it
+    is deleted to allow the rename operation to proceed.
+
+    Args:
+        old_path: Path to the .old file to remove (e.g., claude.exe.old).
+
+    Returns:
+        True if .old file is gone (deleted or did not exist).
+        False if .old file exists and is locked (cannot delete).
+
+    Note:
+        Windows only. On non-Windows platforms, returns True immediately.
+    """
+    if sys.platform == 'win32':
+        if not old_path.exists():
+            return True
+
+        try:
+            old_path.unlink()
+            info('Removed previous backup file')
+            return True
+        except PermissionError:
+            # .old file is ALSO running (rare edge case: user running both versions)
+            warning(f'{old_path.name} is also in use, will use alternative backup name')
+            return False
+        except Exception as e:
+            warning(f'Could not remove {old_path.name}: {e}')
+            return False
+    else:
+        # Non-Windows platforms
+        return True
+
+
+def _get_unique_old_path(target_path: Path) -> Path:
+    """Generate unique .old path when standard .old is locked.
+
+    When the standard .old file cannot be used (because it is also locked
+    by a running process), generates unique suffixes: .old.1, .old.2, etc.
+
+    For each candidate path, attempts to delete if it exists (in case it
+    is an orphaned file from a previous failed installation).
+
+    Args:
+        target_path: Path to the target executable (e.g., claude.exe).
+
+    Returns:
+        Path object for the next available .old suffix.
+        Example: claude.exe.old.2 if .old and .old.1 are locked.
+
+    Note:
+        Limits to 10 iterations to prevent runaway in pathological cases.
+        Windows only - relies on PermissionError for lock detection.
+    """
+    base = target_path.with_suffix('.exe.old')
+    counter = 1
+
+    while counter <= 10:
+        candidate = Path(f'{base}.{counter}')
+        if not candidate.exists():
+            return candidate
+
+        # Try to delete existing candidate (may be orphaned from previous run)
+        try:
+            candidate.unlink()
+            return candidate
+        except PermissionError:
+            # This one is also locked - try next
+            counter += 1
+
+    # Excessive .old files - something is wrong, but return anyway
+    warning('Too many locked backup files exist. Consider restarting your system.')
+    return Path(f'{base}.{counter}')
+
+
+def _rename_running_file_aside(target_path: Path) -> Path:
+    """Move a running executable out of its name so a new file can take the name.
+
+    Windows refuses to replace or delete an executable a process runs from but
+    lets it be renamed, and the process keeps running from the renamed file.
+    The file moves to ``<name>.old`` beside it, deleting an earlier .old file
+    first when nothing runs from that one any more; when one still runs, the
+    file moves to the first of ``<name>.old.1``, ``<name>.old.2`` and so on
+    that nothing holds. A failed rename leaves the file under its name and
+    its OSError reaches the caller.
+
+    Args:
+        target_path: The executable to move aside (e.g., claude.exe).
+
+    Returns:
+        The path the file now has.
+    """
+    old_path = target_path.with_suffix('.exe.old')
+    if not _cleanup_old_file_before_rename(old_path):
+        # The .old file is in use as well: use a numbered name
+        old_path = _get_unique_old_path(target_path)
+        info(f'Using unique backup path: {old_path.name}')
+    target_path.rename(old_path)
+    return old_path
+
+
 def find_bash_windows() -> str | None:
     """Find Git Bash on Windows.
 

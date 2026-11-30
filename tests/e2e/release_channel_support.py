@@ -18,13 +18,20 @@ network and without real binaries:
   ``latest`` and ``stable`` pointers, ``{version}/manifest.json`` and
   ``{version}/{platform}/{binary}``, from stub releases or from release
   files on disk, and records every request.
+- install_second_release() installs a real release other than the
+  machine's -- the bucket's ``stable`` pointer first, else the first of
+  SECOND_RELEASE_CANDIDATES that differs -- through the installer's target
+  mode against the release bucket, for the real-binary tests that run two
+  releases.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
+import subprocess
 import sys
 import threading
 from dataclasses import dataclass
@@ -32,10 +39,14 @@ from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.request import urlopen
 
 from scripts import install_claude
 from tests.e2e.console_script_support import ConsoleScriptEnvironment
 from tests.e2e.console_script_support import build_wheel
+from tests.e2e.installer_child_support import INSTALL_DIR_VARIABLE
+from tests.e2e.installer_child_support import VERSION_VARIABLE
+from tests.e2e.installer_child_support import InstallerSandbox
 
 # File a stub release appends one JSON record per run to
 STUB_RECORD_VARIABLE = 'CCT_STUB_RECORD'
@@ -419,3 +430,67 @@ def pick_second_release(installed: str, stable: str | None) -> str:
     """
     candidates = (stable, *SECOND_RELEASE_CANDIDATES) if stable else SECOND_RELEASE_CANDIDATES
     return next(candidate for candidate in candidates if candidate != installed)
+
+
+def read_stable_pointer() -> str | None:
+    """Return the version the release bucket's ``stable`` pointer names, or None when it cannot be read."""
+    try:
+        with urlopen(f'{install_claude.CLAUDE_RELEASES_BASE_URL}/stable', timeout=30) as response:
+            pointer = response.read().decode('ascii').strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return pointer or None
+
+
+def reported_version(binary: Path) -> str:
+    """Return the version a Claude Code binary reports for ``--version``.
+
+    Args:
+        binary: The executable to run.
+
+    Returns:
+        The ``X.Y.Z`` version in its output.
+    """
+    result = subprocess.run([str(binary), '--version'], capture_output=True, text=True, timeout=120, check=False)
+    assert result.returncode == 0, f'{binary} --version failed: {result.stderr}'
+    match = re.search(r'\d+\.\d+\.\d+', result.stdout)
+    assert match is not None, f'{binary} --version printed no version: {result.stdout!r}'
+    return match.group(0)
+
+
+@dataclass(frozen=True)
+class RealRelease:
+    """A real Claude Code release installed for the tests.
+
+    Attributes:
+        version: Its version.
+        binary: Its executable, which no test may change.
+    """
+
+    version: str
+    binary: Path
+
+
+def install_second_release(directory: Path, machine_binary: Path) -> RealRelease:
+    """Install a real release other than the machine's, through target mode against the release bucket.
+
+    The installer runs as a child process in an isolated home inside
+    ``directory`` and downloads the release into a directory of its own
+    there, verified against the bucket's manifest.
+
+    Args:
+        directory: An empty directory that keeps the release for the rest
+            of the session.
+        machine_binary: The Claude Code binary on the machine, whose version
+            the release must differ from.
+
+    Returns:
+        The installed release.
+    """
+    version = pick_second_release(reported_version(machine_binary), read_stable_pointer())
+    target = directory / version
+    run = InstallerSandbox(directory / 'installer').run(
+        {INSTALL_DIR_VARIABLE: str(target), VERSION_VARIABLE: version},
+    )
+    assert run.returncode == 0, run.describe()
+    return RealRelease(version=version, binary=target / binary_name())

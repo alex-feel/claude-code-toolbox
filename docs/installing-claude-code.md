@@ -75,13 +75,13 @@ Invalid values default to `auto` with a warning.
 **Linux/macOS example:**
 
 ```bash
-CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=native curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | bash
+curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=native bash
 ```
 
 **Windows example:**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:CLAUDE_CODE_TOOLBOX_INSTALL_METHOD='npm'; iex (irm 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1')"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:CLAUDE_CODE_TOOLBOX_INSTALL_METHOD='npm'; iex (irm 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1')"
 ```
 
 ### `CLAUDE_CODE_TOOLBOX_VERSION`
@@ -91,13 +91,41 @@ Specify a particular version to install (e.g., `2.0.76`). All installation metho
 **Linux/macOS example:**
 
 ```bash
-CLAUDE_CODE_TOOLBOX_VERSION=2.0.76 curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | bash
+curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | CLAUDE_CODE_TOOLBOX_VERSION=2.0.76 bash
 ```
 
 **Windows example:**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:CLAUDE_CODE_TOOLBOX_VERSION='2.0.76'; iex (irm 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1')"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:CLAUDE_CODE_TOOLBOX_VERSION='2.0.76'; iex (irm 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1')"
+```
+
+### `CLAUDE_CODE_TOOLBOX_INSTALL_DIR`
+
+Installs one Claude Code release into the named directory and nowhere else. `CLAUDE_CODE_TOOLBOX_VERSION` must name an exact release such as `2.1.332`: the installer refuses `latest`, `stable`, an unset or empty version and any other shape, and it refuses `CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=npm`, in every case before it downloads or changes anything.
+
+The installer first prepares the machine as a regular install does: on Windows it checks Git Bash (installing it when absent) and the PowerShell execution policy, and on every platform it puts `~/.local/bin` on PATH. It then downloads the release binary from Google Cloud Storage, verifies it against the release manifest (SHA-256 checksum and size) and moves it into the directory, which it creates when needed, as `claude.exe` on Windows or `claude` elsewhere. A binary there that already reports the requested version stays, and nothing is downloaded. Any other binary there is replaced by a new file under the same name; on Windows a binary that a running session uses is renamed to `claude.exe.old` first, and the session keeps running from it. The run succeeds only when the installed binary reports the requested version. Every run also deletes the `claude.exe.old` files that earlier replacements left in the directory once nothing runs from them.
+
+This mode never installs or changes `~/.local/bin/claude`, never records an installation method in `~/.claude.json`, and never uses npm, winget or the official installer. A failed download or verification leaves the directory's binary as it was, and the installer exits 1.
+
+It keeps a second release beside the one on your PATH, for example to compare two releases while tracking down a regression; run the release from its directory (`~/claude-releases/2.1.326/claude`).
+
+**Linux/macOS example:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | CLAUDE_CODE_TOOLBOX_INSTALL_DIR="$HOME/claude-releases/2.1.326" CLAUDE_CODE_TOOLBOX_VERSION=2.1.326 bash
+```
+
+**Windows example:**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:CLAUDE_CODE_TOOLBOX_INSTALL_DIR=(Join-Path `$env:USERPROFILE 'claude-releases\2.1.326'); `$env:CLAUDE_CODE_TOOLBOX_VERSION='2.1.326'; iex (irm 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1')"
+```
+
+**PyPI example (any platform with uv):**
+
+```bash
+CLAUDE_CODE_TOOLBOX_INSTALL_DIR="$HOME/claude-releases/2.1.326" CLAUDE_CODE_TOOLBOX_VERSION=2.1.326 uvx cc-toolbox install
 ```
 
 ### `CLAUDE_CODE_TOOLBOX_ALLOW_ROOT`
@@ -105,7 +133,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:CLAUDE_CODE_TOOLBOX
 Set to exactly `1` to allow running as root on Linux/macOS. Only the exact string `1` is accepted -- `true`, `yes`, and empty strings do NOT work. By default, the installer refuses to run as root because running as root creates configuration under `/root/` instead of the regular user's home directory. Use this for Docker containers, CI/CD pipelines, or other legitimate root execution environments.
 
 ```bash
-CLAUDE_CODE_TOOLBOX_ALLOW_ROOT=1 curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | bash
+curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | CLAUDE_CODE_TOOLBOX_ALLOW_ROOT=1 bash
 ```
 
 ## What the Installer Does
@@ -126,6 +154,8 @@ The environment setup (`setup_environment.py`, `cc-toolbox setup`) reaches the s
 1. Checks Node.js availability (only installs Node.js if the npm method will be used)
 2. Skips Git Bash and environment configuration (not needed on Unix platforms)
 3. Installs Claude Code CLI (native-first, npm fallback)
+
+With `CLAUDE_CODE_TOOLBOX_INSTALL_DIR` set, the installer runs its own steps instead (see [`CLAUDE_CODE_TOOLBOX_INSTALL_DIR`](#claude_code_toolbox_install_dir)): on Windows it checks Git Bash, configures the environment (PowerShell execution policy, `~/.local/bin` on PATH) and installs the release into the directory; on macOS and Linux it puts `~/.local/bin` on PATH and installs the release into the directory. Node.js is never needed.
 
 ## Upgrades and Switching Methods
 
