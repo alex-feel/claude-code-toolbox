@@ -216,6 +216,30 @@ class TestPinScan:
         assert 'Stale update controls in other profiles' not in printed
         assert 're-run with --profile dep' not in printed
 
+    def test_source_dropping_its_pin_moves_the_machine_binary_to_the_latest_release(
+        self, configs: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """With no pin left after its Step 24, a source that drops its pin installs or upgrades the latest release.
+
+        The pin its dependent still records is the one the source's run
+        replaces, so it neither keeps the installed binary at that version nor
+        names the dependent as the reason.
+        """
+        cfg = write_config(configs, 'shared.yaml', {'name': 'Shared', 'claude-code-version': PIN})
+        assert run_main([str(cfg), '--command-names', 'src', '--skip-install', *INSTALL]) == 0
+        assert run_main(
+            [str(cfg), '--command-names', 'dep', '--link-dirs', 'all', '--link-from', 'src', *INSTALL],
+        ) == 0
+        write_config(configs, 'shared.yaml', {'name': 'Shared'})
+        capsys.readouterr()
+
+        assert run_main([str(cfg), '--command-names', 'src', '--dry-run']) == 0
+
+        printed = output(capsys)
+        assert '[machine-wide] Claude Code binary: install or upgrade to latest' in printed
+        assert 'keep the installed version' not in printed
+        assert 'pins a Claude Code version' not in printed
+
     def test_dependent_refreshing_a_stale_source_lists_only_the_copies_that_stay(
         self, e2e_isolated_home: dict[str, Path], configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
