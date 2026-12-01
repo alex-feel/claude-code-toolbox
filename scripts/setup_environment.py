@@ -12103,16 +12103,17 @@ def display_installation_summary(
                 _print(f'    $ {cmd}{marker}')
 
     # The machine-wide work a run that links content leaves to its source:
-    # the source's run installs the binary, the IDE extension, Node.js and
-    # the tools once for the machine, so this run names each item and the
-    # flag that makes it do the work itself
-    if source_work is not None:
+    # the source's run installs the machine's binary, the IDE extension,
+    # Node.js and the tools once for the machine, so this run names each
+    # item it leaves and the flag that makes it do the work itself
+    source_rows = source_work_rows(source_work) if source_work is not None else []
+    if source_work is not None and source_rows:
         _print()
         _print(
             f'{Colors.CYAN}{Colors.BOLD}Left to source profile "{source_work.source}" (its run does this work for '
             f'the machine; {RUN_ALL_COMMANDS_FLAG} repeats it in this profile):{Colors.NC}',
         )
-        for row in source_work_rows(source_work):
+        for row in source_rows:
             _print(f'  {Colors.CYAN}[from source {source_work.source}]{Colors.NC} {row}')
 
     # Base config-home paths an isolated run moved into its profile (green)
@@ -20072,7 +20073,8 @@ def refresh_dependents(
     so a variable set for the source cannot change what a dependent installs.
     ``--child-run`` because this run's summary reports on every installed
     profile, so the child lists none as unrefreshed; ``--skip-install``
-    because the source just installed the one binary; ``--no-admin`` so no
+    because the source just installed the Claude Code its dependents run,
+    the machine's binary or the source's own release; ``--no-admin`` so no
     child relaunches through UAC and exits 0 unobserved; ``--run-all-commands``
     and ``--remove-leftovers`` when this run was given them, because the
     child's environment lost their twins. Every dependent runs whatever the
@@ -28529,31 +28531,40 @@ def load_dependent_config(source: LinkSource, profile_name: str) -> tuple[dict[s
 class SourceWork(NamedTuple):
     """The machine-wide work a run that links content leaves to its source's run.
 
-    A profile that links content from a source shares the one machine with
-    it: the Claude Code binary, the IDE extension, Node.js and every tool a
-    dependency command installs exist once, and the source's run installs
-    them. The dependent's run therefore skips the install and upgrade of
-    Step 1 (the presence check stays), the IDE extension of Step 2, the
-    Node.js installation of Step 5 and, when the profile links every content
-    entry, in Step 6 every dependency command whose text after this run's
-    re-rooting equals a command the source's run executes; a command
-    rewritten into this profile still runs, and a profile that links only
-    some content entries runs every command, because a command may write
-    into a content directory it holds for real. The flag --run-all-commands
-    makes the run do all of it itself.
+    A profile that links content from a source shares the machine with it:
+    Node.js and every tool a dependency command installs exist once, and so
+    do the machine's Claude Code binary and the IDE extension, which both
+    profiles use unless their configuration gives them a release of their
+    own; the source's run installs them. The dependent's run therefore skips
+    the install and upgrade of Step 1 (the presence check stays), the IDE
+    extension of Step 2, the Node.js installation of Step 5 and, when the
+    profile links every content entry, in Step 6 every dependency command
+    whose text after this run's re-rooting equals a command the source's run
+    executes; a command rewritten into this profile still runs, and a
+    profile that links only some content entries runs every command, because
+    a command may write into a content directory it holds for real. The flag
+    --run-all-commands makes the run do all of it itself. A dependent of a
+    source with a release of its own runs the source's release file, which
+    neither run installs on the machine, so it leaves the source no binary
+    and no IDE extension.
 
     Attributes:
         source: The source profile's display name.
         commands: This run's dependency commands the source's run also
             executes, in run order; they are left out of this run. Empty
             for a profile that links only some content entries.
-        pinned_version: The Claude Code version the configuration pins, or
-            None, which decides whether Step 2 had an IDE extension to install.
+        machine_binary: Whether the run uses the machine's Claude Code
+            binary, which the source's run installs or upgrades; False for a
+            profile that runs its source's own release.
+        pinned_version: The version the configuration pins on the machine's
+            binary, or None, which decides whether Step 2 had an IDE
+            extension to install.
         install_nodejs: Whether the configuration requests Node.js.
     """
 
     source: str
     commands: tuple[str, ...]
+    machine_binary: bool
     pinned_version: str | None
     install_nodejs: bool
 
@@ -28680,12 +28691,15 @@ def source_work_rows(work: SourceWork) -> list[str]:
         work: The work left to the source.
 
     Returns:
-        One row per item: the binary install, the IDE extension of a pinned
-        run, the requested Node.js installation, then each command.
+        One row per item: the install of the machine's binary and the IDE
+        extension of a pinned run of it, the requested Node.js installation,
+        then each command; empty when the run leaves its source nothing.
     """
-    rows = ['Claude Code install or upgrade']
-    if work.pinned_version is not None:
-        rows.append(f'IDE extension {IDE_EXTENSION_ID} v{work.pinned_version}')
+    rows: list[str] = []
+    if work.machine_binary:
+        rows.append('Claude Code install or upgrade')
+        if work.pinned_version is not None:
+            rows.append(f'IDE extension {IDE_EXTENSION_ID} v{work.pinned_version}')
     if work.install_nodejs:
         rows.append('Node.js installation')
     rows.extend(work.commands)
@@ -30226,9 +30240,11 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         rerooted_paths = reroot.apply(config, deselected) if reroot is not None else []
 
         # A run that links content shares the machine with its source, whose
-        # run installs the binary, the IDE extension, Node.js and the tools
-        # once for every profile: this run leaves that work to the source
-        # unless --run-all-commands asks for it. The shared dependency
+        # run installs Node.js and the tools once for the machine, and the
+        # Claude Code both profiles run: the machine's binary with its IDE
+        # extension, or the source's own release. This run leaves that work
+        # to the source unless --run-all-commands asks for it (a source's own
+        # release stays the source's even then). The shared dependency
         # commands come out of the lists here, before the elevation reasons,
         # the summary and Step 6 read them; a command rewritten into this
         # profile is this profile's own and stays. Only a profile that links
@@ -30401,13 +30417,16 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             os.environ[IDE_SKIP_AUTO_INSTALL_KEY] = IDE_SKIP_AUTO_INSTALL_VALUE
 
         # What this run leaves to its source, named in the summaries and at
-        # each step it skips; None for every run that does its own work
+        # each step it skips; None for every run that does its own work. A
+        # profile that runs its source's own release uses no machine binary
+        # and no IDE extension the source's run would install for it
         source_work: SourceWork | None = None
         if dependent_of is not None and leaves_work_to_source:
             source_work = SourceWork(
                 dependent_of.name,
                 tuple(commands_left_to_source),
-                pinned_version=claude_code_version_normalized,
+                machine_binary=not profile_mode,
+                pinned_version=machine_pin,
                 install_nodejs=bool(config.get('install-nodejs')),
             )
 
@@ -31780,12 +31799,13 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         print(f'   * Claude Code installation: {claude_install_status}')
         # Under --yes nobody reads the installation summary before the run,
         # so the closing lines repeat what this run left to its source
-        if source_work is not None:
+        source_rows = source_work_rows(source_work) if source_work is not None else []
+        if source_work is not None and source_rows:
             print(
                 f'   * Left to source profile "{source_work.source}" (pass {RUN_ALL_COMMANDS_FLAG} to run them in '
                 'this profile):',
             )
-            for row in source_work_rows(source_work):
+            for row in source_rows:
                 print(f'       - {row}')
         if node_step.line:
             print(f'   * {node_step.line}')
