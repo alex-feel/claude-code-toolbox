@@ -2145,6 +2145,23 @@ def _is_exec_format_error(exc: OSError) -> bool:
     return getattr(exc, 'winerror', None) in (193, 216) or getattr(exc, 'errno', None) == errno.ENOEXEC
 
 
+def _is_windows_file_in_use_error(exc: OSError) -> bool:
+    """Check whether an OSError means Windows refused to replace a running executable.
+
+    Windows refuses to replace an executable a process runs from with
+    winerror 5 (ERROR_ACCESS_DENIED), or 32 (ERROR_SHARING_VIOLATION) while
+    another process holds the file open. The error code decides, never the
+    message, which Windows words in its display language.
+
+    Args:
+        exc: The OSError raised by the replace.
+
+    Returns:
+        True on Windows when the error carries winerror 5 or 32.
+    """
+    return sys.platform == 'win32' and getattr(exc, 'winerror', None) in (5, 32)
+
+
 def _probe_claude_version(claude_path: str) -> tuple[str | None, bool]:
     """Run 'claude --version' and classify why the probe failed, if it did.
 
@@ -2891,8 +2908,9 @@ def _download_claude_direct_from_gcs(version: str, target_path: Path) -> bool:
         True if download succeeded and file is valid, False otherwise.
 
     Raises:
-        PermissionError: Re-raised on non-Windows platforms or when error is not
-            related to file locking (not "Access is denied").
+        PermissionError: Re-raised on non-Windows platforms, and on Windows
+            when its error code is neither 5 nor 32, the codes of a file a
+            process runs from or holds open (see _is_windows_file_in_use_error()).
 
     Note:
         All network errors are caught internally and result in False return.
@@ -2972,7 +2990,7 @@ def _download_claude_direct_from_gcs(version: str, target_path: Path) -> bool:
             return True
         except PermissionError as e:
             # Windows file locking: running executable cannot be replaced directly
-            if sys.platform == 'win32' and 'Access is denied' in str(e):
+            if _is_windows_file_in_use_error(e):
                 return _handle_windows_file_lock(temp_path, target_path, version, file_size)
             # Non-Windows or different PermissionError - re-raise for outer handler
             raise

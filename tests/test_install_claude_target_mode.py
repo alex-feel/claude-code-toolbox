@@ -7,6 +7,7 @@ network, process and machine-wide call; tests/e2e/test_installer_target_mode.py
 runs the installer for real.
 """
 
+import errno
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -185,6 +186,50 @@ class TestRenameRunningFileAside:
             pytest.raises(PermissionError, match='Access is denied'),
         ):
             install_claude._rename_running_file_aside(target)
+
+
+class _AccessDeniedError(PermissionError):
+    """PermissionError carrying winerror 5 (ERROR_ACCESS_DENIED).
+
+    Windows raises it when a replace targets an executable a session runs
+    from, its message worded in the display language. A class attribute
+    stands in for the Windows-only instance attribute so the test runs on
+    every platform.
+    """
+
+    winerror = 5
+
+
+class TestRunningReleaseIsRenamedAside:
+    """A release a session runs from moves aside whatever language Windows words the refusal in."""
+
+    def test_translated_refusal_renames_the_running_release_aside(self, tmp_path: Path) -> None:
+        target = tmp_path / 'claude.exe'
+        target.write_bytes(b'running release')
+        real_replace = Path.replace
+
+        def urlretrieve(_url: str, filename: str) -> None:
+            Path(filename).write_bytes(b'new release' * 200)
+
+        def replace(self: Path, destination: Path) -> Path:
+            if destination == target and target.exists():
+                raise _AccessDeniedError(errno.EACCES, 'Отказано в доступе', str(self))
+            return real_replace(self, destination)
+
+        with (
+            patch('sys.platform', 'win32'),
+            patch.object(install_claude, '_get_gcs_platform_path', return_value=('win32-x64', 'claude.exe')),
+            patch.object(install_claude, 'urlretrieve', urlretrieve),
+            patch.object(install_claude, '_verify_gcs_download_integrity', return_value=True),
+            patch.object(install_claude, '_probe_claude_version', side_effect=[('2.1.899', False), (RELEASE, False)]),
+            patch.object(install_claude, '_cleanup_old_claude_files') as sweep,
+            patch.object(Path, 'replace', replace),
+        ):
+            assert install_claude.install_claude_into_directory(RELEASE, tmp_path) is True
+
+        assert target.read_bytes() == b'new release' * 200
+        assert (tmp_path / 'claude.exe.old').read_bytes() == b'running release'
+        sweep.assert_called_once_with(tmp_path)
 
 
 class TestDownloadUsesTheReleasesBaseUrl:

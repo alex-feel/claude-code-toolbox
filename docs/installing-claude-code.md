@@ -56,6 +56,8 @@ The GCS direct download selects the binary matching the host platform and archit
 
 Every GCS download is verified against the release manifest (`{version}/manifest.json` in the same GCS bucket), which lists the expected SHA-256 checksum and exact byte size for each platform binary. Verification fails closed: if the manifest cannot be fetched, or the downloaded file's size or checksum does not match, the download is rejected and the temporary file is deleted. After installation, the installer additionally runs `claude --version` on the installed binary (on the native-installer and GCS paths across all platforms); a binary that exists but cannot execute fails verification and triggers the recovery chain or the next fallback method.
 
+On Windows a running Claude Code session keeps its binary from being replaced. The installer then renames that binary to `claude.exe.old` (`claude.exe.old.1` and so on while an earlier copy still runs), moves the new binary in under its name, and the session keeps running from the renamed file; the next installation into the same directory deletes the renamed copies once nothing runs from them. The installer tells this case apart by the Windows error code of the refused replace, so it works whatever language Windows displays its messages in.
+
 ## Environment Variables
 
 The installer takes no command-line arguments; behavior is controlled entirely by the environment variables below. Running `install_claude.py` with `-h` or `--help` prints a usage summary of these variables and exits without installing anything (the same applies to `cc-toolbox install --help`).
