@@ -6,9 +6,11 @@ such a link runs a release of its own (``claude-code-binary: profile``), the
 two ends can run different releases, and a session a newer release wrote may
 not resume in an older one. The installation summary and ``--dry-run`` of a
 run at either end name the link and the Claude Code each end runs in one
-ATTENTION line; two ends on the machine binary get none. Every run goes
-through main() in an isolated home; the profiles with a release of their own
-are installed from a stub release already in place, with ``--skip-install``.
+ATTENTION line. Two ends on the machine binary get none, and neither does a
+profile that links content from its source: it runs the source's release
+file, so both ends always run one release. Every run goes through main() in
+an isolated home; the profiles with a release of their own are installed
+from a stub release already in place, with ``--skip-install``.
 """
 
 from __future__ import annotations
@@ -123,14 +125,23 @@ class TestSharedHistoryAttention:
         assert 'Shared session history' not in printed
         assert ATTENTION not in printed
 
-    def test_profile_linking_every_entry_from_a_source_with_its_own_release_is_named(
+    def test_profile_linking_every_entry_from_a_source_with_its_own_release_gets_no_line(
         self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, configs: Path,
         capfd: pytest.CaptureFixture[str],
     ) -> None:
-        """A dependent shares its source's history and runs its source's release: the line names both ends as they run."""
+        """A dependent runs its source's release file, so neither end's run names the pair; a projects link still is."""
         cfg = _install_own(e2e_isolated_home['claude_dir'], stub_releases, configs, 'src')
+        hist = write_config(configs, 'hist.yaml', {'name': 'History', 'command-names': ['hist']})
+        assert run_main([str(hist), '--link-dirs', 'projects', '--link-from', 'src', *SKIP]) == 0
         capfd.readouterr()
 
         assert run_main([str(cfg), '--command-names', 'dep', '--link-dirs', 'all', '--link-from', 'src', *SKIP]) == 0
 
-        assert _line('dep', 'the Claude Code release of profile "src"', 'src', OWN) in _text(capfd.readouterr())
+        printed = _text(capfd.readouterr())
+        assert 'Links (from profile "src"):' in printed
+        assert 'Shared session history' not in printed
+
+        assert run_main(['--profile', 'src', '--skip-install', '--dry-run']) == 0
+
+        history = [line.strip() for line in _text(capfd.readouterr()).splitlines() if 'Shared session history' in line]
+        assert history == [f'[!] {_line("hist", MACHINE, "src", OWN)}'], history

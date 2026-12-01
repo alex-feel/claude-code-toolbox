@@ -3,9 +3,10 @@
 A ``projects`` link shares the sessions and auto-memory of two profiles.
 When either end runs a release of its own (``claude-code-binary: profile``),
 the two can run different releases, so the installation summary names the
-link and the Claude Code each end runs: a partner that also links content
-runs what this run installs, a partner linking projects alone runs what its
-manifest records.
+link and the Claude Code each end runs, as the run itself installs it or as
+the partner's manifest records it. A partner that also links content runs
+the release file of its source, so its pair runs one release and gets no
+line.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from scripts.setup_environment import LinkSpec
 OWN = 'its own Claude Code release'
 MACHINE = setup_environment.MACHINE_BINARY_RUN
 EVERY_ENTRY = list(setup_environment.LINKABLE_PROFILE_DIRS)
+SOME_CONTENT = ['skills', 'projects']
 
 
 def _record(owner: str) -> dict[str, str]:
@@ -138,14 +140,13 @@ class TestSharedHistoryWarnings:
             'own', 'own', link_spec=_spec(['projects'], 'base'), link_source=source, installed=[],
         ) == [_line('own', OWN, 'base', MACHINE)]
 
-    def test_content_source_runs_what_this_run_runs(self) -> None:
-        source = LinkSource('src', Path.cwd() / 'src', None)
+    @pytest.mark.parametrize('dirs', [EVERY_ENTRY, SOME_CONTENT], ids=['every-entry', 'some-content'])
+    @pytest.mark.parametrize('release_owner', ['src', None], ids=['source-release', 'machine-binary'])
+    def test_content_source_runs_the_release_this_run_runs(self, dirs: list[str], release_owner: str | None) -> None:
+        source = LinkSource('src', Path.cwd() / 'src', _manifest(release=_record('src')))
 
         assert setup_environment.shared_history_warnings(
-            'dep', 'src', link_spec=_spec(EVERY_ENTRY, 'src'), link_source=source, installed=[],
-        ) == [_line('dep', 'the Claude Code release of profile "src"', 'src', OWN)]
-        assert setup_environment.shared_history_warnings(
-            'dep', None, link_spec=_spec(EVERY_ENTRY, 'src'), link_source=source, installed=[],
+            'dep', release_owner, link_spec=_spec(dirs, 'src'), link_source=source, installed=[],
         ) == []
 
     def test_link_without_projects_shares_no_history(self) -> None:
@@ -161,6 +162,7 @@ class TestSharedHistoryWarnings:
             _profile('hist', _manifest(link={'dirs': ['projects'], 'source': 'own'})),
             _profile('canary', _manifest(link={'dirs': ['projects'], 'source': 'OWN'}, release=_record('canary'))),
             _profile('dep', _manifest(link={'dirs': EVERY_ENTRY, 'source': 'own'}, release=_record('own'))),
+            _profile('part', _manifest(link={'dirs': SOME_CONTENT, 'source': 'own'}, release=_record('own'))),
             _profile('other', _manifest(link={'dirs': ['projects'], 'source': 'base'})),
             _profile('broken', None),
             _profile('own', _manifest(release=_record('own'))),
@@ -170,18 +172,15 @@ class TestSharedHistoryWarnings:
             'own', 'own', link_spec=_spec([], 'base'), link_source=None, installed=installed,
         )
 
-        assert warnings == [
-            _line('hist', MACHINE, 'own', OWN),
-            _line('canary', OWN, 'own', OWN),
-            _line('dep', 'the Claude Code release of profile "own"', 'own', OWN),
-        ]
+        assert warnings == [_line('hist', MACHINE, 'own', OWN), _line('canary', OWN, 'own', OWN)]
 
-    def test_content_dependent_follows_this_run(self) -> None:
+    @pytest.mark.parametrize('release_owner', ['src', None], ids=['own-release', 'machine-binary'])
+    def test_content_dependent_runs_the_release_this_run_runs(self, release_owner: str | None) -> None:
         installed = [_profile('dep', _manifest(link={'dirs': EVERY_ENTRY, 'source': 'src'}, release=_record('src')))]
 
         assert setup_environment.shared_history_warnings(
-            'src', None, link_spec=_spec([], 'base'), link_source=None, installed=installed,
-        ) == [], 'the dependent runs the machine binary after this run refreshes it'
+            'src', release_owner, link_spec=_spec([], 'base'), link_source=None, installed=installed,
+        ) == []
 
     def test_base_profile_names_the_profiles_linking_projects_from_it(self) -> None:
         installed = [

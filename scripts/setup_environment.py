@@ -28794,11 +28794,12 @@ def shared_history_warnings(
 
     A profile shares its history with the profile it links projects from and
     with every installed profile that links projects from it. A partner that
-    also links content runs what this run installs (a content source applies
-    this configuration, a content dependent is refreshed to it), so its end
-    follows this run; a partner linking projects alone runs the release its
-    manifest records. A profile whose manifest cannot be read records no
-    link that could be read either, so it is not listed.
+    also links content is the content source or a content dependent of this
+    run's profile, and a content dependent runs its source's release file, so
+    the two ends always run one release and the pair gets no line. A partner
+    linking projects alone runs the release its manifest records. A profile
+    whose manifest cannot be read records no link that could be read either,
+    so it is not listed.
 
     Args:
         profile_name: This run's profile display name.
@@ -28813,30 +28814,24 @@ def shared_history_warnings(
         One line per link (shared_history_line()), the link this run makes
         first.
     """
-    def _follows_this_run(partner: str) -> str | None:
-        return claude_code_run_text(partner, release_owner) if release_owner is not None else None
-
-    this_runs = _follows_this_run(profile_name)
+    this_runs = claude_code_run_text(profile_name, release_owner) if release_owner is not None else None
     lines: list[str | None] = []
-    if link_source is not None and SESSIONS_PROFILE_DIR in link_spec.dirs:
-        source_runs = (
-            _follows_this_run(link_source.name) if link_spec.links_content
-            else manifest_claude_code_run(link_source.name, link_source.manifest)
-        )
-        lines.append(shared_history_line(profile_name, this_runs, link_source.name, source_runs))
+    if link_source is not None and SESSIONS_PROFILE_DIR in link_spec.dirs and not link_spec.links_content:
+        lines.append(shared_history_line(
+            profile_name, this_runs, link_source.name, manifest_claude_code_run(link_source.name, link_source.manifest),
+        ))
     for profile in installed:
         record = manifest_link(profile.manifest)
         if (
             record is None or profile.name.casefold() == profile_name.casefold()
             or SESSIONS_PROFILE_DIR not in [str(entry) for entry in cast(list[object], record['dirs'])]
             or str(record.get('source') or LINK_SOURCE_BASE).casefold() != profile_name.casefold()
+            or content_link_source(profile.manifest) is not None
         ):
             continue
-        partner_runs = (
-            _follows_this_run(profile.name) if content_link_source(profile.manifest) is not None
-            else manifest_claude_code_run(profile.name, profile.manifest)
-        )
-        lines.append(shared_history_line(profile.name, partner_runs, profile_name, this_runs))
+        lines.append(shared_history_line(
+            profile.name, manifest_claude_code_run(profile.name, profile.manifest), profile_name, this_runs,
+        ))
     return [line for line in lines if line is not None]
 
 
