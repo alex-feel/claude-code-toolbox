@@ -366,7 +366,7 @@ When you edit a configuration in place (rename or drop an agent, a rule or a hoo
 
 | Row                                                         | What the run finds                                                                                                                                      |
 |-------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `[leftover]`                                                | The file, settings item, variable, MCP server or dependency entry still holds what the setup wrote                                                      |
+| `[leftover]`                                                | The file, settings item, variable, MCP server, dependency entry or release file still holds what the setup wrote                                        |
 | `[remove]`                                                  | The same, in a run given `--remove-leftovers`: Step 23 removes it (`[would be removed in Step 23]` under `--dry-run`)                                   |
 | `[kept: still wired in <file> hooks.<Event>]`               | A hook file that a settings file a session reads still runs, other than through a leftover listed here (`statusLine` for the status line)               |
 | `[kept: stays with hooks/NAME, which is still wired]`       | A dropped `hooks.helpers` module while a wired hook file under `hooks/` is one the run does not install, because it may import the module               |
