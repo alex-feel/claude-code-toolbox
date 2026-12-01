@@ -16,7 +16,9 @@ Step 24 or --profile all starts, every other dependent the command
 reinstalls from the same configuration, the one whose run started a stale
 source's refresh included; the stale-controls listing leaves out the ones
 that settle their own files that way, while a pin of a profile outside the
-command still keeps the controls. Every run goes through main() in an
+command still keeps the controls. A run of the machine's binary names those
+profiles in its pin-effect line whatever release they record now, because
+they run that binary once the command reinstalls them. Every run goes through main() in an
 isolated home, the child runs through a runner of the test interpreter.
 """
 
@@ -49,6 +51,10 @@ DEPENDENTS = ('dep1', 'dep2', 'dep3')
 PROFILES = ('src', *DEPENDENTS)
 # A pin named in the info line of a run that keeps the controls for it
 _PINNED_ELSEWHERE = re.compile(r'Another installed profile pins a Claude Code version \(([^)]*)\)')
+# The other profiles the pin line of a run names, the ones the pin holds or moves the machine's binary for
+_PIN_HOLDS_FOR = re.compile(
+    rf'Claude Code version pin {re.escape(PIN)}: .* for the other installed profile\(s\) (\S.*?)\s*$', re.MULTILINE,
+)
 # The commands that reinstall the source and every dependent from one configuration, besides the
 # dependent run that refreshes its stale source first: a run of the source, whose Step 24 refreshes
 # the dependents, and --profile all
@@ -449,6 +455,43 @@ class TestPinScan:
         assert set(_pins_named(printed)) == {"'other'"}
         for name in (*PROFILES, 'other'):
             assert _controls(claude_dir, name) == PINNED_CONTROLS, name
+
+    @pytest.mark.parametrize('entry', [*ONE_COMMAND, 'stale-refresh'])
+    def test_every_run_of_one_command_names_each_other_profile_its_pin_holds_the_binary_for(
+        self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, configs: Path, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], entry: str,
+    ) -> None:
+        """A source that moves from its own release to a machine pin takes every dependent along, in every run.
+
+        Each dependent still records the source's release when the command
+        starts, yet the command reinstalls it from the source's configuration,
+        after which it runs the machine's binary. So the pin line of every run
+        of the command -- the source's, and the run of each dependent that a
+        source's Step 24 or --profile all starts or that refreshes its stale
+        source first -- names every other profile of the command, the
+        dependents reinstalled after it included.
+        """
+        claude_dir = e2e_isolated_home['claude_dir']
+        runner = str(write_child_runner(tmp_path, monkeypatch))
+        stub_releases.write(release_binary(claude_dir, 'src'), '2.1.900')
+        own = {'name': 'Shared', 'claude-code-binary': 'profile', 'claude-code-version': '2.1.900'}
+        cfg = write_config(configs, 'shared.yaml', own)
+        assert run_main([str(cfg), '--command-names', 'src', '--skip-install', *INSTALL], argv0=runner) == 0
+        for name in DEPENDENTS:
+            assert run_main(
+                [str(cfg), '--command-names', name, '--link-dirs', 'all', '--link-from', 'src', *INSTALL], argv0=runner,
+            ) == 0
+        write_config(configs, 'shared.yaml', {'name': 'Shared', 'claude-code-binary': 'machine', 'claude-code-version': PIN})
+        capfd.readouterr()
+        arguments = (
+            [str(cfg), '--command-names', 'dep1', '--skip-install', *INSTALL] if entry == 'stale-refresh'
+            else _one_command(configs, entry)
+        )
+
+        assert run_main(arguments, argv0=runner) == 0
+
+        named = sorted(tuple(sorted(match.split(', '))) for match in _PIN_HOLDS_FOR.findall(output(capfd)))
+        assert named == sorted(tuple(sorted(set(PROFILES) - {name})) for name in PROFILES)
 
     def test_source_refreshed_for_a_profile_that_starts_linking_it_does_not_read_its_old_pin(
         self, e2e_isolated_home: dict[str, Path], configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

@@ -28520,17 +28520,18 @@ def machine_binary_profiles(
     source it links content from, runs that release and is left out. A
     manifest that cannot be read, or whose record has another shape, cannot
     say so, and its profile counts as one the machine's binary serves. So do
-    the profiles this run's pipeline rewrites to its own configuration,
+    the profiles the same command rewrites to this run's configuration,
     whatever they record now.
 
     Args:
         profiles: The installed profiles (installed_profiles()).
         this_profile: This run's profile, which is left out.
-        pending: Display names of the profiles this run rewrites to its
-            configuration and that then run the machine's binary (a stale
-            source refreshed first and the dependents its refresh covers,
-            and the content dependents of a run of the machine's binary),
-            compared case-insensitively.
+        pending: Display names of the profiles the same command rewrites
+            to this run's configuration and that then run the machine's
+            binary (a stale source refreshed first and the dependents its
+            refresh covers, and for a run of the machine's binary its
+            content dependents and the profiles --for-dependent and
+            --pending-profile name), compared case-insensitively.
 
     Returns:
         The display names, in installed-profile order.
@@ -31140,12 +31141,14 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # only when the pin has other profiles to affect. The release of a
         # profile that runs its own is no machine pin. The stale source this
         # run refreshes first and the dependents that refresh covers take
-        # this run's configuration, and so do this profile's content
-        # dependents, which then run what this run runs: the machine binary
-        # when this run does, whatever release they record now.
+        # this run's configuration, and so do the profiles the same command
+        # reinstalls from it in runs of their own -- this profile's content
+        # dependents and the ones --for-dependent and --pending-profile name
+        # -- which then run what this run runs: the machine binary when this
+        # run does, whatever release they record now.
         rewritten = list(source_refresh.covered_profiles()) if source_refresh is not None else []
         if not profile_mode:
-            rewritten += [profile.name for profile in dependents]
+            rewritten += settled_later
         other_profile_names = machine_binary_profiles(installed, this_profile=profile_name, pending=rewritten)
         if claude_code_version_normalized is not None and not profile_mode:
             plan.pin_effect = pin_effect_line(
