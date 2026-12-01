@@ -1,14 +1,15 @@
 """E2E tests for the Claude Code release a profile that links its source's content runs.
 
-A profile that links every content entry from a source applies the source's
-configuration, so a source with ``claude-code-binary: profile`` makes its
-dependent run a release of its own too: the source's file, in every kind of
-run, ``--run-all-commands`` and ``--skip-install`` included. The dependent
-asks the release channel nothing and installs nothing into a bin directory
-of its own; its launcher starts the source's file and names the source in
-the remedy for a missing file; its manifest records the source's release
-with the source as its owner, and its controls lines name that release as
-the source's. A source whose file is missing, or whose
+A profile that links content from a source, every content entry or only
+some, applies the source's configuration, so a source with
+``claude-code-binary: profile`` makes its dependent run a release of its own
+too: the source's file, in every kind of run, ``--run-all-commands`` and
+``--skip-install`` included. The dependent asks the release channel nothing
+and installs nothing into a bin directory of its own; its launcher starts
+the source's file and names the source in the remedy for a missing file;
+its manifest records the source's release with the source as its owner, and
+its controls lines name that release as the source's. A source whose file
+is missing, or whose
 manifest records no release in the shape the setup reads, stops the run
 with the source's ``--profile`` command. Every run goes through main() in
 an isolated home.
@@ -108,6 +109,32 @@ class TestDependent:
         assert f'Claude Code: 2.1.900, the release of profile "src" (claude-code-binary: profile) -> {binary}' in printed
         assert MACHINE_ROW in printed
         assert 'Step 2: Skipping IDE extensions (this profile runs the Claude Code release of profile "src")' in printed
+
+    @pytest.mark.parametrize('entry', ['skills', 'agents'])
+    def test_partial_content_dependent_runs_the_source_release(
+        self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
+        stub_releases: StubReleases, installer_record: Path, configs: Path, capsys: pytest.CaptureFixture[str],
+        entry: str,
+    ) -> None:
+        """A profile that links one content entry is a dependent too: it runs the source's file and installs nothing."""
+        claude_dir = e2e_isolated_home['claude_dir']
+        cfg, binary = _install_source(claude_dir, stub_releases, configs)
+        capsys.readouterr()
+
+        assert run_main([str(cfg), '--command-names', 'dep', '--link-dirs', entry, '--link-from', 'src', *INSTALL]) == 0
+
+        dep_dir = claude_dir / 'dep'
+        assert launcher_errors(dep_dir, binary) == []
+        assert SOURCE_REMEDY in (dep_dir / 'launch.sh').read_text(encoding='utf-8')
+        manifest = read_manifest(dep_dir)
+        assert manifest['link']['dirs'] == [entry]
+        assert manifest['claude_code_version'] is None
+        assert manifest['claude_code_binary'] == expected_record('2.1.900', '2.1.900', binary, 'src')
+        assert setup_release_channel.requests == []
+        assert installer_starts(installer_record) == []
+        assert not (dep_dir / 'bin').exists()
+        printed = output(capsys)
+        assert f'Claude Code: 2.1.900, the release of profile "src" (claude-code-binary: profile) -> {binary}' in printed
 
     def test_controls_lines_name_the_source_release(
         self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, configs: Path,
