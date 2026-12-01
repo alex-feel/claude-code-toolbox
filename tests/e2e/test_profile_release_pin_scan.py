@@ -8,7 +8,11 @@ counts a profile that runs its own release. A manifest whose
 ``claude_code_binary`` record has a shape the setup does not write cannot
 say which binary its profile runs: it counts as a manifest that cannot be
 read, so the machine-global controls stay in place and the profile is named
-among the ones the machine's binary serves. Every run goes through main()
+among the ones the machine's binary serves. The pin scan reads no profile
+the same command rewrites to the run's configuration either: a source's
+content dependents, which its Step 24 refreshes, and the stale source a
+dependent run refreshes first; the stale-controls listing leaves out the
+ones that settle their own files that way. Every run goes through main()
 in an isolated home.
 """
 
@@ -25,6 +29,7 @@ from tests.e2e.profile_release_support import INSTALL
 from tests.e2e.profile_release_support import profile_config
 from tests.e2e.profile_release_support import release_binary
 from tests.e2e.profile_support import run_main
+from tests.e2e.profile_support import write_child_runner
 from tests.e2e.profile_support import write_config
 from tests.e2e.release_channel_support import StubReleases
 
@@ -166,6 +171,88 @@ class TestPinScan:
             printed
         )
         assert 'for the other installed profile(s) dep' in printed
+
+    @pytest.mark.parametrize(
+        'new_config',
+        [
+            {'name': 'Shared', 'claude-code-binary': 'profile', 'claude-code-version': '2.1.900'},
+            {'name': 'Shared'},
+        ],
+        ids=['to-own-release', 'pin-dropped'],
+    )
+    def test_source_leaving_its_pin_does_not_count_the_pin_its_dependent_records(
+        self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, configs: Path,
+        capsys: pytest.CaptureFixture[str], new_config: dict[str, Any],
+    ) -> None:
+        """A dependent's recorded pin is the source's old one, which the source's Step 24 replaces.
+
+        The source pinned the machine's binary and its dependent recorded the
+        same pin. Once the source runs its own release or drops the pin, its
+        Step 24 gives the dependent the new configuration, so no profile pins
+        the machine's binary any longer: the source's own run names each
+        deletion of the OS-level controls before consent and says nothing
+        about a pin held elsewhere. The dependent's own files are its own
+        run's to settle, so the source's run lists no stale control in them.
+        """
+        claude_dir = e2e_isolated_home['claude_dir']
+        cfg = write_config(configs, 'shared.yaml', {'name': 'Shared', 'claude-code-version': PIN})
+        assert run_main([str(cfg), '--command-names', 'src', '--skip-install', *INSTALL]) == 0
+        assert run_main(
+            [str(cfg), '--command-names', 'dep', '--link-dirs', 'all', '--link-from', 'src', *INSTALL],
+        ) == 0
+        assert json.loads((claude_dir / 'dep' / 'manifest.json').read_text(encoding='utf-8'))['claude_code_version'] == PIN
+        stub_releases.write(release_binary(claude_dir, 'src'), '2.1.900')
+        write_config(configs, 'shared.yaml', new_config)
+        capsys.readouterr()
+
+        assert run_main([str(cfg), '--command-names', 'src', '--skip-install', '--dry-run']) == 0
+
+        printed = output(capsys)
+        assert '[machine-wide] OS environment: delete DISABLE_UPDATES' in printed
+        assert '[machine-wide] OS environment: delete DISABLE_AUTOUPDATER' in printed
+        assert 'pins a Claude Code version' not in printed
+        assert 'auto-update and IDE extension controls are left in place' not in printed
+        assert json.loads((claude_dir / 'dep' / '.claude.json').read_text(encoding='utf-8'))['autoUpdates'] is False
+        assert 'Stale update controls in other profiles' not in printed
+        assert 're-run with --profile dep' not in printed
+
+    def test_dependent_refreshing_a_stale_source_lists_only_the_copies_that_stay(
+        self, e2e_isolated_home: dict[str, Path], configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The source a dependent run refreshes first settles its own copies; the other dependent keeps its own.
+
+        Every profile recorded the old pin. The dependent's run refreshes the
+        source first, whose run reads neither dependent's pin and removes its
+        own copies, while the other dependent, which the source's run
+        refreshes too, still reads this dependent's old pin and keeps its
+        copies. The summary before consent lists exactly the copies that stay.
+        """
+        claude_dir = e2e_isolated_home['claude_dir']
+        runner = str(write_child_runner(tmp_path, monkeypatch))
+        cfg = write_config(configs, 'shared.yaml', {'name': 'Shared', 'claude-code-version': PIN})
+        assert run_main([str(cfg), '--command-names', 'src', '--skip-install', *INSTALL], argv0=runner) == 0
+        for name in ('dep1', 'dep2'):
+            assert run_main(
+                [str(cfg), '--command-names', name, '--link-dirs', 'all', '--link-from', 'src', *INSTALL], argv0=runner,
+            ) == 0
+        write_config(configs, 'shared.yaml', {'name': 'Shared'})
+        capsys.readouterr()
+
+        assert run_main([str(cfg), '--command-names', 'dep1', '--skip-install', '--dry-run'], argv0=runner) == 0
+
+        printed = output(capsys)
+        assert 're-run with --profile dep2' in printed
+        assert 're-run with --profile src' not in printed
+
+        assert run_main([str(cfg), '--command-names', 'dep1', '--skip-install', *INSTALL], argv0=runner) == 0
+
+        def claude_json(name: str) -> dict[str, Any]:
+            return json.loads((claude_dir / name / '.claude.json').read_text(encoding='utf-8'))
+
+        assert 'autoUpdates' not in claude_json('src')
+        assert 'autoUpdates' not in claude_json('dep1')
+        assert claude_json('dep2')['autoUpdates'] is False
 
     @pytest.mark.parametrize(
         'record',

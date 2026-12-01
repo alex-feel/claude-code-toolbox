@@ -5568,11 +5568,11 @@ def _other_profile_pins(
     'name' field matches primary_command_name (None identifies the base
     profile), so a profile relocated by a user-set CLAUDE_CONFIG_DIR is
     recognized as its own rather than counted as another profile. A manifest
-    this run rewrites to its own configuration before it reads the pins
-    again -- the stale source a dependent run refreshes first, and the
-    dependents that refresh covers (SourceRefresh.covered_profiles()) -- is
-    skipped like the run's own, because the pin it records is the one this
-    run is replacing.
+    the same invocation rewrites to this run's configuration -- the stale
+    source a dependent run refreshes first, the dependents that refresh
+    covers (SourceRefresh.covered_profiles()), and this profile's own content
+    dependents, which its Step 24 refreshes -- is skipped like the run's own,
+    because the pin it records is the one this run is replacing.
 
     An absent manifest records no profile and counts as unpinned, as does a
     manifest that carries no pin. A manifest or profile directory that
@@ -5584,8 +5584,7 @@ def _other_profile_pins(
         primary_command_name: This run's primary command name, or None when
             the run configures the base profile.
         pending: Display names ('base' for the base profile) of the profiles
-            this run's pipeline rewrites to its configuration's pin before
-            the controls are decided again.
+            the same invocation rewrites to this run's configuration.
 
     Returns:
         The registry scan result.
@@ -6138,6 +6137,7 @@ def find_stale_controls_in_other_profiles(
     profile_dir: Path | None,
     machine_pinned: bool,
     user_declared_keys: frozenset[str],
+    refreshed: Iterable[str] = (),
 ) -> list[StaleControlCopy]:
     """List the stale update controls other installed profiles hold.
 
@@ -6150,7 +6150,9 @@ def find_stale_controls_in_other_profiles(
     running profile. Nothing is edited; re-running the owning profile's
     install removes the copies. A profile whose manifest records a release
     of its own (_records_own_release()) holds its controls for that release,
-    so its files are never listed.
+    so its files are never listed, and neither are those of a profile the
+    same command refreshes with this run's configuration, whose own run
+    settles them.
 
     Args:
         home_dir: User home directory.
@@ -6161,6 +6163,11 @@ def find_stale_controls_in_other_profiles(
             profile's.
         user_declared_keys: Control keys the sweeps keep, as returned by
             _collect_user_declared_control_keys().
+        refreshed: Display names of the profiles the same command
+            refreshes with this run's configuration and has not refreshed
+            yet when the listing is read: this run's content dependents,
+            and before consent the stale source a dependent run refreshes
+            first. Compared case-insensitively.
 
     Returns:
         One entry per file holding at least one stale control, base profile
@@ -6168,6 +6175,7 @@ def find_stale_controls_in_other_profiles(
     """
     if machine_pinned:
         return []
+    refreshed_folded = {name.casefold() for name in refreshed}
 
     env_keys, json_keys = _stale_control_keys(user_declared_keys)
     claude_dir = home_dir / '.claude'
@@ -6186,7 +6194,11 @@ def find_stale_controls_in_other_profiles(
 
     found: list[StaleControlCopy] = []
     for name, directory in profiles:
-        if _normalize_config_dir_key(str(directory)) == own_dir_key or _records_own_release(directory):
+        if (
+            _normalize_config_dir_key(str(directory)) == own_dir_key
+            or name.casefold() in refreshed_folded
+            or _records_own_release(directory)
+        ):
             continue
         settings_path, claude_json_path = _profile_control_files(
             home_dir, None if name == 'base' else directory,
@@ -6392,6 +6404,8 @@ def _run_stale_controls_cleanup(
     machine_pinned: bool,
     user_declared_keys: frozenset[str],
     profile_dir: Path | None,
+    *,
+    refreshed: Iterable[str] = (),
 ) -> list[StaleControlCopy]:
     """Execute Step 16: cleanup stale auto-update and IDE extension controls.
 
@@ -6407,6 +6421,8 @@ def _run_stale_controls_cleanup(
             injection by _collect_user_declared_control_keys().
         profile_dir: The running profile's directory, or None for the base
             profile.
+        refreshed: The profiles the same command refreshes after this
+            run (its content dependents), which the listing leaves out.
 
     Returns:
         The stale controls found in other profiles, for the final summary.
@@ -6426,7 +6442,11 @@ def _run_stale_controls_cleanup(
         profile_dir=profile_dir,
     )
     return _report_stale_controls_elsewhere(
-        home, machine_pinned=machine_pinned, user_declared_keys=user_declared_keys, profile_dir=profile_dir,
+        home,
+        machine_pinned=machine_pinned,
+        user_declared_keys=user_declared_keys,
+        profile_dir=profile_dir,
+        refreshed=refreshed,
     )
 
 
@@ -6436,6 +6456,7 @@ def _keep_profile_release_controls(
     profile_dir: Path | None,
     *,
     runs: str,
+    refreshed: Iterable[str] = (),
 ) -> list[StaleControlCopy]:
     """Execute Step 16 for a run in profile mode: its own release, or its source's.
 
@@ -6455,6 +6476,8 @@ def _keep_profile_release_controls(
         profile_dir: The running profile's directory.
         runs: The release the profile runs, as claude_code_run_text()
             names it.
+        refreshed: The profiles the same command refreshes after this
+            run (its content dependents), which the listing leaves out.
 
     Returns:
         The stale controls found in other profiles, for the final summary.
@@ -6466,6 +6489,7 @@ def _keep_profile_release_controls(
         machine_pinned=machine_pinned,
         user_declared_keys=user_declared_keys,
         profile_dir=profile_dir,
+        refreshed=refreshed,
     )
 
 
@@ -6481,6 +6505,7 @@ def _report_stale_controls_elsewhere(
     machine_pinned: bool,
     user_declared_keys: frozenset[str],
     profile_dir: Path | None,
+    refreshed: Iterable[str],
 ) -> list[StaleControlCopy]:
     """Warn about the stale controls other installed profiles hold, editing none.
 
@@ -6491,6 +6516,8 @@ def _report_stale_controls_elsewhere(
         user_declared_keys: Control keys the configuration declares.
         profile_dir: The running profile's directory, or None for the base
             profile.
+        refreshed: The profiles the same command refreshes after this
+            run, which the listing leaves out.
 
     Returns:
         The copies find_stale_controls_in_other_profiles() finds.
@@ -6500,6 +6527,7 @@ def _report_stale_controls_elsewhere(
         profile_dir=profile_dir,
         machine_pinned=machine_pinned,
         user_declared_keys=user_declared_keys,
+        refreshed=refreshed,
     )
     if stale_elsewhere:
         warning('Stale update controls remain in other profiles (not edited by this run):')
@@ -30762,10 +30790,16 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # one does, this run keeps the controls in place instead of removing
         # them. The stale source this run refreshes first, and the dependents
         # that refresh covers, are rewritten to this configuration's pin before
-        # this profile installs, so their recorded pins are not read.
+        # this profile installs, and this profile's own content dependents take
+        # its configuration in its Step 24 (the one whose run started this one
+        # in its own run right after), so their recorded pins are not read.
+        # The dependents and the stale source settle their own files in their
+        # own runs, so the summary lists no stale control in them; Step 16
+        # reads the source's files after its run and leaves out the dependents.
+        dependent_names = [profile.name for profile in dependents]
+        rewritten_profiles = [*dependent_names, *(source_refresh.covered_profiles() if source_refresh is not None else [])]
         profile_pin_scan = _other_profile_pins(
-            get_real_user_home(), primary_command_name,
-            pending=frozenset(source_refresh.covered_profiles()) if source_refresh is not None else frozenset(),
+            get_real_user_home(), primary_command_name, pending=frozenset(rewritten_profiles),
         )
         other_profile_pinned = profile_pin_scan.other_profile_pinned
         machine_pinned = machine_pin is not None or other_profile_pinned
@@ -31090,6 +31124,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             profile_dir=pre_consent_profile_dir,
             machine_pinned=machine_pinned,
             user_declared_keys=user_declared_control_keys,
+            refreshed=[*dependent_names, *([source_refresh.source] if source_refresh is not None else [])],
         )
         plan.leftovers = leftover_report
         plan.remove_leftovers = remove_leftovers
@@ -31580,19 +31615,22 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # Step 16: Cleanup stale auto-update and IDE extension controls in
         # this profile's own files -- none for a profile that runs its own
         # release, whose files hold that release; stale copies in other
-        # profiles are listed and left alone.
+        # profiles are listed and left alone, except in the content dependents
+        # this run's Step 24 refreshes.
         if profile_mode:
             stale_controls_elsewhere = _keep_profile_release_controls(
                 machine_pinned=machine_pinned,
                 user_declared_keys=user_declared_control_keys,
                 profile_dir=isolated_config_dir,
                 runs=runs_text,
+                refreshed=dependent_names,
             )
         else:
             stale_controls_elsewhere = _run_stale_controls_cleanup(
                 machine_pinned=machine_pinned,
                 user_declared_keys=user_declared_control_keys,
                 profile_dir=isolated_config_dir,
+                refreshed=dependent_names,
             )
 
         # What this run wrote and chose, as Step 20 records it: a later

@@ -207,6 +207,27 @@ class TestStep16OfAnOwnRelease:
         assert 'Step 16:' in output
         assert 'runs its own Claude Code release' in output
 
+    def test_profiles_refreshed_after_the_run_are_not_listed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A content dependent the same command refreshes later settles its own files, so neither step lists it."""
+        monkeypatch.setattr(setup_environment, 'get_real_user_home', lambda: tmp_path)
+        own = _profile(tmp_path, 'own', manifest={'claude_code_binary': _record('own', tmp_path / 'claude')})
+        _profile(tmp_path, 'Dep', manifest={})
+        _profile(tmp_path, 'mach', manifest={})
+
+        kept = setup_environment._keep_profile_release_controls(
+            machine_pinned=False, user_declared_keys=frozenset(), profile_dir=own,
+            runs='its own Claude Code release', refreshed=['dep'],
+        )
+        swept = setup_environment._run_stale_controls_cleanup(
+            machine_pinned=False, user_declared_keys=frozenset(), profile_dir=own, refreshed=['dep'],
+        )
+
+        assert {copy.profile for copy in kept} == {'mach'}
+        assert {copy.profile for copy in swept} == {'mach'}
+        assert 'Dep' not in capsys.readouterr().out
+
     def test_control_the_machine_step_sweeps_the_same_files(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(setup_environment, 'get_real_user_home', lambda: tmp_path)
         mach = _profile(tmp_path, 'mach', manifest={})

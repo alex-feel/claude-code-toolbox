@@ -2394,7 +2394,13 @@ class TestStaleSourceRefresh:
         self, e2e_isolated_home: dict[str, Path], configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         capfd: pytest.CaptureFixture[str],
     ) -> None:
-        """The pins the refreshed source and its dependents still record are not read: this run unpins the machine."""
+        """The pins the refreshed source and its dependents still record are not read: this run unpins the machine.
+
+        The source's run reads neither dependent's old pin and removes its own
+        copies, so the summary before consent lists only the copies of the
+        other dependent, whose run the source's Step 24 starts while this
+        profile still records the old pin.
+        """
         cfg = write_config(configs, 'team.yaml', {**_team(), 'claude-code-version': '2.1.280'})
         claude_dir = e2e_isolated_home['claude_dir']
         assert run_main([str(cfg), *SKIP, '--yes', '--command-names', 'team-1']) == 0
@@ -2422,11 +2428,13 @@ class TestStaleSourceRefresh:
         parent_summary = _first_installation_summary(output)
         assert SOURCE_REFRESH_HEADER in parent_summary
         assert 'Stale update controls in other profiles (not edited by this run):' in parent_summary
-        for name in ('team-1', 'team-3'):
-            assert (
-                f'{name}: {claude_dir / name / ".claude.json"} (autoUpdates, autoInstallIdeExtension) '
-                f'-- re-run with --profile {name}'
-            ) in parent_summary, name
+        assert (
+            f'team-3: {claude_dir / "team-3" / ".claude.json"} (autoUpdates, autoInstallIdeExtension) '
+            '-- re-run with --profile team-3'
+        ) in parent_summary
+        assert 're-run with --profile team-1' not in parent_summary
+        assert 'autoUpdates' not in _read_json(claude_dir / 'team-1' / '.claude.json')
+        assert _read_json(claude_dir / 'team-3' / '.claude.json')['autoUpdates'] is False
         assert 'Kept at' not in output
         assert any(
             write.get('DISABLE_AUTOUPDATER', '1') is None and write.get('DISABLE_UPDATES', '1') is None
