@@ -1339,6 +1339,10 @@ class InstallationPlan:
     # recorded from a different source
     destination_warnings: list[str] = field(default_factory=lambda: list[str]())
 
+    # The projects links of this profile whose ends can run different
+    # Claude Code releases, one line each (shared_history_warnings())
+    shared_history_warnings: list[str] = field(default_factory=lambda: list[str]())
+
     # Base config-home paths an isolated run rewrote into its profile
     # directory, each marked [re-rooted] in the summary
     rerooted_paths: list[RerootedPath] = field(default_factory=lambda: list[RerootedPath]())
@@ -12189,6 +12193,7 @@ def display_installation_summary(
     # Attention section (red)
     has_attention = (
         plan.sensitive_paths or plan.unknown_keys or plan.account_key_warnings or plan.destination_warnings
+        or plan.shared_history_warnings
     )
     if has_attention:
         _print()
@@ -12197,6 +12202,8 @@ def display_installation_summary(
             _print(f'  {Colors.RED}[!] {account_warning}{Colors.NC}')
         for destination_warning in plan.destination_warnings:
             _print(f'  {Colors.RED}[!] {destination_warning}{Colors.NC}')
+        for history_warning in plan.shared_history_warnings:
+            _print(f'  {Colors.RED}[!] {history_warning}{Colors.NC}')
         for path in plan.sensitive_paths:
             _print(f'  {Colors.RED}[!] Sensitive path: {path}{Colors.NC}')
         for key in plan.unknown_keys:
@@ -28706,6 +28713,133 @@ def source_work_rows(work: SourceWork) -> list[str]:
     return rows
 
 
+# How the shared-history line names the Claude Code of a profile that runs
+# the machine's binary, and of one whose manifest records a release in a
+# shape this setup does not write
+MACHINE_BINARY_RUN = "the machine's Claude Code binary"
+UNREADABLE_RELEASE_RUN = 'a Claude Code release its manifest records in a shape this setup cannot read'
+
+
+def claude_code_run_text(profile: str, owner: str) -> str:
+    """Name the release a profile runs, for the shared-history line.
+
+    Args:
+        profile: The profile's display name.
+        owner: The profile that installs the release the profile runs.
+
+    Returns:
+        ``its own Claude Code release``, or the release of the owner.
+    """
+    if owner.casefold() == profile.casefold():
+        return 'its own Claude Code release'
+    return f'the Claude Code release of profile "{owner}"'
+
+
+def manifest_claude_code_run(profile: str, manifest: dict[str, Any] | None) -> str | None:
+    """Name the Claude Code release a profile's manifest records the profile runs.
+
+    Args:
+        profile: The profile's display name.
+        manifest: Its manifest, or None when it has none.
+
+    Returns:
+        The release as claude_code_run_text() names it, UNREADABLE_RELEASE_RUN
+        for a record of another shape, or None for a profile that runs the
+        machine's binary.
+    """
+    try:
+        record = profile_release_record(manifest)
+    except ValueError:
+        return UNREADABLE_RELEASE_RUN
+    return claude_code_run_text(profile, record.owner) if record is not None else None
+
+
+def shared_history_line(linker: str, linker_runs: str | None, source: str, source_runs: str | None) -> str | None:
+    """Render the attention line of a projects link whose ends can run different Claude Code releases.
+
+    The link shares the sessions and auto-memory of the two profiles, so
+    /resume in each lists the sessions the other wrote. A profile that runs a
+    release of its own can run another release than the other end, and a
+    session a newer release wrote may not resume in an older one.
+
+    Args:
+        linker: The profile that links projects.
+        linker_runs: The release it runs, or None for the machine's binary.
+        source: The profile it links projects from.
+        source_runs: The release that profile runs, or None for the
+            machine's binary.
+
+    Returns:
+        The line, or None when both ends run the machine's binary.
+    """
+    if linker_runs is None and source_runs is None:
+        return None
+    return (
+        f'Shared session history: profile "{linker}" links projects from profile "{source}"; '
+        f'"{linker}" runs {linker_runs or MACHINE_BINARY_RUN}, "{source}" runs {source_runs or MACHINE_BINARY_RUN}: '
+        '/resume in either lists the sessions of both, and a session a newer Claude Code release wrote may not '
+        'resume in an older one'
+    )
+
+
+def shared_history_warnings(
+    profile_name: str,
+    release_owner: str | None,
+    *,
+    link_spec: LinkSpec,
+    link_source: LinkSource | None,
+    installed: list[InstalledProfile],
+) -> list[str]:
+    """List the attention lines of a run's projects links whose ends can run different Claude Code releases.
+
+    A profile shares its history with the profile it links projects from and
+    with every installed profile that links projects from it. A partner that
+    also links content runs what this run installs (a content source applies
+    this configuration, a content dependent is refreshed to it), so its end
+    follows this run; a partner linking projects alone runs the release its
+    manifest records. A profile whose manifest cannot be read records no
+    link that could be read either, so it is not listed.
+
+    Args:
+        profile_name: This run's profile display name.
+        release_owner: The profile whose own release this run's profile runs
+            (itself, or its content source), or None for the machine's
+            binary.
+        link_spec: This run's links.
+        link_source: The profile this run links from, or None.
+        installed: The installed profiles (installed_profiles()).
+
+    Returns:
+        One line per link (shared_history_line()), the link this run makes
+        first.
+    """
+    def _follows_this_run(partner: str) -> str | None:
+        return claude_code_run_text(partner, release_owner) if release_owner is not None else None
+
+    this_runs = _follows_this_run(profile_name)
+    lines: list[str | None] = []
+    if link_source is not None and SESSIONS_PROFILE_DIR in link_spec.dirs:
+        source_runs = (
+            _follows_this_run(link_source.name) if link_spec.links_content
+            else manifest_claude_code_run(link_source.name, link_source.manifest)
+        )
+        lines.append(shared_history_line(profile_name, this_runs, link_source.name, source_runs))
+    for profile in installed:
+        record = manifest_link(profile.manifest)
+        if (
+            record is None or profile.name.casefold() == profile_name.casefold()
+            or SESSIONS_PROFILE_DIR not in [str(entry) for entry in cast(list[object], record['dirs'])]
+            or str(record.get('source') or LINK_SOURCE_BASE).casefold() != profile_name.casefold()
+        ):
+            continue
+        partner_runs = (
+            _follows_this_run(profile.name) if content_link_source(profile.manifest) is not None
+            else manifest_claude_code_run(profile.name, profile.manifest)
+        )
+        lines.append(shared_history_line(profile.name, partner_runs, profile_name, this_runs))
+    return [line for line in lines if line is not None]
+
+
 def dependent_run_snapshot(profile: InstalledProfile, *, source_commands: frozenset[str] | None) -> dict[str, Any]:
     """Spell the configuration a dependent's run executes, for the elevation remedy of a failed one.
 
@@ -30748,6 +30882,14 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         plan.destination_warnings = shared_destination_warnings(
             plan.files_to_download, config_source, base_url,
             home_dir=get_real_user_home(), this_identity=this_identity, this_profile=profile_name,
+        )
+        # A projects link shares this profile's sessions with another
+        # profile, and a release of its own at either end can make the two
+        # run different releases
+        plan.shared_history_warnings = shared_history_warnings(
+            profile_name,
+            (dependent_of.name if dependent_of is not None else profile_name) if profile_mode else None,
+            link_spec=link_spec, link_source=link_source, installed=installed,
         )
         plan.account_key_warnings = account_key_deletion_warnings(
             global_config,
