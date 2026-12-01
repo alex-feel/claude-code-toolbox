@@ -7,8 +7,9 @@ runs the machine's binary pins a version it deletes ``DISABLE_AUTOUPDATER``,
 whoever set them, each deletion named among the machine-wide writes before
 consent -- unless the configuration declares the variable in
 ``os-env-variables``. A machine-binary profile that pins a version, or a
-manifest that cannot be read, keeps them. The run's own ``settings.json``
-and ``.claude.json`` hold its release, so Step 16 never sweeps them, while
+manifest that cannot be read, keeps them. The run's own ``.claude.json``
+and ``config.json`` hold its release, so Step 16 sweeps none of its files,
+``settings.json`` included, while
 the stale copies other profiles of the machine's binary hold are listed;
 a run of the machine's binary never lists the copies of a profile that runs
 its own release. Every run goes through main() in an isolated home; the

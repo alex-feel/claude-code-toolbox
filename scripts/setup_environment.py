@@ -6437,11 +6437,12 @@ def _keep_profile_release_controls(
 ) -> list[StaleControlCopy]:
     """Execute Step 16 for a run that runs its own Claude Code release.
 
-    The profile's settings.json and .claude.json hold the controls of its
+    The profile's .claude.json and config.json hold the controls of its
     own release, which apply_profile_release_settings() just wrote, so
-    nothing in them is stale and nothing is swept. The stale controls other
-    installed profiles still hold are reported, without editing, as an
-    unpinned run of the machine's binary reports them.
+    none of the profile's files is swept, its settings.json included. The
+    stale controls other installed profiles still hold are reported,
+    without editing, as an unpinned run of the machine's binary reports
+    them.
 
     Args:
         machine_pinned: Whether a profile of the machine's binary pins a
@@ -6705,12 +6706,13 @@ def apply_profile_release_settings(
     autoInstallIdeExtension false and installMethod native
     (PROFILE_RELEASE_INSTALL_METHOD), and user-settings.env (its
     config.json) gets every PROFILE_RELEASE_CONTROLS entry, which the
-    profile's launcher also exports to every start. Nothing goes into
-    os-env-variables. Toward the machine the run is an unpinned run of the
-    machine's binary: while no other installed profile pins a version, it
-    schedules the OS-level deletions _remove_auto_update_controls() and
-    _remove_ide_extension_controls() schedule, each kept from a variable
-    the configuration declares in os-env-variables.
+    profile's launcher also exports to every start. Toward the machine the
+    run is an unpinned run of the machine's binary: it sets no value in
+    os-env-variables, and while no other installed profile pins a version
+    it schedules there the OS-level deletions of the three controls that
+    _remove_auto_update_controls() and _remove_ide_extension_controls()
+    schedule, each kept from a variable the configuration declares in
+    os-env-variables.
 
     Injection is gated on key membership (WARN-but-Respect): a value the
     configuration declares is kept, silently when it matches the intent (an
@@ -11545,9 +11547,10 @@ def collect_machine_wide_writes(
 
     An isolated run keeps its files inside its profile directory, so the
     writes that leave it are the ones other profiles on the machine share:
-    the machine's Claude Code binary, which every profile that runs no
-    release of its own uses, and the installMethod the installer records in
-    the base ~/.claude.json, a version pin holding that binary, the IDE
+    the machine's Claude Code binary, which every profile that runs
+    neither a release of its own nor its source's uses, and the
+    installMethod the installer records in the base ~/.claude.json, a
+    version pin holding that binary, the IDE
     extension Step 2 installs at that pin into every detected VS Code
     family IDE, the Node.js installation or upgrade of Step 5, the
     machine-wide environment controls, the command wrappers in
@@ -11558,7 +11561,10 @@ def collect_machine_wide_writes(
     Args:
         profile_dir: The isolated profile directory.
         command_names: Every command name the run registers.
-        skip_install: Whether Step 1 (and with it Step 2) is skipped.
+        skip_install: Whether Step 1 leaves the machine's Claude Code binary
+            as it is: --skip-install, a run that leaves the install to its
+            source, or a profile that runs a release of its own (Step 2
+            installs no IDE extension then).
         install_version: The Claude Code version Step 1 installs or keeps.
         keep_installed: Whether Step 1 keeps the installed version.
         pinned_version: The version this run pins, or None.
@@ -16124,7 +16130,8 @@ def install_claude(version: str | None = None, *, keep_installed: bool = False, 
 
     Args:
         version: Specific Claude Code version to install (e.g., "1.0.128").
-                If None, installs the latest version.
+                If None, the installer installs the release an inherited
+                CLAUDE_CODE_TOOLBOX_VERSION names, else the latest one.
         keep_installed: Whether version is the version already installed,
                 so the installer runs to keep it rather than to change it.
         install_dir: The directory a profile's own release is installed

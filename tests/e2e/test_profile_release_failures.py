@@ -6,8 +6,8 @@ with the working release, names the failure and the ``--profile NAME``
 retry in its errors block, and exits 1. A first install that fails stops the
 run as Step 1 always does. Every run goes through main() in an isolated home
 against a FakeReleaseChannel the setup and the installer child read; the
-channel describes other bytes than it serves, so the download fails its
-checksum.
+channel's manifest describes other bytes than it serves, so the download
+fails verification against the manifest.
 """
 
 from __future__ import annotations

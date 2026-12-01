@@ -106,7 +106,11 @@ class InstallerSandbox:
             variables: Toolbox variables to set, such as
                 CLAUDE_CODE_TOOLBOX_INSTALL_DIR.
             release_url: Base URL standing in for the release bucket, or
-                None for the real bucket.
+                None to leave the child the RELEASE_URL_VARIABLE the calling
+                process holds: inside a test body the address nothing
+                listens on that installer_record sets, and the real bucket
+                only where the variable is unset, as in the session-scoped
+                second_release fixture, which is set up before it.
 
         Returns:
             The inherited environment without the shell's Claude Code
