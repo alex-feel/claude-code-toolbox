@@ -321,6 +321,7 @@ class TestRemoval:
         removal = setup_environment.run_leftovers_step(
             report, remove=True, download_failed=False, written=PlannedRecords(), live=_live(in_use={busy: True}),
             profile_dir=tmp_path / 'p', claude_dir=tmp_path / '.claude', manifest_path=manifest, run_at='now',
+            claude=setup_environment.setup_claude_executable(None),
         )
 
         assert removal is not None
