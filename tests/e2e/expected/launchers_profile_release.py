@@ -103,9 +103,9 @@ unset CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL
 # The block in its place for a profile that runs its own release, per
 # platform prefix of the DEFAULT_RENDERINGS keys.
 PROFILE_RELEASE_BLOCKS: dict[str, str] = {
-    'unix': r'''# This profile runs its own Claude Code release: start it by its path, put
-# its directory first on PATH for every claude the session starts, and switch
-# off Claude Code's updates and its IDE extension install.
+    'unix': r'''# This profile runs a Claude Code release of its own or its source's: start
+# it by its path, put its directory first on PATH for every claude the session
+# starts, and switch off Claude Code's updates and its IDE extension install.
 CLAUDE_BIN="$HOME/.claude/golden-cmd/bin/claude"
 if [ ! -x "$CLAUDE_BIN" ]; then
   echo "Claude Code for profile golden-cmd is missing; run the setup with --profile golden-cmd" >&2
@@ -143,9 +143,9 @@ fi
 export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1
 
 ''',
-    'windows': r'''# This profile runs its own Claude Code release: start it by its path, put
-# its directory first on PATH for every claude the session starts, and switch
-# off Claude Code's updates and its IDE extension install.
+    'windows': r'''# This profile runs a Claude Code release of its own or its source's: start
+# it by its path, put its directory first on PATH for every claude the session
+# starts, and switch off Claude Code's updates and its IDE extension install.
 CLAUDE_BIN="$HOME/.claude/golden-cmd/bin/claude.exe"
 if [ ! -f "$CLAUDE_BIN" ]; then
   echo "Claude Code for profile golden-cmd is missing; run the setup with --profile golden-cmd" >&2

@@ -26652,9 +26652,9 @@ def _claude_binary_block(claude_binary: ProfileBinary | None, *, windows: bool) 
     directory = _spell_posix_path(claude_binary.path.parent)
     owner = _escape_bash_double_quoted(claude_binary.owner)
     lines = [
-        '# This profile runs its own Claude Code release: start it by its path, put',
-        '# its directory first on PATH for every claude the session starts, and switch',
-        "# off Claude Code's updates and its IDE extension install.",
+        "# This profile runs a Claude Code release of its own or its source's: start",
+        '# it by its path, put its directory first on PATH for every claude the session',
+        "# starts, and switch off Claude Code's updates and its IDE extension install.",
         f'CLAUDE_BIN="{binary}"',
         f'if [ ! {"-f" if windows else "-x"} "$CLAUDE_BIN" ]; then',
         f'  echo "Claude Code for profile {owner} is missing; run the setup with --profile {owner}" >&2',
