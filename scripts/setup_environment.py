@@ -28327,18 +28327,21 @@ def machine_binary_profiles(
 ) -> list[str]:
     """Name the other installed profiles the machine's Claude Code binary serves.
 
-    A profile whose manifest records a release of its own runs that release
-    and is left out. A manifest that cannot be read, or whose record has
-    another shape, cannot say so, and its profile counts as one the
-    machine's binary serves. So do the profiles this run's pipeline
-    rewrites to its own configuration (a stale source refreshed first and
-    the dependents its refresh covers), whatever they record now.
+    A profile whose manifest records a release, its own or the one of the
+    source it links content from, runs that release and is left out. A
+    manifest that cannot be read, or whose record has another shape, cannot
+    say so, and its profile counts as one the machine's binary serves. So do
+    the profiles this run's pipeline rewrites to its own configuration,
+    whatever they record now.
 
     Args:
         profiles: The installed profiles (installed_profiles()).
         this_profile: This run's profile, which is left out.
         pending: Display names of the profiles this run rewrites to its
-            configuration, compared case-insensitively.
+            configuration and that then run the machine's binary (a stale
+            source refreshed first and the dependents its refresh covers,
+            and the content dependents of a run of the machine's binary),
+            compared case-insensitively.
 
     Returns:
         The display names, in installed-profile order.
@@ -30911,15 +30914,18 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         plan.node_upgrade = node_upgrade_plan if runs_nodejs_step else None
 
         # A pin holds or moves the machine binary, which the other installed
-        # profiles without a release of their own use, so the summary names
-        # them; the installed version is probed only when the pin has other
-        # profiles to affect. The release of a profile that runs its own is
-        # no machine pin. The stale source this run refreshes first and the
-        # dependents that refresh covers take this run's configuration.
-        other_profile_names = machine_binary_profiles(
-            installed, this_profile=profile_name,
-            pending=source_refresh.covered_profiles() if source_refresh is not None else (),
-        )
+        # profiles that run neither a release of their own nor their source's
+        # use, so the summary names them; the installed version is probed
+        # only when the pin has other profiles to affect. The release of a
+        # profile that runs its own is no machine pin. The stale source this
+        # run refreshes first and the dependents that refresh covers take
+        # this run's configuration, and so do this profile's content
+        # dependents, which then run what this run runs: the machine binary
+        # when this run does, whatever release they record now.
+        rewritten = list(source_refresh.covered_profiles()) if source_refresh is not None else []
+        if not profile_mode:
+            rewritten += [profile.name for profile in dependents]
+        other_profile_names = machine_binary_profiles(installed, this_profile=profile_name, pending=rewritten)
         if claude_code_version_normalized is not None and not profile_mode:
             plan.pin_effect = pin_effect_line(
                 claude_code_version_normalized,

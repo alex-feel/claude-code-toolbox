@@ -137,6 +137,36 @@ class TestPinScan:
         assert UNREADABLE not in printed
         assert '[machine-wide] OS environment: delete DISABLE_UPDATES' in printed
 
+    def test_source_switched_to_the_machine_binary_names_its_dependent(
+        self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, configs: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A source that moves from its own release to the machine's binary in place takes its dependent along.
+
+        The dependent still records the source's release, yet it takes the
+        source's configuration in the source's Step 24, so the pin and the
+        binary row of the source's run name it.
+        """
+        claude_dir = e2e_isolated_home['claude_dir']
+        stub_releases.write(release_binary(claude_dir, 'src'), '2.1.900')
+        own = {'name': 'Shared', 'claude-code-binary': 'profile', 'claude-code-version': '2.1.900'}
+        cfg = write_config(configs, 'shared.yaml', own)
+        assert run_main([str(cfg), '--command-names', 'src', '--skip-install', *INSTALL]) == 0
+        assert run_main(
+            [str(cfg), '--command-names', 'dep', '--link-dirs', 'all', '--link-from', 'src', *INSTALL],
+        ) == 0
+        assert json.loads((claude_dir / 'dep' / 'manifest.json').read_text(encoding='utf-8'))['claude_code_binary']
+        write_config(configs, 'shared.yaml', {'name': 'Shared', 'claude-code-binary': 'machine', 'claude-code-version': PIN})
+        capsys.readouterr()
+
+        assert run_main([str(cfg), '--command-names', 'src', '--dry-run']) == 0
+
+        printed = output(capsys)
+        assert f'[machine-wide] Claude Code binary: install or upgrade to {PIN} (machine binary; used by dep, src)' in (
+            printed
+        )
+        assert 'for the other installed profile(s) dep' in printed
+
     @pytest.mark.parametrize(
         'record',
         [{'version': '2.1.900'}, 'own', ['2.1.900']],
