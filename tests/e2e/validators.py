@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from typing import cast
 
+from scripts.setup_environment import CALLER_CONTROL_PREFIX
 from scripts.setup_environment import FIRST_ARGUMENT_COMMANDS_GUARD
 from scripts.setup_environment import HOME_FOLDER_SETTINGS_GUARD
 from scripts.setup_environment import PROFILE_RELEASE_DIRS_VARIABLE
@@ -1000,6 +1001,28 @@ MACHINE_BINARY_DROPS = (
 )
 WINDOWS_MACHINE_BINARY_DROPS = (f'cygpath -u -p "${PROFILE_RELEASE_DIRS_VARIABLE}"', 'export ORIGINAL_PATH="${KEPT_PATH%:}"')
 
+# The update controls a launcher of a profile's own release exports, each with
+# the variable in which the outermost such launcher records its caller's value.
+UPDATE_CONTROL_RECORDS = tuple(
+    (name, f'{CALLER_CONTROL_PREFIX}{name}')
+    for name in ('DISABLE_AUTOUPDATER', 'DISABLE_UPDATES', 'CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL')
+)
+# What the machine-binary block runs to give each control its recorded value
+# back and to forget the record.
+MACHINE_BINARY_RESTORES = tuple(
+    fragment for name, record in UPDATE_CONTROL_RECORDS for fragment in (
+        f'case "${{{record}-}}" in', f'  +*) export {name}="${{{record}#+}}" ;;', f'  -) unset {name} ;;',
+        f'unset {record}',
+    )
+)
+# What the profile-release block runs, before its exports, to record each
+# control's value unless a record exists.
+PROFILE_RELEASE_RECORDS = tuple(
+    fragment for name, record in UPDATE_CONTROL_RECORDS for fragment in (
+        f'if [ -z "${{{record}+x}}" ]; then', f'    export {record}="+${name}"', f'    export {record}=-',
+    )
+)
+
 
 def validate_launcher_runs_profile_release(launch_sh: Path, *, binary: str | None, windows: bool) -> list[str]:
     """Validate which Claude Code launch.sh starts, and what it sets up for a profile's own release.
@@ -1009,11 +1032,14 @@ def validate_launcher_runs_profile_release(launch_sh: Path, *, binary: str | Non
     that runs the machine's binary assigns ``CLAUDE_BIN=claude``, exports no
     update control and, in the same block, leaves the release directories
     PROFILE_RELEASE_DIRS_VARIABLE lists out of PATH (on Windows also out of
-    ORIGINAL_PATH) and unsets the list. A profile that runs its own release
-    assigns the release file's spelling and, in the same block, stops with
-    the remedy when the file is missing, puts its directory first on PATH (on
-    Windows also on ORIGINAL_PATH), appends it to the list and exports the
-    update controls once. No launcher exports FORCE_AUTOUPDATE_PLUGINS.
+    ORIGINAL_PATH), unsets the list, gives each update control the value its
+    record holds and unsets the record, and records nothing itself. A
+    profile that runs its own release assigns the release file's spelling
+    and, in the same block, stops with the remedy when the file is missing,
+    puts its directory first on PATH (on Windows also on ORIGINAL_PATH),
+    appends it to the list, records each update control's value unless a
+    record exists, then exports the update controls once, and unsets no
+    record. No launcher exports FORCE_AUTOUPDATE_PLUGINS.
 
     Args:
         launch_sh: The generated launch.sh.
@@ -1053,9 +1079,13 @@ def validate_launcher_runs_profile_release(launch_sh: Path, *, binary: str | Non
     if binary is None:
         if PROFILE_RELEASE_EXPORTS in content or ':$PATH"' in block or ':$ORIGINAL_PATH"' in block:
             errors.append(f'{launch_sh}: a machine-binary launcher sets up a profile release')
-        drops = [*MACHINE_BINARY_DROPS, *(WINDOWS_MACHINE_BINARY_DROPS if windows else ())]
+        drops = [*MACHINE_BINARY_DROPS, *(WINDOWS_MACHINE_BINARY_DROPS if windows else ()), *MACHINE_BINARY_RESTORES]
         errors.extend(
             f'{launch_sh}: the machine-binary block lacks {fragment!r}' for fragment in drops if fragment not in block
+        )
+        errors.extend(
+            f'{launch_sh}: a machine-binary launcher records {record}'
+            for _, record in UPDATE_CONTROL_RECORDS if f'export {record}=' in content
         )
         if not windows and 'ORIGINAL_PATH' in content:
             errors.append(f'{launch_sh}: a Unix launcher touches ORIGINAL_PATH')
@@ -1071,9 +1101,15 @@ def validate_launcher_runs_profile_release(launch_sh: Path, *, binary: str | Non
     ]
     if windows:
         fragments += ['export ORIGINAL_PATH="$CLAUDE_BIN_DIR:$ORIGINAL_PATH"', 'cygpath -u -p "$RELEASE_DIRS"']
+    fragments += PROFILE_RELEASE_RECORDS
     errors.extend(
         f'{launch_sh}: the profile-release block lacks {fragment!r}' for fragment in fragments if fragment not in block
     )
+    recorded = [block.find(fragment) for fragment in PROFILE_RELEASE_RECORDS]
+    if -1 not in recorded and PROFILE_RELEASE_EXPORTS in block and max(recorded) > block.index(PROFILE_RELEASE_EXPORTS):
+        errors.append(f'{launch_sh}: the profile-release block records the controls after it exports them')
+    if f'unset {CALLER_CONTROL_PREFIX}' in content:
+        errors.append(f'{launch_sh}: a profile-release launcher drops the record of the controls')
     if f'unset {PROFILE_RELEASE_DIRS_VARIABLE}' in content:
         errors.append(f'{launch_sh}: a profile-release launcher drops the release directories of the session')
     if content.count(PROFILE_RELEASE_EXPORTS) != 1:

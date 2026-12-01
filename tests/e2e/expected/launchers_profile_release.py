@@ -5,7 +5,8 @@ The profile is ``golden-cmd`` in ``~/.claude/golden-cmd`` with its release at
 is the default rendering of the same variant (``DEFAULT_RENDERINGS``) with
 PROFILE_RELEASE_BLOCKS in place of MACHINE_BINARY_BLOCKS: the release's path,
 the check that the file is there, its directory first on PATH (and on
-ORIGINAL_PATH on Windows) and the exported update controls.
+ORIGINAL_PATH on Windows), the record of the caller's update controls and
+the exported update controls.
 """
 
 from tests.e2e.expected.launchers import DEFAULT_RENDERINGS
@@ -33,6 +34,23 @@ if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
   done
   unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
 fi
+# Give the update controls back the values they had for the terminal that
+# started the outermost of those sessions, which its launcher recorded.
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER-}" in
+  +*) export DISABLE_AUTOUPDATER="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER#+}" ;;
+  -) unset DISABLE_AUTOUPDATER ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES-}" in
+  +*) export DISABLE_UPDATES="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES#+}" ;;
+  -) unset DISABLE_UPDATES ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES
+case "${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL-}" in
+  +*) export CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL="${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL#+}" ;;
+  -) unset CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL
 
 ''',
     'windows': r'''# Start Claude Code from PATH: the machine's binary. Started from the session of
@@ -61,6 +79,23 @@ if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
   done
   unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
 fi
+# Give the update controls back the values they had for the terminal that
+# started the outermost of those sessions, which its launcher recorded.
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER-}" in
+  +*) export DISABLE_AUTOUPDATER="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER#+}" ;;
+  -) unset DISABLE_AUTOUPDATER ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES-}" in
+  +*) export DISABLE_UPDATES="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES#+}" ;;
+  -) unset DISABLE_UPDATES ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES
+case "${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL-}" in
+  +*) export CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL="${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL#+}" ;;
+  -) unset CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL
 
 ''',
 }
@@ -81,6 +116,30 @@ export PATH="$HOME/.claude/golden-cmd/bin:$PATH"
 # this session leaves it out of PATH again.
 RELEASE_DIRS="${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}"
 export CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS="${RELEASE_DIRS:+$RELEASE_DIRS:}$HOME/.claude/golden-cmd/bin"
+# Record, unless a launcher further out did, the controls' values before the
+# export, so a profile of the machine's binary started from this session
+# gives them back.
+if [ -z "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER+x}" ]; then
+  if [ -n "${DISABLE_AUTOUPDATER+x}" ]; then
+    export CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER="+$DISABLE_AUTOUPDATER"
+  else
+    export CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER=-
+  fi
+fi
+if [ -z "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES+x}" ]; then
+  if [ -n "${DISABLE_UPDATES+x}" ]; then
+    export CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES="+$DISABLE_UPDATES"
+  else
+    export CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES=-
+  fi
+fi
+if [ -z "${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL+x}" ]; then
+  if [ -n "${CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL+x}" ]; then
+    export CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL="+$CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL"
+  else
+    export CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=-
+  fi
+fi
 export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1
 
 ''',
@@ -106,6 +165,30 @@ if [ -n "$RELEASE_DIRS" ]; then
   RELEASE_DIRS="$(cygpath -u -p "$RELEASE_DIRS" 2>/dev/null || printf '%s' "$RELEASE_DIRS")"
 fi
 export CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS="${RELEASE_DIRS:+$RELEASE_DIRS:}$CLAUDE_BIN_DIR"
+# Record, unless a launcher further out did, the controls' values before the
+# export, so a profile of the machine's binary started from this session
+# gives them back.
+if [ -z "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER+x}" ]; then
+  if [ -n "${DISABLE_AUTOUPDATER+x}" ]; then
+    export CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER="+$DISABLE_AUTOUPDATER"
+  else
+    export CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER=-
+  fi
+fi
+if [ -z "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES+x}" ]; then
+  if [ -n "${DISABLE_UPDATES+x}" ]; then
+    export CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES="+$DISABLE_UPDATES"
+  else
+    export CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES=-
+  fi
+fi
+if [ -z "${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL+x}" ]; then
+  if [ -n "${CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL+x}" ]; then
+    export CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL="+$CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL"
+  else
+    export CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=-
+  fi
+fi
 export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1
 
 ''',

@@ -219,6 +219,72 @@ class TestOwnReleaseBlockList:
         assert found_list == f'/c/r/a/bin:/c/r/b c/bin:{found_path.split(":")[0]}'
 
 
+CONTROLS = tuple(name for name, _ in setup_environment.PROFILE_RELEASE_CONTROLS)
+RECORDS = tuple(f'CLAUDE_CODE_TOOLBOX_CALLER_{name}' for name in CONTROLS)
+
+
+def _run_controls(bash: str, blocks: list[str], caller: dict[str, str]) -> dict[str, str]:
+    """Run blocks in order from a caller holding the given update controls; return each control and record after them.
+
+    Returns:
+        Every update control and every record variable, UNSET for an unset
+        one.
+    """
+    env = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in {PROFILE_RELEASE_DIRS_VARIABLE, 'ORIGINAL_PATH', *CONTROLS, *RECORDS}
+    }
+    env.update(caller)
+    names = [*CONTROLS, *RECORDS]
+    script = [
+        'set -euo pipefail', f'PATH="/m/bin:{TAIL}"', *blocks,
+        'printf "%s\\n" ' + ' '.join(f'"${{{name}-{UNSET}}}"' for name in names),
+    ]
+    completed = subprocess.run(
+        [bash, '-c', '\n'.join(script)], capture_output=True, text=True, encoding='utf-8', check=False,
+        timeout=60, env=env,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return dict(zip(names, completed.stdout.split('\n')[: len(names)], strict=True))
+
+
+class TestCallerUpdateControls:
+    """The outermost own-release block records the caller's update controls, and the machine-binary block restores them."""
+
+    @pytest.mark.parametrize('windows', BLOCK_PLATFORMS)
+    def test_machine_block_restores_the_callers_values(self, bash: str, tmp_path: Path, windows: bool) -> None:
+        """A set value comes back as it was, an empty one stays set, an unset one is unset again, and the record goes."""
+        own, _ = TestOwnReleaseBlockList._block(tmp_path, windows=windows)
+        caller = {'DISABLE_UPDATES': 'true', 'CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL': ''}
+
+        found = _run_controls(bash, [own, _machine(windows)], caller)
+
+        assert found == {
+            'DISABLE_AUTOUPDATER': UNSET, 'DISABLE_UPDATES': 'true', 'CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL': '',
+            **dict.fromkeys(RECORDS, UNSET),
+        }
+
+    @pytest.mark.parametrize('windows', BLOCK_PLATFORMS)
+    def test_nested_own_block_keeps_the_outermost_record(self, bash: str, tmp_path: Path, windows: bool) -> None:
+        own, _ = TestOwnReleaseBlockList._block(tmp_path, windows=windows)
+
+        inside = _run_controls(bash, [own, own], {})
+        restored = _run_controls(bash, [own, own, _machine(windows)], {})
+
+        assert inside == {**dict.fromkeys(CONTROLS, '1'), **dict.fromkeys(RECORDS, '-')}
+        assert restored == dict.fromkeys([*CONTROLS, *RECORDS], UNSET)
+
+    @pytest.mark.parametrize('windows', BLOCK_PLATFORMS)
+    def test_machine_block_without_a_record_keeps_the_controls(self, bash: str, windows: bool) -> None:
+        """Started from a terminal, the block leaves a control a machine pin set in the OS environment alone."""
+        found = _run_controls(bash, [_machine(windows)], {'DISABLE_UPDATES': '1'})
+
+        assert found == {
+            'DISABLE_AUTOUPDATER': UNSET, 'DISABLE_UPDATES': '1', 'CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL': UNSET,
+            **dict.fromkeys(RECORDS, UNSET),
+        }
+
+
 # The bash a Mac starts for a launch.sh's ``#!/usr/bin/env bash`` when no
 # newer bash comes first on PATH: version 3.2 there.
 SYSTEM_BASH = Path('/bin/bash')
@@ -245,6 +311,16 @@ class TestUnixBlocksUnderTheSystemBash:
         )
 
         assert found_list == f'/r/outer/bin:{found_path.split(":")[0]}'
+
+    def test_machine_block_restores_what_the_own_block_recorded(self, tmp_path: Path) -> None:
+        own, _ = TestOwnReleaseBlockList._block(tmp_path, windows=False)
+
+        found = _run_controls(str(SYSTEM_BASH), [own, own, _machine(False)], {'DISABLE_UPDATES': '1'})
+
+        assert found == {
+            'DISABLE_AUTOUPDATER': UNSET, 'DISABLE_UPDATES': '1', 'CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL': UNSET,
+            **dict.fromkeys(RECORDS, UNSET),
+        }
 
 
 def _same(bash: str, first: str, second: Path) -> bool:

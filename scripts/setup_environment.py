@@ -26428,6 +26428,60 @@ class ProfileBinary(NamedTuple):
 # session, leaves each listed directory out of PATH again and unsets it.
 PROFILE_RELEASE_DIRS_VARIABLE = 'CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS'
 
+# Prefix of the variables in which the launch.sh of a profile that runs its
+# own release records, before it exports the update controls, the value each
+# control had for its caller: ``+<value>`` for a set control, ``-`` for an
+# unset one. A launch.sh started inside such a session keeps the record it
+# finds, so the record holds the values of the terminal that started the
+# outermost session. The launch.sh of a profile that runs the machine's
+# binary gives the controls those values back and unsets the record.
+CALLER_CONTROL_PREFIX = 'CLAUDE_CODE_TOOLBOX_CALLER_'
+
+
+def _record_caller_control_lines() -> list[str]:
+    """Render the lines that record the caller's value of each update control, unless a record exists.
+
+    Returns:
+        The lines, one if-block per control of PROFILE_RELEASE_CONTROLS.
+    """
+    lines: list[str] = []
+    for name, _ in PROFILE_RELEASE_CONTROLS:
+        record = CALLER_CONTROL_PREFIX + name
+        lines += [
+            f'if [ -z "${{{record}+x}}" ]; then',
+            f'  if [ -n "${{{name}+x}}" ]; then',
+            f'    export {record}="+${name}"',
+            '  else',
+            f'    export {record}=-',
+            '  fi',
+            'fi',
+        ]
+    return lines
+
+
+def _restore_caller_control_lines() -> list[str]:
+    """Render the lines that give each update control the value a record holds, and unset the record.
+
+    A control recorded as set gets its value back, also an empty one, a
+    control recorded as unset is unset, and a control without a record
+    stays as it is, so a value set in the OS environment outlasts a start
+    from a terminal.
+
+    Returns:
+        The lines, one case statement per control of PROFILE_RELEASE_CONTROLS.
+    """
+    lines: list[str] = []
+    for name, _ in PROFILE_RELEASE_CONTROLS:
+        record = CALLER_CONTROL_PREFIX + name
+        lines += [
+            f'case "${{{record}-}}" in',
+            f'  +*) export {name}="${{{record}#+}}" ;;',
+            f'  -) unset {name} ;;',
+            'esac',
+            f'unset {record}',
+        ]
+    return lines
+
 
 def _drop_release_dir_lines(variable: str, indent: str) -> list[str]:
     """Render the lines that remove the first entry equal to $RELEASE_DIR from a PATH-like variable.
@@ -26463,7 +26517,12 @@ def _machine_claude_binary_block(*, windows: bool) -> str:
     tool find the machine's binary, while an entry a user put on PATH as well
     stays. On Windows the list arrives in the spelling Git Bash gave it for a
     native process (``C:/a``, or ``C:\\a;C:\\b``), which ``cygpath -u -p``
-    turns back into PATH's spelling.
+    turns back into PATH's spelling. It then gives the update controls the
+    values the outermost such launcher recorded for its caller and unsets
+    the record (CALLER_CONTROL_PREFIX), so the session has Claude Code's
+    updates as the terminal that started the outer session had them; a
+    control without a record, such as one a machine pin set in the OS
+    environment, stays as it is.
 
     Args:
         windows: Whether the block is for the Windows launch.sh, which runs
@@ -26504,6 +26563,9 @@ def _machine_claude_binary_block(*, windows: bool) -> str:
         '  done',
         f'  unset {listed}',
         'fi',
+        '# Give the update controls back the values they had for the terminal that',
+        '# started the outermost of those sessions, which its launcher recorded.',
+        *_restore_caller_control_lines(),
     ]
     return '\n'.join(lines) + '\n\n'
 
@@ -26528,8 +26590,11 @@ def _claude_binary_block(claude_binary: ProfileBinary | None, *, windows: bool) 
     profile of the machine's binary started from the session leaves it out
     of PATH again (_machine_claude_binary_block()); on Windows the list it
     inherited through a native process is first turned back into PATH's
-    spelling. The exports live here and never in an env loader, which people
-    source by hand into shells where a plain claude runs.
+    spelling. Before the exports it records the caller's value of each
+    control, unless a launcher further out already did
+    (CALLER_CONTROL_PREFIX), so that profile gives the controls those
+    values back. The exports live here and never in an env loader, which
+    people source by hand into shells where a plain claude runs.
 
     Args:
         claude_binary: The profile's release file, or None for a profile that
@@ -26581,7 +26646,13 @@ def _claude_binary_block(claude_binary: ProfileBinary | None, *, windows: bool) 
             f'RELEASE_DIRS="${{{listed}:-}}"',
             f'export {listed}="${{RELEASE_DIRS:+$RELEASE_DIRS:}}{directory}"',
         ]
-    lines.append('export ' + ' '.join(f'{name}={value}' for name, value in PROFILE_RELEASE_CONTROLS))
+    lines += [
+        "# Record, unless a launcher further out did, the controls' values before the",
+        "# export, so a profile of the machine's binary started from this session",
+        '# gives them back.',
+        *_record_caller_control_lines(),
+        'export ' + ' '.join(f'{name}={value}' for name, value in PROFILE_RELEASE_CONTROLS),
+    ]
     return '\n'.join(lines) + '\n\n'
 
 

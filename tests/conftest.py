@@ -71,17 +71,22 @@ def _isolate_claude_config_dir(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _isolate_profile_release_dirs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start every test with no list of the release directories own-release launchers put on PATH.
+    """Start every test with no list of the release directories own-release launchers put on PATH, and no record of controls.
 
-    The launcher of a profile that runs its own release exports the list for
-    its session, so a developer running the suite from inside such a session
-    would hand it to every launcher a test starts, whose machine-binary
-    launch.sh would then drop those directories from the PATH the test built.
-    Tests of the list set it themselves.
+    The launcher of a profile that runs its own release exports the list and
+    the record of its caller's update controls for its session, so a
+    developer running the suite from inside such a session would hand them
+    to every launcher a test starts, whose machine-binary launch.sh would
+    then drop those directories from the PATH the test built and set the
+    recorded controls. Tests of the list and the record set them themselves.
     """
+    from scripts.setup_environment import CALLER_CONTROL_PREFIX
     from scripts.setup_environment import PROFILE_RELEASE_DIRS_VARIABLE
 
     monkeypatch.delenv(PROFILE_RELEASE_DIRS_VARIABLE, raising=False)
+    for name in list(os.environ):
+        if name.upper().startswith(CALLER_CONTROL_PREFIX):
+            monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture(autouse=True)

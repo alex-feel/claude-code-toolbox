@@ -7,7 +7,12 @@ in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS. The launcher of a profile that
 runs the machine's binary, started from such a session, leaves every listed
 directory out of PATH and ORIGINAL_PATH before it looks claude up, so it
 starts the machine's binary and its own session finds no release of another
-profile on PATH. A directory a user put on PATH stays.
+profile on PATH. A directory a user put on PATH stays. The own-release
+launcher also exports the update controls; the outermost one first records
+the values its caller had in CLAUDE_CODE_TOOLBOX_CALLER_<NAME>, and the
+machine-binary launcher gives the controls those values back, so its
+session has Claude Code's updates as the terminal that started the outer
+session had them.
 
 Each test runs the own-release profile's launcher for real: its stub release
 (a native executable on Windows) records the environment its session would
@@ -59,6 +64,8 @@ PROBE_ARG = '--probe-arg'
 # The variable an own-release launcher lists its release's directory in
 RELEASE_DIRS_VARIABLE = 'CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS'
 UPDATE_CONTROLS = ('DISABLE_AUTOUPDATER', 'DISABLE_UPDATES', 'CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL')
+# The variables in which the outermost own-release launcher records its caller's controls
+CALLER_RECORD_PREFIX = 'CLAUDE_CODE_TOOLBOX_CALLER_'
 
 
 def _machine_dir(paths: dict[str, Path]) -> Path:
@@ -105,13 +112,26 @@ def _install_machine(paths: dict[str, Path], stub_releases: StubReleases, prompt
     return profile_dir
 
 
-def _caller_env(paths: dict[str, Path]) -> dict[str, str]:
-    """The environment of a terminal with the machine's binary first on PATH and no profile session around it."""
+def _caller_env(paths: dict[str, Path], controls: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment of a terminal with the machine's binary first on PATH and no profile session around it.
+
+    Args:
+        paths: The isolated home.
+        controls: The update controls the terminal holds, such as the ones a
+            machine pin sets in the OS environment; none when omitted.
+
+    Returns:
+        The environment.
+    """
     dropped = {
         'CLAUDE_CONFIG_DIR', LOGIN_SHELL_INHERITED_PATH, STUB_HOLD_VARIABLE, RELEASE_DIRS_VARIABLE,
         *PATH_CONVERSION_VARIABLES, *UPDATE_CONTROLS,
     }
-    env = {key: value for key, value in os.environ.items() if key.upper() not in dropped}
+    env = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in dropped and not key.upper().startswith(CALLER_RECORD_PREFIX)
+    }
+    env.update(controls or {})
     env['HOME'] = str(paths['home'])
     env['USERPROFILE'] = str(paths['home'])
     env['PATH'] = os.pathsep.join([str(_machine_dir(paths)), env.get('PATH', ''), str(paths['local_bin'])])
@@ -183,9 +203,23 @@ def _count(entries: list[str], directory: Path) -> int:
     return sum(1 for entry in entries if entry and Path(entry).resolve() == target)
 
 
-def _assert_machine_session(runs: list[StubRun], paths: dict[str, Path], release_dirs: list[Path]) -> None:
-    """Assert that every run is the machine's binary and that its session finds no listed release directory."""
+def _assert_machine_session(
+    runs: list[StubRun], paths: dict[str, Path], release_dirs: list[Path], controls: dict[str, str] | None = None,
+) -> None:
+    """Assert that every run is the machine's binary, finds no listed release directory and has the caller's controls.
+
+    Args:
+        runs: The runs a machine-binary entry point caused.
+        paths: The isolated home.
+        release_dirs: The release directories the sessions around it listed.
+        controls: The update controls of the terminal that started the
+            outermost session; none when omitted.
+    """
     for run in runs:
+        held = {name: run.env[name] for name in UPDATE_CONTROLS if name in run.env}
+        assert held == (controls or {}), f'update controls {held}'
+        records = sorted(name for name in run.env if name.upper().startswith(CALLER_RECORD_PREFIX))
+        assert records == [], records
         assert run.version == MACHINE_RELEASE, (run.version, run.executable)
         path = _entries(run.env['PATH'])
         assert _count(path, _machine_dir(paths)) == 1, run.env['PATH']
@@ -243,6 +277,42 @@ class TestFromOwnReleaseSession:
                 )
             except AssertionError as error:
                 raise AssertionError(f'{label}: {error}') from error
+
+    def test_controls_the_terminal_held_come_back(
+        self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, tmp_path: Path,
+    ) -> None:
+        """Controls the terminal held, such as a machine pin's, reach the machine session with their own values."""
+        bash = _require_shells()
+        own_dir = _install_own(e2e_isolated_home, stub_releases, OWN, OWN_RELEASE)
+        machine_dir = _install_machine(e2e_isolated_home, stub_releases, None, 'replace')
+        held = {'DISABLE_UPDATES': '1', 'DISABLE_AUTOUPDATER': 'true'}
+        session = _session_env(
+            bash, own_dir, _caller_env(e2e_isolated_home, held), tmp_path / 'own.jsonl', OWN_RELEASE,
+        )
+        assert {name: session.get(name) for name in UPDATE_CONTROLS} == dict.fromkeys(UPDATE_CONTROLS, '1')
+
+        for label, command in _machine_entry_points(bash, e2e_isolated_home, machine_dir):
+            try:
+                _assert_machine_session(
+                    _start(command, session, tmp_path / 'machine.jsonl'), e2e_isolated_home,
+                    [_release_dir(e2e_isolated_home, OWN)], held,
+                )
+            except AssertionError as error:
+                raise AssertionError(f'{label}: {error}') from error
+
+    def test_update_request_runs_with_the_callers_controls(
+        self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, tmp_path: Path,
+    ) -> None:
+        """``--update`` alone, which starts the machine's binary without the profile's options, has updates on again."""
+        bash = _require_shells()
+        own_dir = _install_own(e2e_isolated_home, stub_releases, OWN, OWN_RELEASE)
+        machine_dir = _install_machine(e2e_isolated_home, stub_releases, None, 'replace')
+        session = _session_env(bash, own_dir, _caller_env(e2e_isolated_home), tmp_path / 'own.jsonl', OWN_RELEASE)
+
+        runs = _start([bash, str(machine_dir / 'launch.sh'), '--update'], session, tmp_path / 'machine.jsonl')
+
+        assert runs[-1].argv[-1:] == ['--update'], runs[-1].argv
+        _assert_machine_session(runs, e2e_isolated_home, [_release_dir(e2e_isolated_home, OWN)])
 
     def test_directory_the_user_put_on_path_stays(
         self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, tmp_path: Path,
