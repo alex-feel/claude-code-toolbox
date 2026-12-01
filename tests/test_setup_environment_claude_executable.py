@@ -34,6 +34,13 @@ def _record(path: Path) -> ProfileReleaseRecord:
     return ProfileReleaseRecord('2.1.900', 'latest', path, 'own', 'identity')
 
 
+@pytest.fixture(autouse=True)
+def _clear_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clear the controls a shell running the tests may export, so the ones the setup adds are told apart."""
+    for name in CONTROLS:
+        monkeypatch.delenv(name, raising=False)
+
+
 class TestResolution:
     """setup_claude_executable() picks the profile's release or the machine's binary."""
 
@@ -85,7 +92,7 @@ class TestCommandEnvironment:
         env = machine.environment(None)
 
         assert 'CLAUDE_CONFIG_DIR' not in env
-        assert not any(name in env for name in CONTROLS if name not in os.environ)
+        assert not any(name in env for name in CONTROLS)
 
 
 class TestDependencyEnvironment:
