@@ -5606,7 +5606,7 @@ class TestRecoverFromVersionsDirectory:
         # First copy2 call raises PermissionError (to target); second succeeds (to temp)
         copy_calls = []
 
-        def mock_copy2(src, dst):  # noqa: ARG001
+        def mock_copy2(_src, dst):
             copy_calls.append(dst)
             if len(copy_calls) == 1:
                 raise PermissionError('Access is denied')
