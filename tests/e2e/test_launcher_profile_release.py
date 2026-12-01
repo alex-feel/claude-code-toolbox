@@ -555,7 +555,12 @@ class TestPathPrepend:
 
 
 class TestMachineBinary:
-    """A profile that runs the machine's Claude Code starts claude from PATH and exports no control."""
+    """A profile that runs the machine's Claude Code, started from a terminal, starts claude from PATH and sets no control.
+
+    The restore of the controls an outer own-release session recorded is held
+    by tests/e2e/test_launcher_machine_binary_path.py and
+    tests/test_setup_environment_launcher_machine_binary.py.
+    """
 
     @pytest.mark.parametrize('system', HOST_SYSTEMS)
     @pytest.mark.parametrize(('variant', 'prompt', 'mode'), LAUNCHER_VARIANTS)

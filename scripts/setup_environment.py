@@ -8454,8 +8454,9 @@ def plan_profile_release(
     The release the profile already holds is probed first, and the release
     channel is asked only what the run needs: the latest pointer for the
     latest release, and the manifest of a release Step 1 downloads. A latest
-    release the channel cannot name leaves the profile on the release it
-    holds, with a warning. An exact release the channel cannot be read for
+    release the channel cannot name, or whose manifest it cannot give with a
+    build for this machine, leaves the profile on the release it holds, with
+    a warning. An exact release the channel cannot be read for
     (any failure but an answer that the release or its build does not
     exist) is still downloaded by Step 1, with its size unknown and a
     warning, when the profile holds a release that runs: Step 1 keeps that
@@ -8473,8 +8474,9 @@ def plan_profile_release(
         The plan.
 
     Raises:
-        ProfileReleaseError: The latest release cannot be read and the
-            profile holds none, the requested release is not in the
+        ProfileReleaseError: The latest release, or its manifest with a
+            build for this machine, cannot be read and the profile holds
+            none, the requested release is not in the
             channel, or it cannot be read from the channel and the profile
             holds none.
     """
@@ -8708,8 +8710,11 @@ def link_release_file(source: Path, target: Path) -> None:
 
     Raises:
         OSError: The link could not be made (another volume, or a file
-            system without hard links) or could not take the target's name;
-            the target is then as it was, and no staged name is left.
+            system without hard links) or could not take the target's name.
+            No staged name is left, and the target is as it was, except on
+            Windows when a process runs from it and it had already moved
+            aside: it then stays under its .old name, which the installer's
+            sweep deletes once nothing runs from it.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     staged = target.with_name(f'.{target.name}.{os.urandom(8).hex()}.link')

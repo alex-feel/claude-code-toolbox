@@ -1029,11 +1029,12 @@ def validate_launcher_runs_profile_release(launch_sh: Path, *, binary: str | Non
 
     Every launch.sh assigns CLAUDE_BIN exactly once, before every guard and
     every line that runs claude, and names claude only through it. A profile
-    that runs the machine's binary assigns ``CLAUDE_BIN=claude``, exports no
-    update control and, in the same block, leaves the release directories
-    PROFILE_RELEASE_DIRS_VARIABLE lists out of PATH (on Windows also out of
-    ORIGINAL_PATH), unsets the list, gives each update control the value its
-    record holds and unsets the record, and records nothing itself. A
+    that runs the machine's binary assigns ``CLAUDE_BIN=claude``, has no
+    PROFILE_RELEASE_EXPORTS line and exports no record and, in the same
+    block, leaves the release directories PROFILE_RELEASE_DIRS_VARIABLE
+    lists out of PATH (on Windows also out of ORIGINAL_PATH), unsets the
+    list, gives each update control the value its record holds (the only
+    export of an update control it makes) and unsets the record. A
     profile that runs its own release assigns the release file's spelling
     and, in the same block, stops with the remedy when the file is missing,
     puts its directory first on PATH (on Windows also on ORIGINAL_PATH),

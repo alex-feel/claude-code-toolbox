@@ -1612,8 +1612,10 @@ class EnvironmentConfig(BaseModel):
     claude_code_binary: Literal['machine', 'profile'] | None = Field(
         None,
         alias='claude-code-binary',
-        description='Which Claude Code the profile runs: machine (the default) for the machine binary in '
-        "~/.local/bin, or profile for a release of its own in the profile's bin directory, the release "
+        description="Which Claude Code the profile runs: machine (the default) for the machine's one Claude Code "
+        "binary, which a profile runs unless it runs its own release or its source's (normally "
+        "~/.local/bin/claude, or an npm or winget installation), or profile for a release of its own in the "
+        "profile's bin directory, the release "
         'claude-code-version names (latest when absent). profile needs an isolated profile, a release from '
         '2.1.118 on, and every update control user-settings.env sets left on.',
     )

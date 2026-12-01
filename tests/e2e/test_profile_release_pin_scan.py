@@ -1,7 +1,7 @@
 """E2E tests for what a run of the machine's binary reads from profiles that run a release of their own.
 
 A profile with ``claude-code-binary: profile`` runs its own release, so the
-machine's binary in ``~/.local/bin`` serves only the other profiles. A run
+machine's binary serves only the other profiles. A run
 of the machine's binary names those profiles, and only those, in its
 pin-effect line and its machine-wide binary rows, and its pin scan never
 counts a profile that runs its own release. A manifest whose
