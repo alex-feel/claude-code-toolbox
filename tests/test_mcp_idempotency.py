@@ -434,7 +434,9 @@ class TestConfigureMcpServerRemoveScopes:
         mock_run.return_value = subprocess.CompletedProcess([], 0, '', '')
         server = {'name': 'srv', 'command': 'uvx x', 'scope': 'user'}
 
-        result = setup_environment.configure_mcp_server(server, remove_scopes=[])
+        result = setup_environment.configure_mcp_server(
+            server, remove_scopes=[], claude=setup_environment.setup_claude_executable(None),
+        )
 
         assert result is True
         assert mock_run.call_count == 1
@@ -451,7 +453,7 @@ class TestConfigureMcpServerRemoveScopes:
         mock_run.return_value = subprocess.CompletedProcess([], 0, '', '')
         server = {'name': 'srv', 'command': 'uvx x', 'scope': 'user'}
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         removal_scopes = [
@@ -471,7 +473,9 @@ class TestConfigureMcpServerRemoveScopes:
         mock_run.return_value = subprocess.CompletedProcess([], 0, '', '')
         server = {'name': 'srv', 'command': 'uvx x', 'scope': 'user'}
 
-        result = setup_environment.configure_mcp_server(server, remove_scopes=['local'])
+        result = setup_environment.configure_mcp_server(
+            server, remove_scopes=['local'], claude=setup_environment.setup_claude_executable(None),
+        )
 
         assert result is True
         removal_scopes = [

@@ -2025,7 +2025,7 @@ class TestInstallDependencies:
 
         result = setup_environment.install_dependencies({'windows': ['npm install -g package']})
         assert result == []
-        mock_run.assert_called_with(['npm', 'install', '-g', 'package'], capture_output=False)
+        mock_run.assert_called_with(['npm', 'install', '-g', 'package'], capture_output=False, env=None)
 
     @patch('platform.system', return_value='Linux')
     @patch('setup_environment.run_command')
@@ -2037,7 +2037,7 @@ class TestInstallDependencies:
 
         result = setup_environment.install_dependencies({'linux': ['apt-get install package']})
         assert result == []
-        mock_run.assert_called_with(['bash', '-c', 'apt-get install package'], capture_output=False)
+        mock_run.assert_called_with(['bash', '-c', 'apt-get install package'], capture_output=False, env=None)
 
     @patch('platform.system', return_value='Darwin')
     @patch('setup_environment.run_command')
@@ -2075,7 +2075,7 @@ class TestInstallDependencies:
 
         result = setup_environment.install_dependencies({'windows': ['uv tool install ruff']})
         assert result == []
-        mock_run.assert_called_with(['uv', 'tool', 'install', '--force', 'ruff'], capture_output=False)
+        mock_run.assert_called_with(['uv', 'tool', 'install', '--force', 'ruff'], capture_output=False, env=None)
 
     def test_install_dependencies_windows_never_requests_elevation(self) -> None:
         """Machine-scope winget and global npm commands run in a non-elevated process."""
@@ -2236,6 +2236,7 @@ class TestInstallDependenciesSudoEscalation:
             ['npm', 'install', '-g', '@playwright/cli@latest'],
             capture_output=False,
             timeout=600,
+            env=None,
         )
 
     @patch('platform.system', return_value='Linux')
@@ -2899,7 +2900,7 @@ class TestConfigureMCPServer:
         }
 
         with patch('platform.system', return_value='Linux'):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Should call run_command 3 times for removing from all scopes
@@ -2925,7 +2926,7 @@ class TestConfigureMCPServer:
         }
 
         with patch('platform.system', return_value='Linux'):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
         # Should call run_command 4 times: 3 for removing from all scopes, once for add
         assert mock_run.call_count == 4
@@ -2951,7 +2952,7 @@ class TestConfigureMCPServer:
         }
 
         with patch('platform.system', return_value='Linux'):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Should call run_command 3 times for removing from all scopes
@@ -2982,7 +2983,7 @@ class TestConfigureMCPServer:
         }
 
         with patch('platform.system', return_value='Linux'):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Should call run_command 3 times for removing from all scopes
@@ -3014,7 +3015,7 @@ class TestConfigureMCPServer:
         }
 
         with patch('platform.system', return_value='Linux'):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Should call run_command 3 times for removing from all scopes
@@ -3058,7 +3059,7 @@ class TestConfigureMCPServer:
             'header': 'Authorization:${YOUTRACK_AUTH_HEADER}',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # Verify bash was used for the add operation
@@ -3104,7 +3105,7 @@ class TestConfigureMCPServer:
         }
 
         with patch('platform.system', return_value='Linux'):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         bash_cmd = mock_bash.call_args[0][0]
@@ -3145,7 +3146,7 @@ class TestConfigureMCPServer:
             'header': 'Authorization:${MY_AUTH_TOKEN}',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # The last bash call is the `mcp add` (preceded by 3 best-effort removes).
@@ -3185,7 +3186,7 @@ class TestConfigureMCPServer:
             'url': 'https://mcp.supabase.com/mcp?project_ref=xxx&read_only=true',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # Verify run_bash_command was called for the add operation
@@ -3225,7 +3226,7 @@ class TestConfigureMCPServer:
             'command': 'npx @test/server',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # Verify run_bash_command was called for the add operation
@@ -3279,7 +3280,7 @@ class TestConfigureMCPServer:
             'url': 'https://mcp.supabase.com/mcp?project_ref=xxx&read_only=true',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # Verify run_bash_command was called
@@ -3328,7 +3329,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'python ~/.claude/mcp/mcp_wrapper.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify expand_tildes_in_command was called with the original command
@@ -3365,7 +3366,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'npx ~/.claude/mcp/server-script',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         bash_cmd = mock_bash_cmd.call_args.args[0]
@@ -3401,7 +3402,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'uvx mcp-server-package',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         mock_expand_tilde.assert_called_once_with('uvx mcp-server-package')
@@ -3430,7 +3431,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'python ~/.claude/mcp/script.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # On Windows, removals use run_bash_command (3 calls: user, local, project)
@@ -3471,7 +3472,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'python ~/.claude/mcp/script.py --config ~/.config/mcp.yaml',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         bash_cmd = mock_bash_cmd.call_args.args[0]
@@ -3508,7 +3509,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'python ~/.claude/script.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         bash_cmd = mock_bash_cmd.call_args.args[0]
@@ -3544,7 +3545,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'python ~/.claude/mcp/local_server.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         bash_cmd = mock_bash_cmd.call_args.args[0]
@@ -3579,7 +3580,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'python ~/.claude/mcp/combined.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # expand_tildes_in_command should be called for user-scope add
@@ -3615,7 +3616,7 @@ class TestMCPTildeExpansionUnix:
             'command': 'python ~/.claude/mcp/server.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify expand_tildes_in_command was called
@@ -3645,7 +3646,7 @@ class TestMCPTildeExpansionUnix:
             'command': 'python ~/.claude/mcp/server.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify expand_tildes_in_command was called
@@ -3676,7 +3677,7 @@ class TestMCPTildeExpansionUnix:
             'command': 'uvx mcp-server-package',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify expand_tildes_in_command was called
@@ -3705,7 +3706,7 @@ class TestMCPTildeExpansionUnix:
             'command': 'python ~/.claude/mcp/script.py --config ~/.config/mcp.yaml',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify expand_tildes_in_command was called
@@ -3737,7 +3738,7 @@ class TestMCPTildeExpansionUnix:
             'command': 'python ~/.claude/mcp/local_server.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify expand_tildes_in_command was called
@@ -12208,7 +12209,7 @@ class TestMcpBashCommandsNoExportPath:
             'transport': 'http',
             'url': 'http://localhost:8000/mcp',
         }
-        setup_environment.configure_mcp_server(server)
+        setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         for call in mock_bash.call_args_list:
             bash_cmd = call.args[0] if call.args else call.kwargs.get('command', '')
@@ -12242,7 +12243,7 @@ class TestMcpBashCommandsNoExportPath:
             'scope': 'user',
             'command': 'uvx test-server',
         }
-        setup_environment.configure_mcp_server(server)
+        setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         for call in mock_bash.call_args_list:
             bash_cmd = call.args[0] if call.args else call.kwargs.get('command', '')

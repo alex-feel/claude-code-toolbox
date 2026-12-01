@@ -274,8 +274,9 @@ def windows_scheduler(fake_scheduler: FakeScheduler | None, monkeypatch: pytest.
 def mock_claude_cli(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent E2E tests from executing real Claude CLI commands.
 
-    When Claude is installed locally, configure_mcp_server() calls
-    find_command('claude') to locate the binary and then runs
+    When Claude is installed locally, a run of a profile that runs the
+    machine's binary looks it up with find_command('claude')
+    (setup_claude_executable()) and then runs
     ``claude mcp add --scope {scope} ...`` which writes to real config files:
     - scope=project: writes to .mcp.json in the current working directory
     - scope=user: writes to ~/.claude.json (the global Claude config)

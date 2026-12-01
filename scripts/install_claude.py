@@ -19,6 +19,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from typing import NoReturn
@@ -639,6 +640,7 @@ def _run_with_sudo_fallback(
     capture_output: bool = True,
     timeout: int = 30,
     tty_timeout: int = 60,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run a command with sudo, using a three-tier fallback strategy.
 
@@ -655,6 +657,8 @@ def _run_with_sudo_fallback(
         timeout: Timeout in seconds for Tier 1 and Tier 2 attempts.
         tty_timeout: Timeout for Tier 3 (/dev/tty) attempt. Longer because
                      the user may need time to type their password.
+        env: The environment sudo starts with, or None for this process's;
+             what sudo hands the command is decided by its own policy.
 
     Returns:
         CompletedProcess if sudo was attempted (check returncode for success),
@@ -672,6 +676,7 @@ def _run_with_sudo_fallback(
                     encoding='utf-8',
                     errors='replace',
                     timeout=timeout,
+                    env=env,
                 )
             except subprocess.TimeoutExpired:
                 warning(f'Sudo command timed out after {timeout} seconds')
@@ -695,6 +700,7 @@ def _run_with_sudo_fallback(
                         encoding='utf-8',
                         errors='replace',
                         timeout=timeout,
+                        env=env,
                     )
                 except subprocess.TimeoutExpired:
                     warning(f'Sudo command timed out after {timeout} seconds')
@@ -716,6 +722,7 @@ def _run_with_sudo_fallback(
                         encoding='utf-8',
                         errors='replace',
                         timeout=tty_timeout,
+                        env=env,
                     )
             except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
                 pass
