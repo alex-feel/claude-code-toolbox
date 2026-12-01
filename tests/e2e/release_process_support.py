@@ -7,7 +7,12 @@ started from it is what that listing finds; it waits while the file
 STUB_HOLD_VARIABLE names is missing. Elsewhere a stub release is a shell
 script that hands over to the test interpreter, which leaves no process
 running from the file itself, so the native ``sleep`` program, copied to the
-file, stands in for it there.
+file, stands in for it there. The copy is started with ``sleep`` as its
+argv[0], because a multi-call coreutils build picks the utility it runs from
+that name, while the process image is still the release file. A stand-in
+that ended before its block did fails the test, because a setup run inside
+the block then saw no process running from the file, which says nothing
+about the setup.
 """
 
 from __future__ import annotations
@@ -20,6 +25,8 @@ import subprocess
 import sys
 from collections.abc import Generator
 from pathlib import Path
+
+import pytest
 
 from tests.e2e.release_channel_support import STUB_HOLD_VARIABLE
 
@@ -49,23 +56,29 @@ def running(executable: Path, tmp_path: Path) -> Generator[subprocess.Popen[byte
     Args:
         executable: A held stub release on Windows, a copy of sleep
             elsewhere (make_native()).
-        tmp_path: A directory for the file that releases a held stub.
+        tmp_path: A directory for the file that releases a held stub and for
+            the process's standard error.
 
     Yields:
         The process, ended and waited for when the block ends.
     """
+    token = secrets.token_hex(8)
+    errors = tmp_path / f'stand-in-{executable.name}-{token}.err'
     if sys.platform == 'win32':
-        release = tmp_path / f'release-{executable.name}-{secrets.token_hex(8)}'
-        argv, env = [str(executable), 'session'], {**os.environ, STUB_HOLD_VARIABLE: str(release)}
+        release = tmp_path / f'release-{executable.name}-{token}'
+        argv, program = [str(executable), 'session'], None
+        env = {**os.environ, STUB_HOLD_VARIABLE: str(release)}
     else:
         release = None
-        argv, env = [str(executable), '600'], dict(os.environ)
-    process = subprocess.Popen(
-        argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+        argv, program, env = ['sleep', '600'], str(executable), dict(os.environ)
+    with errors.open('wb') as stderr:
+        process = subprocess.Popen(
+            argv, executable=program, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
+        )
     try:
         yield process
     finally:
+        ended = process.poll()
         if release is not None:
             release.write_text('', encoding='utf-8')
         else:
@@ -75,3 +88,9 @@ def running(executable: Path, tmp_path: Path) -> Generator[subprocess.Popen[byte
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=PROCESS_END_SECONDS)
+        if ended is not None:
+            pytest.fail(
+                f'the process standing in for a session of {executable} ended with exit code {ended} before the '
+                f'block ended, so nothing inside the block ran beside a running session; its standard error: '
+                f'{errors.read_text(encoding="utf-8", errors="replace").strip() or "(empty)"}',
+            )
