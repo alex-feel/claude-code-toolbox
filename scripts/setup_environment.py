@@ -50,6 +50,7 @@ from datetime import UTC
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from pathlib import PurePosixPath
 from pathlib import PureWindowsPath
@@ -1489,7 +1490,7 @@ def header(environment_name: str = 'Development') -> None:
     print()
 
 
-def _prefer_windows_executable(cmd: str, resolved: str | None) -> str | None:
+def _prefer_windows_executable(cmd: str, resolved: str | None, search_path: str | None = None) -> str | None:
     """Prefer a launchable Windows wrapper over an extensionless shim.
 
     ``shutil.which()`` can resolve a command to the extensionless Unix shell
@@ -1506,6 +1507,8 @@ def _prefer_windows_executable(cmd: str, resolved: str | None) -> str | None:
     Args:
         cmd: The command name originally passed to ``shutil.which()``.
         resolved: The path ``shutil.which(cmd)`` returned (possibly ``None``).
+        search_path: The PATH ``resolved`` was searched on, or None for the
+            process PATH; the wrapper is searched on the same one.
 
     Returns:
         A launchable executable path when one is found, otherwise ``resolved``.
@@ -1517,10 +1520,70 @@ def _prefer_windows_executable(cmd: str, resolved: str | None) -> str | None:
     # extension explicitly: appending a PATHEXT extension makes shutil.which()
     # return the direct wrapper match on every Python version.
     for suffix in executable_suffixes:
-        wrapper = shutil.which(cmd + suffix)
+        wrapper = shutil.which(cmd + suffix) if search_path is None else shutil.which(cmd + suffix, path=search_path)
         if wrapper:
             return wrapper
     return resolved
+
+
+def _is_profile_release_file(candidate: str) -> bool:
+    """Tell whether a claude file is the Claude Code release of a toolbox profile.
+
+    A profile that runs its own release keeps it at <profile>/bin/claude[.exe],
+    and the manifest in the profile directory records that file in its
+    claude_code_binary field. The launcher of such a profile puts the file's
+    directory first on PATH, so every claude a session of the profile looks up
+    by name is that release; a lookup of the machine's binary must never take
+    it.
+
+    Args:
+        candidate: A file a PATH directory holds under a claude name.
+
+    Returns:
+        True when the manifest in the directory above the file's directory
+        records this very file as its profile's release; False otherwise,
+        also when that manifest is missing or cannot be read.
+    """
+    if not os.path.isfile(candidate):
+        return False
+    manifest_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(candidate))), 'manifest.json')
+    try:
+        with open(manifest_path, encoding='utf-8') as manifest_file:
+            manifest = json.load(manifest_file)
+    except (OSError, ValueError):
+        return False
+    record = manifest.get('claude_code_binary') if isinstance(manifest, dict) else None
+    recorded = record.get('path') if isinstance(record, dict) else None
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    try:
+        return os.path.samefile(recorded, candidate)
+    except OSError:
+        return False
+
+
+def _machine_claude_search_path() -> str | None:
+    """Return the PATH a lookup of the machine's claude searches.
+
+    Every PATH directory whose claude is a profile's own release
+    (_is_profile_release_file()) is left out, so a setup or installer run
+    started from a session of such a profile finds the machine's binary, or
+    none, and never the profile's release.
+
+    Returns:
+        PATH without those directories, or None when PATH holds none of them
+        and is searched as it is.
+    """
+    path = os.environ.get('PATH')
+    if not path:
+        return None
+    names = ('claude.exe', 'claude') if sys.platform == 'win32' else ('claude',)
+    directories = path.split(os.pathsep)
+    kept = [
+        directory for directory in directories
+        if not (directory and any(_is_profile_release_file(os.path.join(directory, name)) for name in names))
+    ]
+    return os.pathsep.join(kept) if len(kept) < len(directories) else None
 
 
 def run_command(cmd: list[str], capture_output: bool = True, **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -1579,6 +1642,7 @@ def _run_with_sudo_fallback(
     capture_output: bool = True,
     timeout: int = 30,
     tty_timeout: int = 60,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run a command with sudo, using a three-tier fallback strategy.
 
@@ -1595,6 +1659,8 @@ def _run_with_sudo_fallback(
         timeout: Timeout in seconds for Tier 1 and Tier 2 attempts.
         tty_timeout: Timeout for Tier 3 (/dev/tty) attempt. Longer because
                      the user may need time to type their password.
+        env: The environment sudo starts with, or None for this process's;
+             what sudo hands the command is decided by its own policy.
 
     Returns:
         CompletedProcess if sudo was attempted (check returncode for success),
@@ -1612,6 +1678,7 @@ def _run_with_sudo_fallback(
                     encoding='utf-8',
                     errors='replace',
                     timeout=timeout,
+                    env=env,
                 )
             except subprocess.TimeoutExpired:
                 warning(f'Sudo command timed out after {timeout} seconds')
@@ -1635,6 +1702,7 @@ def _run_with_sudo_fallback(
                         encoding='utf-8',
                         errors='replace',
                         timeout=timeout,
+                        env=env,
                     )
                 except subprocess.TimeoutExpired:
                     warning(f'Sudo command timed out after {timeout} seconds')
@@ -1656,6 +1724,7 @@ def _run_with_sudo_fallback(
                         encoding='utf-8',
                         errors='replace',
                         timeout=tty_timeout,
+                        env=env,
                     )
             except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
                 pass
@@ -1669,7 +1738,8 @@ def find_command(cmd: str, fallback_paths: list[str] | None = None) -> str | Non
 
     For the 'claude' command, checks the native installer target path first
     to ensure the native binary is preferred over npm even when PATH ordering
-    would resolve to the npm binary first.
+    would resolve to the npm binary first, and never returns a profile's own
+    release (_machine_claude_search_path()).
 
     Args:
         cmd: Command name to find (e.g., 'claude', 'node')
@@ -1692,15 +1762,18 @@ def find_command(cmd: str, fallback_paths: list[str] | None = None) -> str | Non
         except (OSError, ValueError, TypeError):
             pass  # Path inaccessible or invalid
 
-    # Primary: Use standard PATH search with retry for PATH synchronization
+    # Primary: Use standard PATH search with retry for PATH synchronization.
+    # A lookup of claude leaves out every directory holding a profile's own
+    # release, which a session of that profile puts first on PATH
+    search_path = _machine_claude_search_path() if cmd == 'claude' else None
     for attempt in range(2):
-        cmd_path = shutil.which(cmd)
+        cmd_path = shutil.which(cmd) if search_path is None else shutil.which(cmd, path=search_path)
         if sys.platform == 'win32':
             # shutil.which() can resolve a command to the extensionless Unix
             # shim shipped beside its Windows wrapper (e.g. 'npm' next to
             # 'npm.cmd'); subprocess.run(shell=False) cannot launch that shim
             # and raises WinError 193. Prefer the executable wrapper instead.
-            cmd_path = _prefer_windows_executable(cmd, cmd_path)
+            cmd_path = _prefer_windows_executable(cmd, cmd_path, search_path)
         if cmd_path:
             # Normalize extension case on Windows for Git Bash compatibility
             # shutil.which() uses Windows PATHEXT which has uppercase extensions (.EXE)
@@ -4679,6 +4752,8 @@ def execute_deselection_cleanup(
     skills_dir: Path,
     hooks_dir: Path,
     is_isolated: bool,
+    claude: 'ClaudeExecutable | None',
+    config_dir: Path | None,
     linked_entries: frozenset[str] = frozenset(),
 ) -> None:
     """Remove previously installed artifacts of deselected components.
@@ -4713,6 +4788,11 @@ def execute_deselection_cleanup(
             The isolated config.json is rebuilt atomically each run, so
             hook reconciliation applies only to the shared settings.json
             of non-isolated runs.
+        claude: The Claude Code the MCP removals start
+            (setup_claude_executable()), or None when no machine binary was
+            found.
+        config_dir: The isolated profile directory the MCP removals work
+            on, or None for the base profile.
         linked_entries: The profile entries that are links to another
             profile; nothing inside them is removed.
     """
@@ -4799,7 +4879,6 @@ def execute_deselection_cleanup(
                 except OSError as e:
                     warning(f'Cannot remove skill directory {skill_dir}: {e}')
 
-    claude_cmd = find_command('claude') if deselected['mcp-servers'] else None
     for server in deselected['mcp-servers']:
         if not isinstance(server, dict):
             continue
@@ -4816,12 +4895,13 @@ def execute_deselection_cleanup(
                 # The profile mcp.json is rebuilt from the filtered list
                 # every run, so a deselected profile server is already gone
                 continue
-            if not claude_cmd:
+            if claude is None:
                 warning(f"Cannot remove MCP server '{name}': claude command not found")
                 break
             result = run_command(
-                [claude_cmd, 'mcp', 'remove', name, '--scope', scope],
+                [claude.path, 'mcp', 'remove', name, '--scope', scope],
                 capture_output=True,
+                env=claude.environment(config_dir),
             )
             if result.returncode == 0:
                 success(f'Removed deselected MCP server: {name} (scope: {scope})')
@@ -8830,6 +8910,102 @@ def run_profile_release_step(
         return install_profile_release(plan, profile_name=profile_name, requested=requested)
     info(f'Profile "{profile_name}" runs Claude Code {record.version} from {record.path}')
     return record, None
+
+
+# The update controls a profile that runs its own release starts every
+# claude with: its launcher exports them, and the setup's own claude commands
+# and Step 6 dependency commands of such a profile get them the same way
+PROFILE_RELEASE_CONTROLS: tuple[tuple[str, str], ...] = (
+    *AUTO_UPDATE_ENV_CONTROLS,
+    (IDE_SKIP_AUTO_INSTALL_KEY, IDE_SKIP_AUTO_INSTALL_VALUE),
+)
+
+
+class ClaudeExecutable(NamedTuple):
+    """The Claude Code a setup run starts for its own claude commands.
+
+    Attributes:
+        path: The executable.
+        extra_env: The variables every claude command of the run receives on
+            top of the run's environment: the update controls for a profile
+            that runs its own release, none for the machine's binary.
+    """
+
+    path: str
+    extra_env: Mapping[str, str]
+
+    def variables(self, config_dir: Path | None) -> dict[str, str]:
+        """Return the variables a claude command adds to the run's environment.
+
+        Args:
+            config_dir: The profile directory the command works on, set as
+                CLAUDE_CONFIG_DIR, or None for the base profile, whose
+                commands keep the run's own value.
+
+        Returns:
+            extra_env, with CLAUDE_CONFIG_DIR for a profile directory.
+        """
+        variables = dict(self.extra_env)
+        if config_dir is not None:
+            variables['CLAUDE_CONFIG_DIR'] = str(config_dir)
+        return variables
+
+    def environment(self, config_dir: Path | None) -> dict[str, str]:
+        """Return the whole environment a claude command starts with.
+
+        Args:
+            config_dir: As for variables().
+
+        Returns:
+            The run's environment as it is now, with variables() on top.
+        """
+        return {**os.environ, **self.variables(config_dir)}
+
+
+def setup_claude_executable(release: ProfileReleaseRecord | None) -> ClaudeExecutable | None:
+    """Resolve the Claude Code the setup run's own claude commands start.
+
+    A profile that runs its own release starts that file -- its source's for
+    a profile that links its content -- with the update controls its
+    launcher exports, so no setup-time command updates the release or
+    installs the IDE extension, whichever binary ~/.local/bin holds. Any
+    other run starts the machine's binary the lookup finds, as it is.
+
+    Args:
+        release: The release the profile runs (Step 1's record), or None for
+            a profile that runs the machine's binary.
+
+    Returns:
+        The executable, or None when no machine binary is found.
+    """
+    if release is not None:
+        return ClaudeExecutable(str(release.path), dict(PROFILE_RELEASE_CONTROLS))
+    found = find_command('claude')
+    return ClaudeExecutable(found, {}) if found else None
+
+
+def dependency_environment(release: ProfileReleaseRecord) -> dict[str, str]:
+    """Return the environment one Step 6 dependency command of a profile with its own release starts with.
+
+    Composed when the command starts, from the run's environment as it is
+    then -- after the registry refresh of PATH that runs between the
+    platform and the common dependencies on Windows -- with the release's
+    directory first on PATH and the update controls set, as the profile's
+    launcher sets them for its sessions: a dependency command that runs
+    claude runs the profile's release and never updates it.
+
+    Args:
+        release: The release the profile runs.
+
+    Returns:
+        The environment.
+    """
+    environment = dict(os.environ)
+    directory = str(release.path.parent)
+    inherited = environment.get('PATH')
+    environment['PATH'] = os.pathsep.join([directory, inherited]) if inherited else directory
+    environment.update(PROFILE_RELEASE_CONTROLS)
+    return environment
 
 
 class FileValidator:
@@ -14704,6 +14880,7 @@ def install_dependencies(
     dependencies: dict[str, list[str]] | None,
     *,
     observer: 'DependencyEntryObserver | None' = None,
+    environment: Callable[[], Mapping[str, str]] | None = None,
 ) -> list[str]:
     """Install dependencies from configuration.
 
@@ -14711,6 +14888,9 @@ def install_dependencies(
         dependencies: The dependencies section, keyed by platform and common.
         observer: Watches the profile's content directories around each
             command, or None to run the commands unwatched.
+        environment: Composes the environment of one command when it
+            starts, the sudo retry of a global npm install included, or None
+            for commands that inherit the run's environment.
 
     Returns:
         List of dependency commands that failed to install.
@@ -14761,24 +14941,27 @@ def install_dependencies(
         """Execute a single dependency command. Returns True on success."""
         info(f'Running: {dep}')
         parts = dep.split()
+        env = environment() if environment is not None else None
 
         if system == 'Windows':
             if parts[0] in ['winget', 'npm', 'pip', 'pipx']:
-                result = run_command(parts, capture_output=False)
+                result = run_command(parts, capture_output=False, env=env)
             elif parts[0] == 'uv' and len(parts) >= 3 and parts[1] == 'tool' and parts[2] == 'install':
                 parts_with_force = parts[:3] + ['--force'] + parts[3:]
-                result = run_command(parts_with_force, capture_output=False)
+                result = run_command(parts_with_force, capture_output=False, env=env)
             else:
                 # Windows dependencies are PowerShell commands (user-provided in YAML)
                 # Expand tildes before execution (PowerShell doesn't expand ~ natively)
                 expanded_dep = expand_tildes_in_command(dep)
-                result = run_command(['powershell', '-NoProfile', '-Command', expanded_dep], capture_output=False)
+                result = run_command(
+                    ['powershell', '-NoProfile', '-Command', expanded_dep], capture_output=False, env=env,
+                )
         else:
             if parts[0] == 'uv' and len(parts) >= 3 and parts[1] == 'tool' and parts[2] == 'install':
                 dep_with_force = dep.replace('uv tool install', 'uv tool install --force')
                 # Apply tilde expansion consistently (same as other commands)
                 expanded_dep = expand_tildes_in_command(dep_with_force)
-                result = run_command(['bash', '-c', expanded_dep], capture_output=False)
+                result = run_command(['bash', '-c', expanded_dep], capture_output=False, env=env)
             else:
                 expanded_dep = expand_tildes_in_command(dep)
                 # Sudo escalation is limited to plain global npm installs into a
@@ -14797,13 +14980,14 @@ def install_dependencies(
                 sudo_eligible = sudo_argv is not None and needs_sudo_for_npm()
                 if sudo_eligible:
                     info('The npm global prefix is not writable by the current user; sudo may be requested')
-                result = run_command(['bash', '-c', expanded_dep], capture_output=False)
+                result = run_command(['bash', '-c', expanded_dep], capture_output=False, env=env)
                 if result.returncode != 0 and sudo_eligible and sudo_argv is not None:
                     warning(f'Retrying with sudo: {expanded_dep}')
                     sudo_result = _run_with_sudo_fallback(
                         sudo_argv,
                         capture_output=False,
                         timeout=600,
+                        env=env,
                     )
                     if sudo_result is not None:
                         result = sudo_result
@@ -16570,7 +16754,7 @@ def _plan_mcp_server_action(
 
 
 def _remove_mcp_server_from_cli_scopes(
-    claude_cmd: str | Path,
+    claude: ClaudeExecutable,
     name: str,
     scopes: list[str],
     nodejs_dir: str | None,
@@ -16584,7 +16768,7 @@ def _remove_mcp_server_from_cli_scopes(
     for a scope that lacks the server, which is expected, not an error.
 
     Args:
-        claude_cmd: Resolved Claude CLI command.
+        claude: The Claude Code the run starts (setup_claude_executable()).
         name: MCP server name.
         scopes: CLI scopes to remove from (subset of MCP_CLI_SCOPES).
         nodejs_dir: Verified Node.js directory path, or None if not verified.
@@ -16599,11 +16783,9 @@ def _remove_mcp_server_from_cli_scopes(
         # Windows: Use bash execution for consistency with the add operation
         # (same PATH, shell, and MSYS settings), preventing "not found"
         # errors due to asymmetric execution
-        env = _prepare_windows_bash_env(claude_cmd, nodejs_dir)
+        env = _prepare_windows_bash_env(claude.path, nodejs_dir)
 
-        remove_extra_env: dict[str, str] = {'PATH': env.unix_explicit_path}
-        if artifact_base_dir is not None:
-            remove_extra_env['CLAUDE_CONFIG_DIR'] = str(artifact_base_dir)
+        remove_extra_env = {**claude.variables(artifact_base_dir), 'PATH': env.unix_explicit_path}
 
         for remove_scope in scopes:
             bash_cmd = (
@@ -16615,13 +16797,9 @@ def _remove_mcp_server_from_cli_scopes(
             )
     else:
         # Unix: Direct subprocess execution
-        remove_env: dict[str, str] | None = None
-        if artifact_base_dir is not None:
-            remove_env = {**os.environ, 'CLAUDE_CONFIG_DIR': str(artifact_base_dir)}
-
         for remove_scope in scopes:
-            remove_cmd = [str(claude_cmd), 'mcp', 'remove', '--scope', remove_scope, name]
-            run_command(remove_cmd, capture_output=True, env=remove_env)
+            remove_cmd = [claude.path, 'mcp', 'remove', '--scope', remove_scope, name]
+            run_command(remove_cmd, capture_output=True, env=claude.environment(artifact_base_dir))
 
 
 def configure_mcp_server(
@@ -16629,6 +16807,8 @@ def configure_mcp_server(
     nodejs_dir: str | None = None,
     artifact_base_dir: Path | None = None,
     remove_scopes: list[str] | None = None,
+    *,
+    claude: ClaudeExecutable | None,
 ) -> bool:
     """Configure a single MCP server.
 
@@ -16639,6 +16819,8 @@ def configure_mcp_server(
         remove_scopes: CLI scopes to remove the name from before adding.
             None removes from every CLI scope; an empty list skips removal
             entirely (the caller has verified no scope holds the name).
+        claude: The Claude Code the run starts (setup_claude_executable()),
+            or None when no machine binary was found.
 
     Returns:
         True when the server ends up configured (or removal-only for
@@ -16657,12 +16839,8 @@ def configure_mcp_server(
 
     info(f'Configuring MCP server: {name}')
     system = platform.system()
-    claude_cmd = None
 
-    # Use robust command discovery with built-in retry and fallback paths
-    claude_cmd = find_command('claude')
-
-    if not claude_cmd:
+    if claude is None:
         error('Claude command not accessible after installation!')
         error('This may indicate a PATH synchronization issue between installation and configuration steps.')
         error('Try running the command again or opening a new terminal session.')
@@ -16677,7 +16855,7 @@ def configure_mcp_server(
         # None (direct calls) removes from every CLI scope
         scopes_to_remove = list(MCP_CLI_SCOPES) if remove_scopes is None else list(remove_scopes)
         _remove_mcp_server_from_cli_scopes(
-            claude_cmd, str(name), scopes_to_remove, nodejs_dir, artifact_base_dir,
+            claude, str(name), scopes_to_remove, nodejs_dir, artifact_base_dir,
         )
 
         # Profile-scoped servers are configured via create_mcp_config_file(), not claude mcp add
@@ -16685,8 +16863,10 @@ def configure_mcp_server(
             info(f'MCP server {name} has scope: profile (will be configured via --strict-mcp-config)')
             return True
 
+        claude_cmd = claude.path
+
         # Build the base command
-        base_cmd = [str(claude_cmd), 'mcp', 'add']
+        base_cmd = [claude_cmd, 'mcp', 'add']
 
         if scope:
             base_cmd.extend(['--scope', scope])
@@ -16727,9 +16907,7 @@ def configure_mcp_server(
 
                 bash_cmd_preview = bash_cmd[:300] + '...' if len(bash_cmd) > 300 else bash_cmd
                 debug_log(f'First attempt bash_cmd: {bash_cmd_preview}')
-                http_win_extra_env: dict[str, str] = {'PATH': env.unix_explicit_path}
-                if artifact_base_dir is not None:
-                    http_win_extra_env['CLAUDE_CONFIG_DIR'] = str(artifact_base_dir)
+                http_win_extra_env = {**claude.variables(artifact_base_dir), 'PATH': env.unix_explicit_path}
                 result = run_bash_command(
                     bash_cmd, capture_output=True, login_shell=True,
                     extra_env=http_win_extra_env,
@@ -16752,9 +16930,7 @@ def configure_mcp_server(
                 current_path = os.environ.get('PATH', '')
                 parent_str = str(parent_dir)
                 extra_path = f'{parent_str}:{current_path}' if parent_str not in current_path else current_path
-                http_unix_extra_env: dict[str, str] = {'PATH': extra_path}
-                if artifact_base_dir is not None:
-                    http_unix_extra_env['CLAUDE_CONFIG_DIR'] = str(artifact_base_dir)
+                http_unix_extra_env = {**claude.variables(artifact_base_dir), 'PATH': extra_path}
                 result = run_bash_command(
                     bash_cmd, capture_output=True, login_shell=True,
                     extra_env=http_unix_extra_env,
@@ -16824,9 +17000,7 @@ def configure_mcp_server(
                 debug_log(f'STDIO bash_cmd: {bash_cmd_preview}')
 
                 info(f'Configuring stdio MCP server {name}...')
-                stdio_win_extra_env: dict[str, str] = {'PATH': env.unix_explicit_path}
-                if artifact_base_dir is not None:
-                    stdio_win_extra_env['CLAUDE_CONFIG_DIR'] = str(artifact_base_dir)
+                stdio_win_extra_env = {**claude.variables(artifact_base_dir), 'PATH': env.unix_explicit_path}
                 result = run_bash_command(
                     bash_cmd, capture_output=True, login_shell=True,
                     extra_env=stdio_win_extra_env,
@@ -16839,10 +17013,7 @@ def configure_mcp_server(
                 # into base_cmd via build_platform_aware_command)
                 info(f'Configuring stdio MCP server {name}...')
 
-                stdio_unix_env: dict[str, str] | None = None
-                if artifact_base_dir is not None:
-                    stdio_unix_env = {**os.environ, 'CLAUDE_CONFIG_DIR': str(artifact_base_dir)}
-                result = run_command(base_cmd, capture_output=True, env=stdio_unix_env)
+                result = run_command(base_cmd, capture_output=True, env=claude.environment(artifact_base_dir))
         else:
             error(f'MCP server {name} missing url or command')
             return False
@@ -16908,6 +17079,8 @@ def configure_all_mcp_servers(
     nodejs_dir: str | None = None,
     artifact_base_dir: Path | None = None,
     command_names: list[str] | None = None,
+    *,
+    claude: ClaudeExecutable | None,
 ) -> tuple[bool, list[dict[str, Any]], dict[str, int]]:
     """Configure all MCP servers from configuration.
 
@@ -16932,6 +17105,9 @@ def configure_all_mcp_servers(
             environment.
         command_names: Command names the isolated environment registers, or
             None for a non-isolated run. Drives the strict-mode warning.
+        claude: The Claude Code every claude mcp command starts
+            (setup_claude_executable()), or None when no machine binary was
+            found.
 
     Returns:
         Tuple of (success: bool, profile_servers: list, stats: dict)
@@ -17005,10 +17181,9 @@ def configure_all_mcp_servers(
                 server_copy['scope'] = 'profile'
                 plan = _plan_mcp_server_action(server_copy, 'profile', artifact_base_dir)
                 if plan.remove_scopes:
-                    claude_cmd = find_command('claude')
-                    if claude_cmd:
+                    if claude is not None:
                         _remove_mcp_server_from_cli_scopes(
-                            claude_cmd, server_name, plan.remove_scopes,
+                            claude, server_name, plan.remove_scopes,
                             nodejs_dir, artifact_base_dir,
                         )
                     else:
@@ -17032,10 +17207,9 @@ def configure_all_mcp_servers(
                     # duplicate the target-scope entry; remove only those,
                     # leaving the matching entry and its stored OAuth tokens
                     # untouched
-                    claude_cmd = find_command('claude')
-                    if claude_cmd:
+                    if claude is not None:
                         _remove_mcp_server_from_cli_scopes(
-                            claude_cmd, server_name, plan.remove_scopes,
+                            claude, server_name, plan.remove_scopes,
                             nodejs_dir, artifact_base_dir,
                         )
                     else:
@@ -17051,6 +17225,7 @@ def configure_all_mcp_servers(
                 server_copy, nodejs_dir=nodejs_dir,
                 artifact_base_dir=artifact_base_dir,
                 remove_scopes=plan.remove_scopes,
+                claude=claude,
             )
 
     # Create profile MCP config file if there are profile-scoped servers
@@ -23446,6 +23621,7 @@ def remove_mcp_leftovers(
     live: LiveLeftoverState,
     *,
     config_dir: Path | None,
+    claude: ClaudeExecutable | None,
 ) -> list[LeftoverOutcome]:
     """Remove MCP server leftovers through the claude command, one CLI scope each.
 
@@ -23461,6 +23637,9 @@ def remove_mcp_leftovers(
         config_dir: The isolated profile directory whose .claude.json holds
             the profile's registrations (the command runs with it as
             CLAUDE_CONFIG_DIR), or None for the base profile.
+        claude: The Claude Code the removals start
+            (setup_claude_executable()), or None when no machine binary was
+            found.
 
     Returns:
         One outcome per entry, in order: removed; failed when the scope
@@ -23468,7 +23647,6 @@ def remove_mcp_leftovers(
         claude command is found; kept when it cannot be read before;
         dropped as changed or gone.
     """
-    claude_cmd = find_command('claude') if entries else None
     outcomes: list[LeftoverOutcome] = []
     for entry in entries:
         fresh = _machine_leftover_entry(entry.item, live)
@@ -23476,11 +23654,11 @@ def remove_mcp_leftovers(
         if decided is not None:
             outcomes.append(decided)
             continue
-        if claude_cmd is None:
+        if claude is None:
             outcomes.append(_removal_outcome(fresh, LEFTOVER_NO_CLAUDE_COMMAND))
             continue
         name, scope = fresh.item.path, fresh.item.scope
-        _remove_mcp_server_from_cli_scopes(claude_cmd, name, [scope], None, config_dir)
+        _remove_mcp_server_from_cli_scopes(claude, name, [scope], None, config_dir)
         try:
             failure = LEFTOVER_SERVER_STILL_REGISTERED if live.mcp(name).get(scope) is not None else None
         except LeftoverReadError as e:
@@ -23587,6 +23765,7 @@ def run_leftovers_step(
     claude_dir: Path,
     manifest_path: Path,
     run_at: str,
+    claude: ClaudeExecutable | None,
     failed_commands: frozenset[str] = frozenset(),
 ) -> LeftoverRemoval | None:
     """Remove the leftovers of earlier runs in Step 23 and record the outcome in the manifest.
@@ -23619,6 +23798,9 @@ def run_leftovers_step(
         claude_dir: The base ~/.claude directory.
         manifest_path: The manifest Step 20 wrote.
         run_at: The ISO time of the record.
+        claude: The Claude Code the MCP server removals start
+            (setup_claude_executable()), or None when no machine binary was
+            found.
         failed_commands: The Step 6 dependency commands that failed.
 
     Returns:
@@ -23662,7 +23844,7 @@ def run_leftovers_step(
         os_env_outcomes = _batch(frozenset({LEFTOVER_OS_ENV}), lambda entries: remove_os_env_leftovers(entries, live))
         mcp_outcomes = _batch(
             frozenset({LEFTOVER_MCP_SERVER}),
-            lambda entries: remove_mcp_leftovers(entries, live, config_dir=config_dir),
+            lambda entries: remove_mcp_leftovers(entries, live, config_dir=config_dir, claude=claude),
         )
         dependency_outcomes = [
             _leftover_step_outcome(
@@ -25928,7 +26110,6 @@ def _claude_binary_block(claude_binary: ProfileBinary | None, *, windows: bool) 
     binary = _spell_posix_path(claude_binary.path)
     directory = _spell_posix_path(claude_binary.path.parent)
     owner = _escape_bash_double_quoted(claude_binary.owner)
-    controls = (*AUTO_UPDATE_ENV_CONTROLS, (IDE_SKIP_AUTO_INSTALL_KEY, IDE_SKIP_AUTO_INSTALL_VALUE))
     lines = [
         '# This profile runs its own Claude Code release: start it by its path, put',
         '# its directory first on PATH for every claude the session starts, and switch',
@@ -25951,7 +26132,7 @@ def _claude_binary_block(claude_binary: ProfileBinary | None, *, windows: bool) 
         ]
     else:
         lines.append(f'export PATH="{directory}:$PATH"')
-    lines.append('export ' + ' '.join(f'{name}={value}' for name, value in controls))
+    lines.append('export ' + ' '.join(f'{name}={value}' for name, value in PROFILE_RELEASE_CONTROLS))
     return '\n'.join(lines) + '\n\n'
 
 
@@ -30378,7 +30559,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 )
 
             # Verify Claude Code is available
-            if not find_command('claude'):
+            if setup_claude_executable(release_record) is None:
                 error('Claude Code is not available in PATH')
                 if args.skip_install or source_work is None:
                     info('Please install Claude Code first or remove the --skip-install flag')
@@ -30497,7 +30678,14 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # that no command installs any more is listed as a leftover, which a
         # later run given --remove-leftovers removes
         dependency_observer = dependency_entry_observer(artifact_base_dir, linked_entries)
-        dependency_failures = install_dependencies(dependencies, observer=dependency_observer)
+        # A profile that runs its own release runs every command with that
+        # release first on PATH and the update controls set, composed when
+        # the command starts
+        dependency_failures = install_dependencies(
+            dependencies,
+            observer=dependency_observer,
+            environment=None if release_record is None else partial(dependency_environment, release_record),
+        )
         dependency_attribution = attribute_dependency_entries(
             (target_manifest or {}).get(DEPENDENCY_ENTRIES_KEY),
             dependency_observer.runs,
@@ -30623,9 +30811,12 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             else []
         )
 
-        # Refresh PATH from registry to pick up any installation changes
+        # Refresh PATH from registry to pick up any installation changes,
+        # then resolve the Claude Code every claude command of Steps 13 and
+        # 23 starts
         if platform.system() == 'Windows':
             refresh_path_from_registry()
+        claude_executable = setup_claude_executable(release_record)
 
         # Check if any MCP server needs Node.js (npx-based stdio transport)
         # HTTP/SSE transport servers do NOT require Node.js
@@ -30652,6 +30843,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             mcp_servers, profile_mcp_config_path, nodejs_dir=nodejs_dir,
             artifact_base_dir=artifact_base_dir if primary_command_name else None,
             command_names=command_names if primary_command_name else None,
+            claude=claude_executable,
         )
         has_profile_mcp_servers = len(profile_servers) > 0
 
@@ -30893,6 +31085,8 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                     skills_dir=skills_dir,
                     hooks_dir=hooks_dir,
                     is_isolated=True,
+                    claude=claude_executable,
+                    config_dir=artifact_base_dir,
                     linked_entries=linked_entries,
                 )
             leftover_removal = run_leftovers_step(
@@ -30910,6 +31104,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 claude_dir=claude_user_dir,
                 manifest_path=artifact_base_dir / MANIFEST_FILENAME,
                 run_at=datetime.now(UTC).isoformat(),
+                claude=claude_executable,
                 failed_commands=frozenset(dependency_failures),
             )
 
@@ -31072,6 +31267,8 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                     skills_dir=skills_dir,
                     hooks_dir=hooks_dir,
                     is_isolated=False,
+                    claude=claude_executable,
+                    config_dir=None,
                 )
             leftover_removal = run_leftovers_step(
                 leftover_report,
@@ -31088,6 +31285,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 claude_dir=claude_user_dir,
                 manifest_path=claude_user_dir / MANIFEST_FILENAME,
                 run_at=datetime.now(UTC).isoformat(),
+                claude=claude_executable,
                 failed_commands=frozenset(dependency_failures),
             )
 

@@ -19,6 +19,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from typing import NoReturn
@@ -263,7 +264,7 @@ def is_admin() -> bool:
             return False
 
 
-def _prefer_windows_executable(cmd: str, resolved: str | None) -> str | None:
+def _prefer_windows_executable(cmd: str, resolved: str | None, search_path: str | None = None) -> str | None:
     """Prefer a launchable Windows wrapper over an extensionless shim.
 
     ``shutil.which()`` can resolve a command to the extensionless Unix shell
@@ -280,6 +281,8 @@ def _prefer_windows_executable(cmd: str, resolved: str | None) -> str | None:
     Args:
         cmd: The command name originally passed to ``shutil.which()``.
         resolved: The path ``shutil.which(cmd)`` returned (possibly ``None``).
+        search_path: The PATH ``resolved`` was searched on, or None for the
+            process PATH; the wrapper is searched on the same one.
 
     Returns:
         A launchable executable path when one is found, otherwise ``resolved``.
@@ -291,10 +294,70 @@ def _prefer_windows_executable(cmd: str, resolved: str | None) -> str | None:
     # extension explicitly: appending a PATHEXT extension makes shutil.which()
     # return the direct wrapper match on every Python version.
     for suffix in executable_suffixes:
-        wrapper = shutil.which(cmd + suffix)
+        wrapper = shutil.which(cmd + suffix) if search_path is None else shutil.which(cmd + suffix, path=search_path)
         if wrapper:
             return wrapper
     return resolved
+
+
+def _is_profile_release_file(candidate: str) -> bool:
+    """Tell whether a claude file is the Claude Code release of a toolbox profile.
+
+    A profile that runs its own release keeps it at <profile>/bin/claude[.exe],
+    and the manifest in the profile directory records that file in its
+    claude_code_binary field. The launcher of such a profile puts the file's
+    directory first on PATH, so every claude a session of the profile looks up
+    by name is that release; a lookup of the machine's binary must never take
+    it.
+
+    Args:
+        candidate: A file a PATH directory holds under a claude name.
+
+    Returns:
+        True when the manifest in the directory above the file's directory
+        records this very file as its profile's release; False otherwise,
+        also when that manifest is missing or cannot be read.
+    """
+    if not os.path.isfile(candidate):
+        return False
+    manifest_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(candidate))), 'manifest.json')
+    try:
+        with open(manifest_path, encoding='utf-8') as manifest_file:
+            manifest = json.load(manifest_file)
+    except (OSError, ValueError):
+        return False
+    record = manifest.get('claude_code_binary') if isinstance(manifest, dict) else None
+    recorded = record.get('path') if isinstance(record, dict) else None
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    try:
+        return os.path.samefile(recorded, candidate)
+    except OSError:
+        return False
+
+
+def _machine_claude_search_path() -> str | None:
+    """Return the PATH a lookup of the machine's claude searches.
+
+    Every PATH directory whose claude is a profile's own release
+    (_is_profile_release_file()) is left out, so a setup or installer run
+    started from a session of such a profile finds the machine's binary, or
+    none, and never the profile's release.
+
+    Returns:
+        PATH without those directories, or None when PATH holds none of them
+        and is searched as it is.
+    """
+    path = os.environ.get('PATH')
+    if not path:
+        return None
+    names = ('claude.exe', 'claude') if sys.platform == 'win32' else ('claude',)
+    directories = path.split(os.pathsep)
+    kept = [
+        directory for directory in directories
+        if not (directory and any(_is_profile_release_file(os.path.join(directory, name)) for name in names))
+    ]
+    return os.pathsep.join(kept) if len(kept) < len(directories) else None
 
 
 def find_command(cmd: str, fallback_paths: list[str] | None = None) -> str | None:
@@ -302,7 +365,8 @@ def find_command(cmd: str, fallback_paths: list[str] | None = None) -> str | Non
 
     For the 'claude' command, checks the native installer target path first
     to ensure the native binary is preferred over npm even when PATH ordering
-    would resolve to the npm binary first.
+    would resolve to the npm binary first, and never returns a profile's own
+    release (_machine_claude_search_path()).
 
     Args:
         cmd: Command name to find (e.g., 'claude', 'node')
@@ -325,15 +389,18 @@ def find_command(cmd: str, fallback_paths: list[str] | None = None) -> str | Non
         except (OSError, ValueError, TypeError):
             pass  # Path inaccessible or invalid
 
-    # Primary: Use standard PATH search with retry for PATH synchronization
+    # Primary: Use standard PATH search with retry for PATH synchronization.
+    # A lookup of claude leaves out every directory holding a profile's own
+    # release, which a session of that profile puts first on PATH
+    search_path = _machine_claude_search_path() if cmd == 'claude' else None
     for attempt in range(2):
-        cmd_path = shutil.which(cmd)
+        cmd_path = shutil.which(cmd) if search_path is None else shutil.which(cmd, path=search_path)
         if sys.platform == 'win32':
             # shutil.which() can resolve a command to the extensionless Unix
             # shim shipped beside its Windows wrapper (e.g. 'npm' next to
             # 'npm.cmd'); subprocess.run(shell=False) cannot launch that shim
             # and raises WinError 193. Prefer the executable wrapper instead.
-            cmd_path = _prefer_windows_executable(cmd, cmd_path)
+            cmd_path = _prefer_windows_executable(cmd, cmd_path, search_path)
         if cmd_path:
             # Normalize extension case on Windows for Git Bash compatibility
             # shutil.which() uses Windows PATHEXT which has uppercase extensions (.EXE)
@@ -574,6 +641,7 @@ def _run_with_sudo_fallback(
     capture_output: bool = True,
     timeout: int = 30,
     tty_timeout: int = 60,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run a command with sudo, using a three-tier fallback strategy.
 
@@ -590,6 +658,8 @@ def _run_with_sudo_fallback(
         timeout: Timeout in seconds for Tier 1 and Tier 2 attempts.
         tty_timeout: Timeout for Tier 3 (/dev/tty) attempt. Longer because
                      the user may need time to type their password.
+        env: The environment sudo starts with, or None for this process's;
+             what sudo hands the command is decided by its own policy.
 
     Returns:
         CompletedProcess if sudo was attempted (check returncode for success),
@@ -607,6 +677,7 @@ def _run_with_sudo_fallback(
                     encoding='utf-8',
                     errors='replace',
                     timeout=timeout,
+                    env=env,
                 )
             except subprocess.TimeoutExpired:
                 warning(f'Sudo command timed out after {timeout} seconds')
@@ -630,6 +701,7 @@ def _run_with_sudo_fallback(
                         encoding='utf-8',
                         errors='replace',
                         timeout=timeout,
+                        env=env,
                     )
                 except subprocess.TimeoutExpired:
                     warning(f'Sudo command timed out after {timeout} seconds')
@@ -651,6 +723,7 @@ def _run_with_sudo_fallback(
                         encoding='utf-8',
                         errors='replace',
                         timeout=tty_timeout,
+                        env=env,
                     )
             except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
                 pass

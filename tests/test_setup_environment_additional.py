@@ -1003,7 +1003,7 @@ class TestMCPServerConfigurationEdgeCases:
         mock_exists.return_value = False
 
         server = {'name': 'test', 'transport': 'http', 'url': 'http://localhost'}
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is False
 
@@ -1023,7 +1023,7 @@ class TestMCPServerConfigurationEdgeCases:
             mock_bash.return_value = subprocess.CompletedProcess([], 0, '', '')
 
             server = {'name': 'test', 'transport': 'http', 'url': 'http://localhost'}
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
             assert result is True
             # Windows: all operations use bash (3 removes + 1 add)
@@ -1041,7 +1041,7 @@ class TestMCPServerConfigurationEdgeCases:
             mock_run.return_value = subprocess.CompletedProcess([], 0, '', '')
 
             server = {'name': 'test', 'command': 'npx server'}
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
             assert result is True
             # Should call run_command 4 times: 3 for removing from all scopes, once for add
@@ -1050,7 +1050,7 @@ class TestMCPServerConfigurationEdgeCases:
     def test_configure_mcp_server_missing_name(self):
         """Test MCP configuration with missing name."""
         server = {'transport': 'http', 'url': 'http://localhost'}
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is False
 
     @patch('setup_environment.run_bash_command')
@@ -1062,7 +1062,7 @@ class TestMCPServerConfigurationEdgeCases:
         mock_run.return_value = subprocess.CompletedProcess([], 0, '', '')
         mock_bash.return_value = subprocess.CompletedProcess([], 0, '', '')
         server = {'name': 'test'}
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is False
 
     @patch('platform.system', return_value='Linux')
@@ -1082,7 +1082,7 @@ class TestMCPServerConfigurationEdgeCases:
         ]
 
         server = {'name': 'test', 'command': 'test-server'}
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify 3 remove commands and 1 add command were called
@@ -1104,7 +1104,7 @@ class TestMCPServerConfigurationEdgeCases:
         ]
 
         server = {'name': 'test', 'command': 'test-server'}
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is False
         # Expects 4 calls: 3 removes + first add (no retry)
@@ -1127,7 +1127,7 @@ class TestMCPServerConfigurationEdgeCases:
             'env': 'TEST_VAR=value',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # Windows: all operations use bash (3 removes + 1 add)
@@ -1160,7 +1160,7 @@ class TestMCPServerConfigurationEdgeCases:
                 Exception('Unexpected'),  # remove project throws exception
             ],
         ):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is False
 
@@ -1179,7 +1179,7 @@ class TestMCPServerConfigurationEdgeCases:
             'env': 'API_KEY=secret123',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # Find the add command (4th call after 3 remove calls)
@@ -1210,7 +1210,7 @@ class TestMCPServerConfigurationEdgeCases:
             ],
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # Find the add command (4th call after 3 remove calls)
@@ -1241,7 +1241,7 @@ class TestMCPServerConfigurationEdgeCases:
             'env': [],
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # Find the add command (4th call after 3 remove calls)
@@ -1262,7 +1262,7 @@ class TestMCPServerConfigurationEdgeCases:
             'env': {'invalid': 'dict'},  # Invalid type - should be string or list
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is False
 
 
@@ -3148,7 +3148,7 @@ class TestMCPProfileScope:
 
         with patch('setup_environment.run_command') as mock_run:
             mock_run.return_value = subprocess.CompletedProcess([], 0, '', '')
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
             assert result is True
             # run_command should be called 3 times (once per scope) for removal
@@ -3196,6 +3196,7 @@ class TestMCPProfileScope:
             success, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                 servers,
                 profile_mcp_config_path=profile_config,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
             assert success is True
@@ -3236,6 +3237,7 @@ class TestMCPProfileScope:
                 success, profile_servers, stats = setup_environment.configure_all_mcp_servers(
                     servers,
                     profile_mcp_config_path=profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             assert success is True
@@ -3296,6 +3298,7 @@ class TestMCPProfileScope:
                 success, profile_servers, stats = setup_environment.configure_all_mcp_servers(
                     servers,
                     profile_mcp_config_path=profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             assert success is True
@@ -3340,6 +3343,7 @@ class TestMCPProfileScope:
                 success, profile_servers, stats = setup_environment.configure_all_mcp_servers(
                     servers,
                     profile_mcp_config_path=profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             assert success is True
@@ -3393,6 +3397,7 @@ class TestMCPProfileScope:
                 success, profile_servers, stats = setup_environment.configure_all_mcp_servers(
                     servers,
                     profile_mcp_config_path=profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             assert success is True
@@ -3457,6 +3462,7 @@ class TestMCPProfileScope:
                 success, profile_servers, stats = setup_environment.configure_all_mcp_servers(
                     servers,
                     profile_mcp_config_path=profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             assert success is True
@@ -3493,6 +3499,7 @@ class TestMCPProfileScope:
                 servers,
                 profile_mcp_config_path=Path(tmpdir) / 'mcp.json',
                 command_names=command_names,
+                claude=setup_environment.setup_claude_executable(None),
             )
             return stats
 
@@ -3640,6 +3647,7 @@ class TestMCPProfileScope:
                 servers,
                 profile_mcp_config_path=Path(tmpdir) / 'mcp.json',
                 command_names=['claude-test'],
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         assert stats['strict_hidden_count'] == 0
@@ -3670,6 +3678,7 @@ class TestMCPProfileScope:
                     servers,
                     profile_mcp_config_path=stale_config,
                     command_names=['claude-test'],
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
         assert profile_servers == []
@@ -3729,6 +3738,7 @@ class TestMCPProfileScope:
             success, profile_servers, stats = setup_environment.configure_all_mcp_servers(
                 servers,
                 profile_mcp_config_path=profile_config,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
             assert success is True
@@ -3835,7 +3845,9 @@ class TestMCPProfileScope:
         # Without profile_mcp_config_path, profile servers should still be returned
         # but no config file created
         with patch('setup_environment.configure_mcp_server', return_value=True):
-            success, profile_servers, _ = setup_environment.configure_all_mcp_servers(servers)
+            success, profile_servers, _ = setup_environment.configure_all_mcp_servers(
+                servers, claude=setup_environment.setup_claude_executable(None),
+            )
 
         assert success is True
         assert len(profile_servers) == 1
@@ -3867,6 +3879,7 @@ class TestMCPProfileScope:
             success, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                 servers,
                 profile_mcp_config_path=profile_config,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
             assert success is True
@@ -3895,6 +3908,7 @@ class TestMCPProfileScope:
             with patch('setup_environment.configure_mcp_server', return_value=True):
                 success, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                     servers, config_path,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             # Verify stale file was removed
@@ -3911,6 +3925,7 @@ class TestMCPProfileScope:
         with patch('setup_environment.configure_mcp_server', return_value=True):
             success, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                 servers, None,  # No profile config path
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         assert success is True
@@ -3935,6 +3950,7 @@ class TestMCPProfileScope:
             ):
                 success, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                     servers, config_path,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             # Should still return success (non-fatal error)
@@ -4177,6 +4193,7 @@ class TestCombinedScopeSupport:
                 success_flag, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                     servers,
                     profile_mcp_config_path=profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             assert success_flag is True
@@ -4224,6 +4241,7 @@ class TestCombinedScopeSupport:
             success_flag, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                 servers,
                 profile_mcp_config_path=profile_config,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
             assert success_flag is True
@@ -4259,6 +4277,7 @@ class TestCombinedScopeSupport:
             success_flag, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                 servers,
                 profile_mcp_config_path=profile_config,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
             assert success_flag is True
@@ -4293,7 +4312,9 @@ class TestCombinedScopeSupport:
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 profile_config = Path(tmpdir) / 'mcp.json'
-                setup_environment.configure_all_mcp_servers(servers, profile_config)
+                setup_environment.configure_all_mcp_servers(
+                    servers, profile_config, claude=setup_environment.setup_claude_executable(None),
+                )
 
             # Warning should have been logged during normalize_scope
             assert mock_warning.called
@@ -4325,6 +4346,7 @@ class TestCombinedScopeSupport:
                 profile_config = Path(tmpdir) / 'mcp.json'
                 success_flag, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                     servers, profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             # Should still return True (graceful degradation)
@@ -4352,6 +4374,7 @@ class TestCombinedScopeSupport:
                 profile_config = Path(tmpdir) / 'mcp.json'
                 success_flag, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                     servers, profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             assert success_flag is True
@@ -4374,6 +4397,7 @@ class TestCombinedScopeSupport:
                 profile_config = Path(tmpdir) / 'mcp.json'
                 success_flag, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                     servers, profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             assert success_flag is True
@@ -4396,6 +4420,7 @@ class TestCombinedScopeSupport:
                 profile_config = Path(tmpdir) / 'mcp.json'
                 success_flag, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                     servers, profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
                 assert success_flag is True
@@ -4425,6 +4450,7 @@ class TestCombinedScopeSupport:
                 profile_config = Path(tmpdir) / 'mcp.json'
                 success_flag, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                     servers, profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
                 assert success_flag is True
@@ -4452,6 +4478,7 @@ class TestCombinedScopeSupport:
                 profile_config = Path(tmpdir) / 'mcp.json'
                 success_flag, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                     servers, profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             assert success_flag is True
@@ -4479,6 +4506,7 @@ class TestCombinedScopeSupport:
                 profile_config = Path(tmpdir) / 'mcp.json'
                 success_flag, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                     servers, profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
                 assert success_flag is True
@@ -4507,6 +4535,7 @@ class TestCombinedScopeSupport:
                 profile_config = Path(tmpdir) / 'mcp.json'
                 success_flag, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                     servers, profile_config,
+                    claude=setup_environment.setup_claude_executable(None),
                 )
 
             assert success_flag is True
@@ -4530,6 +4559,7 @@ class TestCombinedScopeSupport:
 
             success_flag, profile_servers, _ = setup_environment.configure_all_mcp_servers(
                 servers, config_path,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
             # Verify stale file was removed
@@ -4787,6 +4817,7 @@ class TestConfigureAllMcpServersStats:
             success, profile_servers, stats = setup_environment.configure_all_mcp_servers(
                 [],
                 profile_mcp_config_path=profile_config,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
             assert success is True
@@ -4821,6 +4852,7 @@ class TestConfigureAllMcpServersStats:
             success, profile_servers, stats = setup_environment.configure_all_mcp_servers(
                 servers,
                 profile_mcp_config_path=profile_config,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
             assert success is True
@@ -4857,6 +4889,7 @@ class TestConfigureAllMcpServersStats:
             success, profile_servers, stats = setup_environment.configure_all_mcp_servers(
                 servers,
                 profile_mcp_config_path=profile_config,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
             assert success is True
@@ -4893,6 +4926,7 @@ class TestConfigureAllMcpServersStats:
             success, profile_servers, stats = setup_environment.configure_all_mcp_servers(
                 servers,
                 profile_mcp_config_path=profile_config,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
             assert success is True
@@ -4928,6 +4962,7 @@ class TestConfigureAllMcpServersStats:
             success, profile_servers, stats = setup_environment.configure_all_mcp_servers(
                 servers,
                 profile_mcp_config_path=profile_config,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
             assert success is True
@@ -4965,7 +5000,7 @@ class TestConfigureMcpServerWindowsRemoval:
             'command': 'uvx test-server',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # On Windows, both removal and add should use bash
@@ -4998,7 +5033,7 @@ class TestConfigureMcpServerWindowsRemoval:
             'command': 'uvx test-server',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # On Unix, run_command is used for both removal and add
@@ -5033,7 +5068,7 @@ class TestConfigureMcpServerWindowsRemoval:
             'command': 'uvx multi-scope-server',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
 
@@ -5083,7 +5118,7 @@ class TestConfigureMcpServerBestEffortRemoval:
             'scope': 'user',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True  # Should succeed despite removal returning non-zero
         # Verify removal was attempted for all scopes
@@ -5119,7 +5154,7 @@ class TestConfigureMcpServerBestEffortRemoval:
             'scope': 'user',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True  # Should succeed despite removal returning non-zero
 
@@ -5158,7 +5193,7 @@ class TestConfigureMcpServerBestEffortRemoval:
             'scope': 'user',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # All three scopes should have been attempted
@@ -5273,7 +5308,9 @@ class TestNodejsDirThreading:
             'command': 'uvx test-server',
         }
 
-        setup_environment.configure_mcp_server(server, nodejs_dir=r'C:\Program Files\nodejs')
+        setup_environment.configure_mcp_server(
+            server, nodejs_dir=r'C:\Program Files\nodejs', claude=setup_environment.setup_claude_executable(None),
+        )
 
         # Verify _prepare_windows_bash_env was called with the nodejs_dir
         assert mock_prepare.call_count >= 1
@@ -5300,6 +5337,7 @@ class TestNodejsDirThreading:
             servers,
             profile_mcp_config_path=None,
             nodejs_dir=r'C:\custom\nodejs',
+            claude=setup_environment.setup_claude_executable(None),
         )
 
         # Both configure_mcp_server calls must receive the nodejs_dir

@@ -426,6 +426,8 @@ class TestDeselectionMirror:
             deselected, surviving,
             agents_dir=dirs['agents'], commands_dir=dirs['commands'], rules_dir=dirs['rules'],
             skills_dir=dirs['skills'], hooks_dir=dirs['hooks'], is_isolated=True,
+            claude=setup_environment.setup_claude_executable(None),
+            config_dir=None,
         )
 
         assert not profile_copy.exists()
@@ -551,6 +553,8 @@ class TestLinkedEntriesSeeTheRewrittenDestinations:
             agents_dir=dirs['agents'], commands_dir=dirs['commands'], rules_dir=dirs['rules'],
             skills_dir=dirs['skills'], hooks_dir=dirs['hooks'], is_isolated=True,
             linked_entries=frozenset({'hooks'}),
+            claude=setup_environment.setup_claude_executable(None),
+            config_dir=None,
         )
 
         assert source_file.read_text(encoding='utf-8') == 'override: true\n'

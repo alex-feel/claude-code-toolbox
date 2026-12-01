@@ -75,6 +75,7 @@ def _step(
         claude_dir=claude_dir,
         manifest_path=profile_dir / 'manifest.json',
         run_at='t',
+        claude=setup_environment.setup_claude_executable(None),
     )
 
 

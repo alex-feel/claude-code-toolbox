@@ -1240,6 +1240,8 @@ class TestDeselectionGuard:
             agents_dir=profile / 'agents', commands_dir=profile / 'commands', rules_dir=profile / 'rules',
             skills_dir=profile / 'skills', hooks_dir=profile / 'hooks', is_isolated=True,
             linked_entries=frozenset({'agents', 'skills'}),
+            claude=setup_environment.setup_claude_executable(None),
+            config_dir=None,
         )
 
         assert (source / 'agents' / 'dropped.md').is_file()

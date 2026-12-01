@@ -111,6 +111,27 @@ class TestPreferWindowsExecutableIdentity:
         )
 
 
+class TestMachineClaudeLookupIdentity:
+    """Enforce that the helpers keeping a profile's own release out of the machine lookup are identical."""
+
+    @pytest.mark.parametrize('func_name', ['_is_profile_release_file', '_machine_claude_search_path'])
+    def test_function_bodies_identical(self, func_name: str) -> None:
+        TestSudoFallbackHelpersIdentity._assert_function_bodies_identical(func_name)
+
+    def test_release_check_reads_the_manifest_the_setup_writes(self) -> None:
+        """The check names the manifest file and the record field the setup itself writes the release into."""
+        se_source = _read_source(SETUP_ENVIRONMENT)
+        literals = {
+            node.value
+            for node in ast.walk(ast.parse(textwrap.dedent(_extract_function_source(se_source, '_is_profile_release_file'))))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+
+        assert _module_constant(se_source, 'MANIFEST_FILENAME') in literals
+        assert _module_constant(se_source, 'PROFILE_RELEASE_RECORD_KEY') in literals
+        assert _module_constant(se_source, 'PROFILE_RELEASE_DIR') == 'bin'
+
+
 class TestLineBufferOutputStreamsIdentity:
     """Enforce that _line_buffer_output_streams() is identical in both scripts."""
 
