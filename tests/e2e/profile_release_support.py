@@ -11,6 +11,7 @@ fixture names (see tests/e2e/fixtures/installer_child.py).
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,8 @@ BINARY_NAME = 'claude.exe' if sys.platform == 'win32' else 'claude'
 INSTALL = ['--yes', '--no-admin']
 MACHINE_ROW = 'Machine Claude Code binary: left unchanged'
 RECORD_FIELDS = ('version', 'requested', 'path', 'owner', 'identity')
+# Every name a claude on PATH can have
+CLAUDE_NAMES = ('claude', 'claude.exe', 'claude.cmd', 'claude.bat', 'claude.ps1')
 
 
 def profile_config(version: object = '2.1.900', *, name: str | None = 'own', **extra: Any) -> dict[str, Any]:
@@ -47,6 +50,14 @@ def profile_config(version: object = '2.1.900', *, name: str | None = 'own', **e
         config['claude-code-version'] = version
     config.update(extra)
     return config
+
+
+def path_without_claude() -> list[str]:
+    """Return the PATH entries that hold no claude, so a child run cannot reach the machine's own binary."""
+    return [
+        entry for entry in os.environ['PATH'].split(os.pathsep)
+        if entry and not any((Path(entry) / name).exists() for name in CLAUDE_NAMES)
+    ]
 
 
 def release_binary(claude_dir: Path, name: str = 'own') -> Path:

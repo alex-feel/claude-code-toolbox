@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from tests.e2e.launcher_support import same_path
 from tests.e2e.profile_release_support import BINARY_NAME
 from tests.e2e.profile_release_support import INSTALL
 from tests.e2e.profile_release_support import output
+from tests.e2e.profile_release_support import path_without_claude
 from tests.e2e.profile_release_support import profile_config
 from tests.e2e.profile_release_support import release_binary
 from tests.e2e.profile_support import run_main
@@ -46,6 +48,25 @@ CONTROLS = ('DISABLE_AUTOUPDATER', 'DISABLE_UPDATES', 'CLAUDE_CODE_IDE_SKIP_AUTO
 PROFILE_RELEASE = '2.1.900'
 MACHINE_RELEASE = '2.1.800'
 PLATFORM_KEY = 'windows' if WINDOWS else ('macos' if sys.platform == 'darwin' else 'linux')
+# Runs setup_child.main() with the registry refresh of PATH putting one
+# directory first, as a fresh install the registry PATH names does
+REFRESH_RUNNER = '''\
+import os
+
+from scripts import setup_environment
+from tests.e2e.fixtures import setup_child
+
+
+def _refresh() -> bool:
+    os.environ['PATH'] = os.pathsep.join([{directory!r}, os.environ['PATH']])
+    return True
+
+
+setup_environment.refresh_path_from_registry = _refresh
+setup_child.main()
+'''
+# Seconds a setup child may run
+SETUP_TIMEOUT_SECONDS = 600
 
 
 def _http_server(name: str, scope: str = 'user') -> dict[str, Any]:
@@ -168,6 +189,29 @@ class TestMcpRegistration:
         assert same_path(run.executable, machine_binary), run.executable
         assert {name: run.env.get(name) for name in CONTROLS} == dict.fromkeys(CONTROLS), run.env
         assert same_path(run.env['CLAUDE_CONFIG_DIR'], e2e_isolated_home['claude_dir'] / 'mach')
+
+    @pytest.mark.skipif(not WINDOWS, reason='Step 13 refreshes PATH from the registry on Windows only')
+    def test_the_machine_binary_is_looked_up_after_the_registry_refresh(
+        self, stub_releases: StubReleases, stub_record: Path, configs: Path, project: Path, tmp_path: Path,
+    ) -> None:
+        """A machine binary that only the registry PATH names, as after a fresh install, is the one Step 13 runs."""
+        machine = stub_releases.write(tmp_path / 'registry-only' / BINARY_NAME, MACHINE_RELEASE)
+        runner = tmp_path / 'setup_runner.py'
+        runner.write_text(REFRESH_RUNNER.format(directory=str(machine.parent)), encoding='utf-8')
+        cfg = write_config(configs, 'machine.yaml', {
+            'name': 'Machine Release', 'command-names': ['mach'], 'mcp-servers': [_http_server('remote')],
+        })
+
+        completed = subprocess.run(
+            [sys.executable, str(runner), str(cfg), '--yes', '--no-admin'],
+            cwd=project, env={**os.environ, 'PATH': os.pathsep.join(path_without_claude())},
+            capture_output=True, encoding='utf-8', errors='replace', check=False, timeout=SETUP_TIMEOUT_SECONDS,
+        )
+
+        assert completed.returncode == 0, (completed.stdout + completed.stderr)[-6000:]
+        assert [run.version for run in _claude_runs(stub_record, 'mcp')] == [MACHINE_RELEASE], (
+            (completed.stdout + completed.stderr)[-6000:]
+        )
 
 
 @pytest.mark.usefixtures('e2e_isolated_home', 'project', 'clean_controls', 'channel')

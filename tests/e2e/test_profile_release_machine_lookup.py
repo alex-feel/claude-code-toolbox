@@ -35,6 +35,7 @@ from tests.e2e.installer_child_support import VERSION_VARIABLE
 from tests.e2e.installer_child_support import InstallerSandbox
 from tests.e2e.profile_release_support import BINARY_NAME
 from tests.e2e.profile_release_support import INSTALL
+from tests.e2e.profile_release_support import path_without_claude
 from tests.e2e.profile_release_support import profile_config
 from tests.e2e.profile_release_support import release_binary
 from tests.e2e.profile_support import run_main
@@ -56,16 +57,6 @@ setup_child.main()
 '''
 # Seconds a setup child may run
 SETUP_TIMEOUT_SECONDS = 600
-# Every name a claude on PATH can have
-CLAUDE_NAMES = ('claude', 'claude.exe', 'claude.cmd', 'claude.bat', 'claude.ps1')
-
-
-def _path_without_claude() -> list[str]:
-    """Return the PATH entries that hold no claude, so the machine's own binary stays out of reach."""
-    return [
-        entry for entry in os.environ['PATH'].split(os.pathsep)
-        if entry and not any((Path(entry) / name).exists() for name in CLAUDE_NAMES)
-    ]
 
 
 @pytest.fixture
@@ -125,7 +116,7 @@ class TestSetup:
         runner = tmp_path / 'setup_runner.py'
         runner.write_text(SETUP_RUNNER, encoding='utf-8')
         path = [str(_first_on_path(first, own_release, plain_release).parent), str(machine.parent)]
-        env = {**os.environ, 'PATH': os.pathsep.join([*path, *_path_without_claude()])}
+        env = {**os.environ, 'PATH': os.pathsep.join([*path, *path_without_claude()])}
 
         completed = subprocess.run(
             [sys.executable, str(runner), str(cfg), '--yes', '--skip-install', '--no-admin'],
@@ -152,7 +143,7 @@ class TestInstaller:
     ) -> None:
         """Asked for the profile's version, the installer installs it rather than finding it already there."""
         sandbox = InstallerSandbox(tmp_path / 'installer')
-        path = [str(_first_on_path(first, own_release, plain_release).parent), *_path_without_claude()]
+        path = [str(_first_on_path(first, own_release, plain_release).parent), *path_without_claude()]
 
         run = sandbox.run({
             'PATH': os.pathsep.join(path),
