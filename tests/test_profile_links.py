@@ -1417,6 +1417,57 @@ class TestSourceFirstOrder:
         assert [p.name for p in ordered] == ['base', 'mid', 'zeta', 'alpha-dep']
 
 
+class TestRefreshAllPendingProfiles:
+    """--profile all names to each content dependent the other dependents of its source."""
+
+    def test_each_dependent_is_told_the_other_dependents_of_its_source(self, tmp_path: Path) -> None:
+        """Every dependent of one source takes its configuration in the same command, so none reads another's pin.
+
+        A projects-only link, a dependent of another source and a profile
+        whose manifest cannot be read share no configuration with them, so
+        they neither receive nor give a name.
+        """
+        claude = tmp_path / '.claude'
+        _manifest(claude, None)
+        for name in ('src', 'other-src'):
+            _manifest(claude / name, name)
+        for name in ('dep1', 'dep2', 'dep3'):
+            _manifest(claude / name, name, link=_record(list(LINKABLE_PROFILE_DIRS), 'src'))
+        _manifest(claude / 'lone', 'lone', link=_record(['skills'], 'OTHER-SRC'))
+        _manifest(claude / 'proj', 'proj', link=_record(['projects'], 'src'))
+        (claude / 'broken').mkdir()
+        (claude / 'broken' / 'manifest.json').write_text('{', encoding='utf-8')
+        args = _args()
+        args.profile = 'all'
+        calls: list[list[str]] = []
+
+        def _run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with (
+            patch.object(setup_environment, 'get_real_user_home', return_value=tmp_path),
+            patch.object(setup_environment, 'installed_profiles', _REAL_INSTALLED_PROFILES),
+            patch.object(setup_environment.subprocess, 'run', side_effect=_run),
+            patch('sys.argv', ['/repo/scripts/setup_environment.py']),
+        ):
+            assert setup_environment.refresh_all_profiles(args) == 0
+
+        def _pending(*names: str) -> list[str]:
+            return [part for name in names for part in ('--pending-profile', name)]
+
+        assert {argv[argv.index('--profile') + 1]: argv[argv.index('--profile') + 2:] for argv in calls} == {
+            name: ['--yes', '--child-run', *_pending(*pending), '--skip-install', '--no-admin']
+            for name, pending in (
+                ('base', ()), ('broken', ()), ('other-src', ()), ('proj', ()), ('src', ()),
+                ('dep1', ('dep2', 'dep3')), ('dep2', ('dep1', 'dep3')), ('dep3', ('dep1', 'dep2')), ('lone', ()),
+            )
+        }
+        assert [argv[argv.index('--profile') + 1] for argv in calls] == [
+            'base', 'broken', 'other-src', 'proj', 'src', 'dep1', 'dep2', 'dep3', 'lone',
+        ]
+
+
 class TestRefreshDependents:
     """refresh_dependents() runs each dependent through the program this run started from."""
 
@@ -1433,7 +1484,7 @@ class TestRefreshDependents:
 
         def _run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             calls.append((argv, cast(dict[str, str], kwargs['env'])))
-            return subprocess.CompletedProcess(argv, 1 if 'team-3' in argv else 0)
+            return subprocess.CompletedProcess(argv, 1 if argv[argv.index('--profile') + 1] == 'team-3' else 0)
 
         with (
             patch.object(setup_environment.subprocess, 'run', side_effect=_run),
@@ -1447,9 +1498,12 @@ class TestRefreshDependents:
             results = setup_environment.refresh_dependents(self._dependents(tmp_path))
 
         script = '/repo/scripts/setup_environment.py'
+        # Each child is told the other dependent this command reinstalls
         assert [argv for argv, _ in calls] == [
-            [sys.executable, script, '--profile', 'team-2', '--yes', '--child-run', '--skip-install', '--no-admin'],
-            [sys.executable, script, '--profile', 'team-3', '--yes', '--child-run', '--skip-install', '--no-admin'],
+            [sys.executable, script, '--profile', 'team-2', '--yes', '--child-run', '--pending-profile', 'team-3',
+             '--skip-install', '--no-admin'],
+            [sys.executable, script, '--profile', 'team-3', '--yes', '--child-run', '--pending-profile', 'team-2',
+             '--skip-install', '--no-admin'],
         ]
         for _, env in calls:
             assert 'CLAUDE_CODE_TOOLBOX_LINK_DIRS' not in env
@@ -1501,13 +1555,17 @@ class TestRefreshDependents:
             setup_environment.refresh_dependents(self._dependents(tmp_path), run_all_commands=True)
         script = '/repo/scripts/setup_environment.py'
         assert calls == [
-            [sys.executable, script, '--profile', name, '--yes', '--child-run', '--skip-install', '--no-admin',
-             '--run-all-commands']
-            for name in ('team-2', 'team-3')
+            [sys.executable, script, '--profile', name, '--yes', '--child-run', '--pending-profile', other,
+             '--skip-install', '--no-admin', '--run-all-commands']
+            for name, other in (('team-2', 'team-3'), ('team-3', 'team-2'))
         ]
 
     def test_the_dependent_that_installs_afterwards_is_named_to_every_child(self, tmp_path: Path) -> None:
-        """A source refreshed for a dependent names that dependent to each other dependent it refreshes."""
+        """A source refreshed for a dependent names that dependent, and every other dependent, to each child.
+
+        Every one of them takes the source's configuration in the same
+        command, so no child reads the pin another one still records.
+        """
         calls: list[list[str]] = []
 
         def _run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -1524,8 +1582,8 @@ class TestRefreshDependents:
         script = '/repo/scripts/setup_environment.py'
         assert calls == [
             [sys.executable, script, '--profile', name, '--yes', '--child-run', '--pending-profile', 'team-4',
-             '--skip-install', '--no-admin', '--remove-leftovers']
-            for name in ('team-2', 'team-3')
+             '--pending-profile', other, '--skip-install', '--no-admin', '--remove-leftovers']
+            for name, other in (('team-2', 'team-3'), ('team-3', 'team-2'))
         ]
 
     def test_unstartable_child_and_elevation_remedy(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

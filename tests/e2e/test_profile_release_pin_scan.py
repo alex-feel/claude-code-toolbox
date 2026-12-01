@@ -11,9 +11,10 @@ read, so the machine-global controls stay in place and the profile is named
 among the ones the machine's binary serves. The pin scan reads no profile
 the same command rewrites to the run's configuration either: a source's
 content dependents, which its Step 24 refreshes, the stale source a
-dependent run refreshes first, and the dependent whose run started that
-refresh, which the source's run and every other dependent its Step 24
-refreshes are told about; the stale-controls listing leaves out the ones
+dependent run refreshes first, and, in the run of each dependent a source's
+Step 24 or --profile all starts, every other dependent the command
+reinstalls from the same configuration, the one whose run started a stale
+source's refresh included; the stale-controls listing leaves out the ones
 that settle their own files that way, while a pin of a profile outside the
 command still keeps the controls. Every run goes through main() in an
 isolated home, the child runs through a runner of the test interpreter.
@@ -44,7 +45,17 @@ UNREADABLE = (
 )
 # What a pin writes into the .claude.json of every profile that runs the machine's binary
 PINNED_CONTROLS = {'autoUpdates': False, 'autoInstallIdeExtension': False}
-PROFILES = ('src', 'dep1', 'dep2')
+DEPENDENTS = ('dep1', 'dep2', 'dep3')
+PROFILES = ('src', *DEPENDENTS)
+# A pin named in the info line of a run that keeps the controls for it
+_PINNED_ELSEWHERE = re.compile(r'Another installed profile pins a Claude Code version \(([^)]*)\)')
+# The commands that reinstall the source and every dependent from one configuration, besides the
+# dependent run that refreshes its stale source first: a run of the source, whose Step 24 refreshes
+# the dependents, and --profile all
+ONE_COMMAND = {
+    'source-run': ['--command-names', 'src', '--skip-install', *INSTALL],
+    'profile-all': ['--profile', 'all', '--skip-install', *INSTALL],
+}
 
 
 @pytest.fixture
@@ -88,14 +99,25 @@ def _shared(configs: Path) -> str:
     return str(configs / 'shared.yaml')
 
 
-def _install_shared_with_two_dependents(configs: Path, runner: str) -> None:
-    """Install the source ``src`` pinned to PIN and the dependents ``dep1`` and ``dep2`` linking all of it."""
+def _install_shared_with_dependents(configs: Path, runner: str) -> None:
+    """Install the source ``src`` pinned to PIN and the DEPENDENTS linking all of it."""
     cfg = write_config(configs, 'shared.yaml', {'name': 'Shared', 'claude-code-version': PIN})
     assert run_main([str(cfg), '--command-names', 'src', '--skip-install', *INSTALL], argv0=runner) == 0
-    for name in ('dep1', 'dep2'):
+    for name in DEPENDENTS:
         assert run_main(
             [str(cfg), '--command-names', name, '--link-dirs', 'all', '--link-from', 'src', *INSTALL], argv0=runner,
         ) == 0
+
+
+def _one_command(configs: Path, entry: str) -> list[str]:
+    """Return the arguments of the ONE_COMMAND entry ``entry``, the configuration first where it takes one."""
+    arguments = ONE_COMMAND[entry]
+    return arguments if entry == 'profile-all' else [_shared(configs), *arguments]
+
+
+def _pins_named(printed: str) -> list[str]:
+    """Return the profiles each info line about a pin held elsewhere names, one string per line."""
+    return _PINNED_ELSEWHERE.findall(printed)
 
 
 def _controls(claude_dir: Path, name: str) -> dict[str, object]:
@@ -280,22 +302,23 @@ class TestPinScan:
         monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], new_config: dict[str, Any],
         remaining: dict[str, object],
     ) -> None:
-        """The dependent run that refreshes its stale source settles the controls of the source and the other dependent.
+        """The dependent run that refreshes its stale source settles the controls of the source and every other dependent.
 
         Every profile recorded the old pin. The dependent's run refreshes the
-        source first, whose run reads neither dependent's pin and removes its
-        own copies; the source's Step 24 hands the other dependent the name of
-        the dependent that installs itself afterwards, so that run does not
-        read its old pin either and removes its own copies too. The summary
-        before consent names the deletions of the OS-level controls and lists
-        no stale copy, and no run of the command, the child runs included,
-        names a profile to re-run for one. A configuration that moves to a
-        release of its own leaves each profile the controls of that release
-        alone.
+        source first, whose run reads no dependent's pin and removes its own
+        copies; the source's Step 24 hands each other dependent the names of
+        the dependent that installs itself afterwards and of the other
+        dependents it refreshes, so none of those runs reads an old pin of
+        the command either, whichever runs first, and each removes its own
+        copies too. The summary before consent names the deletions of the
+        OS-level controls and lists no stale copy, and no run of the command,
+        the child runs included, names a profile to re-run for one. A
+        configuration that moves to a release of its own leaves each profile
+        the controls of that release alone.
         """
         claude_dir = e2e_isolated_home['claude_dir']
         runner = str(write_child_runner(tmp_path, monkeypatch))
-        _install_shared_with_two_dependents(configs, runner)
+        _install_shared_with_dependents(configs, runner)
         for name in PROFILES:
             assert _controls(claude_dir, name) == PINNED_CONTROLS, name
         stub_releases.write(release_binary(claude_dir, 'src'), '2.1.900')
@@ -313,7 +336,8 @@ class TestPinScan:
         assert run_main([_shared(configs), '--command-names', 'dep1', '--skip-install', *INSTALL], argv0=runner) == 0
 
         printed = output(capfd)
-        assert '=== Dependent profile dep2 ===' in printed
+        for name in ('dep2', 'dep3'):
+            assert f'=== Dependent profile {name} ===' in printed
         assert 'pins a Claude Code version' not in printed
         assert 're-run with --profile' not in printed
         for name in PROFILES:
@@ -331,11 +355,11 @@ class TestPinScan:
         self, e2e_isolated_home: dict[str, Path], configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         capfd: pytest.CaptureFixture[str], new_config: dict[str, Any], other_pin: bool,
     ) -> None:
-        """Only the dependent the command installs afterwards is left out; every other pin keeps the controls.
+        """Only the profiles the command reinstalls are left out; every other pin keeps the controls.
 
         When the refreshed configuration still pins, every profile keeps its
         copies. When it drops the pin while a profile outside the command
-        pins the machine's binary, the other dependent's run still finds that
+        pins the machine's binary, every run of the command still finds that
         pin, keeps its copies and names that profile alone.
         """
         claude_dir = e2e_isolated_home['claude_dir']
@@ -345,18 +369,86 @@ class TestPinScan:
                 configs, 'other.yaml', {'name': 'Other', 'command-names': ['other'], 'claude-code-version': PIN},
             )
             assert run_main([str(other), '--skip-install', *INSTALL], argv0=runner) == 0
-        _install_shared_with_two_dependents(configs, runner)
+        _install_shared_with_dependents(configs, runner)
         write_config(configs, 'shared.yaml', new_config)
         capfd.readouterr()
 
         assert run_main([_shared(configs), '--command-names', 'dep1', '--skip-install', *INSTALL], argv0=runner) == 0
 
         printed = output(capfd)
-        assert '=== Dependent profile dep2 ===' in printed
-        assert _controls(claude_dir, 'dep2') == PINNED_CONTROLS
+        for name in ('dep2', 'dep3'):
+            assert f'=== Dependent profile {name} ===' in printed
+        for name in PROFILES:
+            assert _controls(claude_dir, name) == PINNED_CONTROLS, name
         if other_pin:
-            assert "Another installed profile pins a Claude Code version ('other');" in printed
-            assert "('dep1', 'other')" not in printed
+            assert _pins_named(printed), printed
+            assert set(_pins_named(printed)) == {"'other'"}
+
+    @pytest.mark.parametrize('entry', list(ONE_COMMAND))
+    def test_one_command_leaves_no_stale_controls_in_any_dependent(
+        self, e2e_isolated_home: dict[str, Path], configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str], entry: str,
+    ) -> None:
+        """A source run and --profile all reinstall every dependent without reading a dependent's outgoing pin.
+
+        Every profile recorded the old pin, which the configuration drops. The
+        source's run leaves its dependents' pins out; each dependent's run,
+        started by the source's Step 24 or by --profile all, is told the
+        names of the other dependents the command reinstalls from the same
+        configuration, so it reads none of their old pins, whichever of them
+        has run yet, and removes its own copies. No run names a pin held
+        elsewhere or a profile to re-run, and no profile keeps a control.
+        """
+        claude_dir = e2e_isolated_home['claude_dir']
+        runner = str(write_child_runner(tmp_path, monkeypatch))
+        _install_shared_with_dependents(configs, runner)
+        for name in PROFILES:
+            assert _controls(claude_dir, name) == PINNED_CONTROLS, name
+        write_config(configs, 'shared.yaml', {'name': 'Shared'})
+        capfd.readouterr()
+
+        assert run_main(_one_command(configs, entry), argv0=runner) == 0
+
+        printed = output(capfd)
+        header = '=== Profile {} ===' if entry == 'profile-all' else '=== Dependent profile {} ==='
+        for name in DEPENDENTS:
+            assert header.format(name) in printed, name
+        assert 'pins a Claude Code version' not in printed
+        assert 'Stale update controls in other profiles' not in printed
+        assert 're-run with --profile' not in printed
+        for name in PROFILES:
+            assert _controls(claude_dir, name) == {}, name
+
+    @pytest.mark.parametrize('entry', list(ONE_COMMAND))
+    def test_a_pin_outside_the_command_keeps_the_controls_in_every_profile(
+        self, e2e_isolated_home: dict[str, Path], configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str], entry: str,
+    ) -> None:
+        """A full profile with a pin of its own keeps counting for every run of the command.
+
+        The configuration of the source and its dependents drops the pin,
+        while an unrelated full profile pins the machine's binary: every run
+        of the command keeps its copies of the controls and names that
+        profile, and no other, as the reason.
+        """
+        claude_dir = e2e_isolated_home['claude_dir']
+        runner = str(write_child_runner(tmp_path, monkeypatch))
+        other = write_config(configs, 'other.yaml', {'name': 'Other', 'command-names': ['other'], 'claude-code-version': PIN})
+        assert run_main([str(other), '--skip-install', *INSTALL], argv0=runner) == 0
+        _install_shared_with_dependents(configs, runner)
+        write_config(configs, 'shared.yaml', {'name': 'Shared'})
+        capfd.readouterr()
+
+        assert run_main(_one_command(configs, entry), argv0=runner) == 0
+
+        printed = output(capfd)
+        header = '=== Profile {} ===' if entry == 'profile-all' else '=== Dependent profile {} ==='
+        for name in DEPENDENTS:
+            assert header.format(name) in printed, name
+        assert _pins_named(printed), printed
+        assert set(_pins_named(printed)) == {"'other'"}
+        for name in (*PROFILES, 'other'):
+            assert _controls(claude_dir, name) == PINNED_CONTROLS, name
 
     def test_source_refreshed_for_a_profile_that_starts_linking_it_does_not_read_its_old_pin(
         self, e2e_isolated_home: dict[str, Path], configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
