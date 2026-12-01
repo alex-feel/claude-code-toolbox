@@ -15,12 +15,15 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 from unittest.mock import MagicMock
+from unittest.mock import mock_open
 from unittest.mock import patch
 
 import pytest
 
+from scripts import install_claude
 from scripts import setup_environment
 from scripts.setup_environment import ClaudeExecutable
 from scripts.setup_environment import ProfileReleaseRecord
@@ -180,22 +183,64 @@ class TestInstallDependencies:
         sudo.assert_called_once_with(['npm', 'install', '-g', 'tool'], capture_output=False, timeout=600, env=environment)
 
 
-class TestSudoFallbackEnvironment:
-    """_run_with_sudo_fallback() hands sudo the environment it is given."""
+SUDO_COMMAND = ['sudo', 'npm', 'install', '-g', 'tool']
+SUDO_ENVIRONMENT = {'PATH': '/profiles/own/bin:/usr/bin'}
 
-    def test_sudo_starts_with_the_given_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(setup_environment.sys, 'platform', 'linux')
-        environment = {'PATH': '/profiles/own/bin:/usr/bin'}
+
+@pytest.mark.parametrize('script', [setup_environment, install_claude], ids=['setup_environment', 'install_claude'])
+class TestSudoFallbackEnvironment:
+    """_run_with_sudo_fallback() of each script hands sudo the environment it is given, in every tier."""
+
+    @staticmethod
+    def _run(script: ModuleType, monkeypatch: pytest.MonkeyPatch, *, cached: bool, tty: bool) -> MagicMock:
+        """Run the helper with stdin not a terminal, so tier 2 (cached credentials) or tier 3 (/dev/tty) runs sudo."""
+        monkeypatch.setattr(script.sys, 'platform', 'linux')
+
+        def run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if command == ['sudo', '-n', 'true']:
+                return subprocess.CompletedProcess(command, 0 if cached else 1, '', '')
+            return OK
+
+        recorder = MagicMock(side_effect=run)
+        with (
+            patch.object(script.sys.stdin, 'isatty', return_value=False),
+            patch.object(script.subprocess, 'run', recorder),
+            patch.object(script, '_dev_tty_sudo_available', return_value=tty),
+            patch.object(script, 'open', mock_open(), create=True),
+        ):
+            assert script._run_with_sudo_fallback(['npm', 'install', '-g', 'tool'], env=SUDO_ENVIRONMENT) is OK
+        return recorder
+
+    @staticmethod
+    def _sudo_kwargs(recorder: MagicMock) -> dict[str, Any]:
+        """Return the keyword arguments of the one call that ran the command through sudo."""
+        calls = [entry for entry in recorder.call_args_list if entry.args[0] == SUDO_COMMAND]
+        assert len(calls) == 1, recorder.call_args_list
+        return dict(calls[0].kwargs)
+
+    def test_tier_1_terminal(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(script.sys, 'platform', 'linux')
         run = MagicMock(return_value=OK)
 
         with (
-            patch.object(setup_environment.sys.stdin, 'isatty', return_value=True),
-            patch.object(setup_environment.subprocess, 'run', run),
+            patch.object(script.sys.stdin, 'isatty', return_value=True),
+            patch.object(script.subprocess, 'run', run),
         ):
-            setup_environment._run_with_sudo_fallback(['npm', 'install', '-g', 'tool'], env=environment)
+            script._run_with_sudo_fallback(['npm', 'install', '-g', 'tool'], env=SUDO_ENVIRONMENT)
 
-        assert run.call_args.args[0] == ['sudo', 'npm', 'install', '-g', 'tool']
-        assert run.call_args.kwargs['env'] == environment
+        assert self._sudo_kwargs(run)['env'] == SUDO_ENVIRONMENT
+
+    def test_tier_2_cached_credentials(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        recorder = self._run(script, monkeypatch, cached=True, tty=False)
+
+        assert self._sudo_kwargs(recorder)['env'] == SUDO_ENVIRONMENT
+
+    def test_tier_3_terminal_device(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        recorder = self._run(script, monkeypatch, cached=False, tty=True)
+
+        sudo = self._sudo_kwargs(recorder)
+        assert 'stdin' in sudo
+        assert sudo['env'] == SUDO_ENVIRONMENT
 
 
 class TestMcpCommands:
