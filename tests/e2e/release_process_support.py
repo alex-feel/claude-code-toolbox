@@ -6,13 +6,14 @@ native executable (tests/e2e/release_channel_support.py), so a process
 started from it is what that listing finds; it waits while the file
 STUB_HOLD_VARIABLE names is missing. Elsewhere a stub release is a shell
 script that hands over to the test interpreter, which leaves no process
-running from the file itself, so the native ``sleep`` program, copied to the
-file, stands in for it there. The copy is started with ``sleep`` as its
-argv[0], because a multi-call coreutils build picks the utility it runs from
-that name, while the process image is still the release file. A stand-in
-that ended before its block did fails the test, because a setup run inside
-the block then saw no process running from the file, which says nothing
-about the setup.
+running from the file itself, so a native program copied to the file stands
+in for it there: ``perl`` on Linux, ``sleep`` elsewhere. Linux's ``sleep``
+can be a multi-call coreutils build that picks the utility it runs from the
+name of the file it runs from, so a copy named like a release runs nothing
+(``coreutils: unknown program 'claude'``), while ``perl`` runs whatever its
+file is called. A stand-in that ends within its first second, or before its
+block did, fails the test, because a setup run inside the block then saw no
+process running from the file, which says nothing about the setup.
 """
 
 from __future__ import annotations
@@ -33,9 +34,23 @@ from tests.e2e.release_channel_support import STUB_HOLD_VARIABLE
 # Seconds a process started from a release file may take to end once released
 PROCESS_END_SECONDS = 30
 
+# Seconds a stand-in must keep running before its block starts
+START_SECONDS = 1
+
+
+def _stand_in() -> tuple[str, list[str]]:
+    """Name the program a POSIX stand-in copies and the arguments that keep it running.
+
+    Returns:
+        The program's name and its arguments: perl on Linux, sleep elsewhere.
+    """
+    if sys.platform.startswith('linux'):
+        return 'perl', ['-e', 'sleep 600']
+    return 'sleep', ['600']
+
 
 def make_native(path: Path) -> None:
-    """Make ``path`` a native executable a process can run from: a copy of sleep, except on Windows.
+    """Make ``path`` a native executable a process can run from, except on Windows.
 
     Args:
         path: A stub release file; on Windows it already is a native
@@ -43,9 +58,10 @@ def make_native(path: Path) -> None:
     """
     if sys.platform == 'win32':
         return
-    sleep = shutil.which('sleep')
-    assert sleep is not None, 'the sleep program is not on PATH'
-    shutil.copyfile(sleep, path)
+    name, _ = _stand_in()
+    program = shutil.which(name)
+    assert program is not None, f'the {name} program is not on PATH'
+    shutil.copyfile(program, path)
     path.chmod(0o755)
 
 
@@ -54,29 +70,34 @@ def running(executable: Path, tmp_path: Path) -> Generator[subprocess.Popen[byte
     """Run a process from ``executable`` until the block ends.
 
     Args:
-        executable: A held stub release on Windows, a copy of sleep
-            elsewhere (make_native()).
+        executable: A held stub release on Windows, the copy make_native()
+            makes elsewhere.
         tmp_path: A directory for the file that releases a held stub and for
             the process's standard error.
 
     Yields:
-        The process, ended and waited for when the block ends.
+        The process once it has run for START_SECONDS, ended and waited for
+        when the block ends; a process that ends sooner fails the test
+        before the block runs.
     """
     token = secrets.token_hex(8)
     errors = tmp_path / f'stand-in-{executable.name}-{token}.err'
     if sys.platform == 'win32':
         release = tmp_path / f'release-{executable.name}-{token}'
-        argv, program = [str(executable), 'session'], None
+        argv = [str(executable), 'session']
         env = {**os.environ, STUB_HOLD_VARIABLE: str(release)}
     else:
         release = None
-        argv, program, env = ['sleep', '600'], str(executable), dict(os.environ)
+        argv, env = [str(executable), *_stand_in()[1]], dict(os.environ)
     with errors.open('wb') as stderr:
         process = subprocess.Popen(
-            argv, executable=program, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
+            argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
         )
     try:
-        yield process
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=START_SECONDS)
+        if process.returncode is None:
+            yield process
     finally:
         ended = process.poll()
         if release is not None:
