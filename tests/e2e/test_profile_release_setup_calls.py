@@ -22,8 +22,10 @@ import os
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from typing import cast
 
 import pytest
 
@@ -310,7 +312,15 @@ class TestDependencyEnvironment:
         cfg = write_config(configs, 'own.yaml', profile_config('latest', dependencies={
             PLATFORM_KEY: [_probe_command(platform_probe)], 'common': [_probe_command(common_probe)],
         }))
-        path_before = os.environ['PATH']
+        # The setup process itself, as a step after Step 6 finds it
+        later: list[tuple[list[str], dict[str, str | None]]] = []
+        real_launcher = cast(Callable[..., object], setup_environment.create_launcher_script)
+
+        def _launcher(*args: object, **kwargs: object) -> object:
+            later.append((os.environ['PATH'].split(os.pathsep), {name: os.environ.get(name) for name in CONTROLS}))
+            return real_launcher(*args, **kwargs)
+
+        monkeypatch.setattr(setup_environment, 'create_launcher_script', _launcher)
 
         assert run_main([str(cfg), *INSTALL], claude_path=str(machine_binary)) == 0
 
@@ -320,8 +330,9 @@ class TestDependencyEnvironment:
             assert same_path(claude, binary), claude
             assert controls == dict.fromkeys(CONTROLS, '1')
             assert same_path(path_entries[0], binary.parent), path_entries[:3]
-        assert os.environ['PATH'] == path_before
-        assert all(name not in os.environ for name in CONTROLS)
+        [(process_path, process_controls)] = later
+        assert not any(same_path(entry, binary.parent) for entry in process_path if entry), process_path[:3]
+        assert process_controls == dict.fromkeys(CONTROLS)
 
     @pytest.mark.skipif(not WINDOWS, reason='the registry refresh between the two lists runs on Windows only')
     @pytest.mark.usefixtures('channel')
@@ -393,7 +404,8 @@ class TestSudoRetry:
                 '#!/bin/sh\n'
                 'if [ "$1" = "-n" ]; then exit 0; fi\n'
                 f"printf '%s\\n' {values} > '{sudo_record}'\n"
-                'CCT_E2E_AS_ROOT=1 exec "$@"\n'
+                'export CCT_E2E_AS_ROOT=1\n'
+                'exec "$@"\n'
             ),
             # npm whose global prefix only root can write
             'npm': '#!/bin/sh\n[ "${CCT_E2E_AS_ROOT-}" = 1 ]\n',

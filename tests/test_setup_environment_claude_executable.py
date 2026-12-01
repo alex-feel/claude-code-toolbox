@@ -119,6 +119,7 @@ class TestDependencyEnvironment:
 
         assert env['PATH'].split(os.pathsep) == [str(binary.parent), '/rebuilt']
         assert os.environ['PATH'] == '/rebuilt'
+        assert not any(name in os.environ for name in CONTROLS)
 
 
 class TestInstallDependencies:
