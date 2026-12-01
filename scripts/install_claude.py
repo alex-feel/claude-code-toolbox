@@ -306,8 +306,9 @@ def _is_profile_release_file(candidate: str) -> bool:
     A profile that runs its own release keeps it at <profile>/bin/claude[.exe],
     and the manifest in the profile directory records that file in its
     claude_code_binary field. The launcher of such a profile puts the file's
-    directory first on PATH, so a claude whatever the session starts looks up
-    is that release; a lookup of the machine's binary must never take it.
+    directory first on PATH, so every claude a session of the profile looks up
+    by name is that release; a lookup of the machine's binary must never take
+    it.
 
     Args:
         candidate: A file a PATH directory holds under a claude name.
@@ -339,9 +340,9 @@ def _machine_claude_search_path() -> str | None:
     """Return the PATH a lookup of the machine's claude searches.
 
     Every PATH directory whose claude is a profile's own release
-    (_is_profile_release_file()) is left out, so a setup or an installer run
-    a session of such a profile starts finds the machine's binary, or none,
-    and never the profile's release.
+    (_is_profile_release_file()) is left out, so a setup or installer run
+    started from a session of such a profile finds the machine's binary, or
+    none, and never the profile's release.
 
     Returns:
         PATH without those directories, or None when PATH holds none of them
