@@ -645,7 +645,7 @@ class TestMachineWideWritesNamedBeforeConsent:
 
         assert exit_code == 0
         output = _output(capsys)
-        assert 'Machine-wide writes (shared by every profile on this machine):' in output
+        assert "Machine-wide writes (outside this profile's directory):" in output
         assert (
             f'[machine-wide] Claude Code binary: install or upgrade to {PINNED_VERSION} '
             f'(machine binary; used by {PROFILE_NAME})'
@@ -681,7 +681,7 @@ class TestMachineWideWritesNamedBeforeConsent:
 
         assert exit_code == 0
         output = _output(capsys)
-        assert 'Machine-wide writes (shared by every profile on this machine):' in output
+        assert "Machine-wide writes (outside this profile's directory):" in output
         assert 'recorded by the Claude Code installer' not in output, \
             'Under --skip-install no installer runs, so no installMethod write is named'
         assert 'Claude Code binary:' not in output

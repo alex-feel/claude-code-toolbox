@@ -13833,9 +13833,13 @@ class TestDisplayInstallationSummary:
             ],
         )
         buf = io.StringIO()
-        setup_environment.display_installation_summary(plan, output=buf)
+        with (
+            patch.object(setup_environment.Colors, 'YELLOW', ''), patch.object(setup_environment.Colors, 'BOLD', ''),
+            patch.object(setup_environment.Colors, 'NC', ''),
+        ):
+            setup_environment.display_installation_summary(plan, output=buf)
         output = buf.getvalue()
-        assert 'Machine-wide writes (shared by every profile on this machine):' in output
+        assert "Machine-wide writes (outside this profile's directory):" in output
         assert '[machine-wide] Claude Code binary: install or upgrade to 2.1.280 (machine binary; used by team-1)' in output
         assert '[machine-wide] OS environment: DISABLE_UPDATES="1"' in output
 

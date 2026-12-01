@@ -5698,7 +5698,7 @@ def _claude_version_of(executable: str) -> str | None:
 
 
 class _ClaudeInstallDecision(NamedTuple):
-    """What Step 1 installs for this run on the machine's one Claude Code binary.
+    """What Step 1 installs for this run on the machine's Claude Code binary.
 
     Attributes:
         version: Version Step 1 hands the installer, None for the latest
@@ -5726,9 +5726,10 @@ def _decide_claude_install(
     *,
     installed_version: str | None,
 ) -> _ClaudeInstallDecision:
-    """Decide what Step 1 installs on the one Claude Code binary this machine has.
+    """Decide what Step 1 installs on the machine's Claude Code binary.
 
-    A pinned run installs its own pin, and an unpinned run on a machine
+    Every profile without a release of its own runs that one binary. A
+    pinned run installs its own pin, and an unpinned run on a machine
     where no other profile pins a version installs or upgrades to the
     latest release. An unpinned run while another installed profile pins
     a version (or a profile manifest could not be read) must not move the
@@ -12152,7 +12153,7 @@ def display_installation_summary(
     # leaves the profile directory is named before consent
     if plan.machine_wide_writes:
         _print()
-        _print(f'{Colors.YELLOW}{Colors.BOLD}Machine-wide writes (shared by every profile on this machine):{Colors.NC}')
+        _print(f"{Colors.YELLOW}{Colors.BOLD}Machine-wide writes (outside this profile's directory):{Colors.NC}")
         for item in plan.machine_wide_writes:
             _print(f'  {Colors.YELLOW}[machine-wide]{Colors.NC} {item}')
 
@@ -26414,9 +26415,8 @@ class ProfileBinary(NamedTuple):
     owner: str
 
 
-# Block of a launch.sh that starts the Claude Code PATH resolves: the one
-# binary the machine holds, which the setup installs for every profile that
-# runs it.
+# Block of a launch.sh that starts the Claude Code PATH resolves: the
+# machine's binary, which the setup installs for every profile that runs it.
 MACHINE_CLAUDE_BINARY_BLOCK = '''# Start Claude Code from PATH
 CLAUDE_BIN=claude
 
@@ -29420,8 +29420,7 @@ def refresh_all_elevation_reasons(profiles: list[InstalledProfile], args: argpar
     missing Git for Windows (a profile that runs its source's release adds
     nothing its source does not). A profile whose snapshot cannot be read
     under --skip-install counts as needing it. A profile's daily update job
-    counts only
-    when its run would register, re-register or remove it: the plan is
+    counts only when its run would register, re-register or remove it: the plan is
     decided here from the snapshot, the manifest and the job record, the
     way the child's own run decides it, so an unchanged job prompts for
     nothing. The machine has one Node.js, so it is checked once, for the
