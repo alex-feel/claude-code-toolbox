@@ -5399,10 +5399,11 @@ MACHINE_WIDE_ENV_CONTROLS: tuple[str, ...] = (
     IDE_SKIP_AUTO_INSTALL_KEY,
 )
 # The same three controls, each with the value that switches it on, holding
-# the release of a profile that runs its own: its config.json carries them
-# and its launcher exports them to every start, while the OS environment
-# never gets them from such a run.
-PROFILE_RELEASE_ENV_CONTROLS: tuple[tuple[str, str], ...] = (
+# the release of a profile that runs its own: its config.json carries them,
+# its launcher exports them to every start, and the setup's own claude
+# commands and Step 6 dependency commands of such a profile get them the
+# same way, while the OS environment never gets them from such a run.
+PROFILE_RELEASE_CONTROLS: tuple[tuple[str, str], ...] = (
     *AUTO_UPDATE_ENV_CONTROLS,
     (IDE_SKIP_AUTO_INSTALL_KEY, IDE_SKIP_AUTO_INSTALL_VALUE),
 )
@@ -6698,7 +6699,7 @@ def apply_profile_release_settings(
     global-config (the profile's .claude.json) gets autoUpdates and
     autoInstallIdeExtension false and installMethod native
     (PROFILE_RELEASE_INSTALL_METHOD), and user-settings.env (its
-    config.json) gets every PROFILE_RELEASE_ENV_CONTROLS entry, which the
+    config.json) gets every PROFILE_RELEASE_CONTROLS entry, which the
     profile's launcher also exports to every start. Nothing goes into
     os-env-variables. Toward the machine the run is an unpinned run of the
     machine's binary: while no other installed profile pins a version, it
@@ -6760,7 +6761,7 @@ def apply_profile_release_settings(
         env_raw = {}
         user_settings['env'] = env_raw
     env_section = cast(dict[str, Any], env_raw)
-    for key, value in PROFILE_RELEASE_ENV_CONTROLS:
+    for key, value in PROFILE_RELEASE_CONTROLS:
         if key not in env_section:
             env_section[key] = value
             auto_injected.append(f'user-settings.env.{key}: "{value}"')
@@ -6776,7 +6777,7 @@ def apply_profile_release_settings(
                 'Respecting user value.',
             )
     auto_injected.append(
-        'launch.sh: export ' + ' '.join(f'{key}={value}' for key, value in PROFILE_RELEASE_ENV_CONTROLS),
+        'launch.sh: export ' + ' '.join(f'{key}={value}' for key, value in PROFILE_RELEASE_CONTROLS),
     )
 
     if not other_profile_pinned:
@@ -8910,15 +8911,6 @@ def run_profile_release_step(
         return install_profile_release(plan, profile_name=profile_name, requested=requested)
     info(f'Profile "{profile_name}" runs Claude Code {record.version} from {record.path}')
     return record, None
-
-
-# The update controls a profile that runs its own release starts every
-# claude with: its launcher exports them, and the setup's own claude commands
-# and Step 6 dependency commands of such a profile get them the same way
-PROFILE_RELEASE_CONTROLS: tuple[tuple[str, str], ...] = (
-    *AUTO_UPDATE_ENV_CONTROLS,
-    (IDE_SKIP_AUTO_INSTALL_KEY, IDE_SKIP_AUTO_INSTALL_VALUE),
-)
 
 
 class ClaudeExecutable(NamedTuple):
