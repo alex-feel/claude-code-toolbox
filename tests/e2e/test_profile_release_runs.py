@@ -110,7 +110,12 @@ def _os_controls() -> dict[str, tuple[str, ...]]:
 
 
 def _set_controls_by_hand(home: Path, fake: FakeUserEnvironment | None) -> None:
-    """Set the three update controls where the setup keeps OS variables, as a user setting them by hand does."""
+    """Set the three update controls where Step 7 writes OS variables.
+
+    That is the toolbox's marker block of the shell files on Linux and
+    macOS, and the user environment, which the fake stands in for, on
+    Windows.
+    """
     for name in CONTROLS:
         if fake is not None:
             fake.write(name, '1')

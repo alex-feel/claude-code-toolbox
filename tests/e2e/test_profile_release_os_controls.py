@@ -61,14 +61,23 @@ def _os_values(name: str) -> tuple[str, ...]:
     return setup_environment.read_os_env_variable(name)
 
 
-def _set_by_hand(home: Path, name: str, value: str, fake: FakeUserEnvironment | None) -> None:
-    """Set a variable where the setup keeps it, as a user setting it by hand does."""
+def _set_by_hand(home: Path, name: str, value: str, fake: FakeUserEnvironment | None) -> Path | None:
+    """Set a variable the way a user does by hand.
+
+    On Linux and macOS that is an export line of the user's own in a shell
+    file Step 7 writes, outside the toolbox's marker block; on Windows it is
+    the user environment, which the fake stands in for.
+
+    Returns:
+        The shell file holding the line, or None on Windows.
+    """
     if fake is not None:
         fake.write(name, value)
-        return
+        return None
     shell_file = home / '.bashrc'
-    shell_file.touch()
-    assert setup_environment.add_export_to_file(shell_file, name, value)
+    assert shell_file in setup_environment.get_all_shell_config_files()
+    shell_file.write_text(f'# set by hand\nexport {name}={value}\n', encoding='utf-8')
+    return shell_file
 
 
 def _stale_block(output: str) -> str:
@@ -168,13 +177,21 @@ class TestOsLevelControls:
         fake_user_environment: FakeUserEnvironment | None, capsys: pytest.CaptureFixture[str],
     ) -> None:
         """A DISABLE_UPDATES set by hand, with nothing on the machine pinning, is named and deleted."""
-        _set_by_hand(e2e_isolated_home['home'], 'DISABLE_UPDATES', '1', fake_user_environment)
-        assert _os_values('DISABLE_UPDATES') == ('1',)
+        shell_file = _set_by_hand(e2e_isolated_home['home'], 'DISABLE_UPDATES', '1', fake_user_environment)
+        if shell_file is None:
+            assert _os_values('DISABLE_UPDATES') == ('1',)
+        else:
+            assert 'export DISABLE_UPDATES=1' in shell_file.read_text(encoding='utf-8')
 
         assert install_own(e2e_isolated_home['claude_dir'], stub_releases, configs, real_os_env=True) == 0
 
         assert 'DISABLE_UPDATES' in deletion_rows(printed(capsys))
-        assert _os_values('DISABLE_UPDATES') == ()
+        if shell_file is None:
+            assert _os_values('DISABLE_UPDATES') == ()
+        else:
+            text = shell_file.read_text(encoding='utf-8')
+            assert 'DISABLE_UPDATES' not in text
+            assert '# set by hand' in text
 
 
 @pytest.mark.usefixtures('e2e_isolated_home')
