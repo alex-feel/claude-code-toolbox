@@ -184,7 +184,7 @@ When the npm installation is already at the requested version (`CLAUDE_CODE_TOOL
 
 ### Source Detection
 
-The installer classifies the existing installation by examining the binary path.
+The installer classifies the existing installation by examining the binary path. It never takes the Claude Code release of a profile with [`claude-code-binary: profile`](environment-configuration-guide.md#claude-code-binary) for the installation: a session of such a profile puts the profile's `bin` directory first on PATH, and the installer looks past every PATH directory whose `claude` the manifest of the profile above it records as that profile's own release, so an installer started from such a session finds the machine's binary, or installs one, instead of keeping the profile's release.
 
 | Path Pattern                                      | Detected Source      | Upgrade Method                        |
 |---------------------------------------------------|----------------------|---------------------------------------|

@@ -24,7 +24,12 @@ append one JSON object per call to the file RECORD_VARIABLE names:
 - ``ensure_claude``: records the machine-wide installation (native
   installer, release download, winget or npm into ~/.local/bin) and
   reports success, so a test child never installs a release from the
-  network outside the directory a test chose.
+  network outside the directory a test chose. With LOOKUP_VARIABLE set to
+  ``1`` the installer's own ``ensure_claude`` runs instead -- its lookup of
+  the installed binary and its version check -- and the two installation
+  methods it dispatches to, ``install_claude_native_cross_platform`` and
+  ``install_claude_npm``, are recorded with the version they were asked
+  for and report success.
 
 On Linux and macOS the ~/.local/bin PATH step writes the isolated home's
 shell files for real. The first record, ``start``, lists every
@@ -49,6 +54,8 @@ RECORD_VARIABLE = 'CCT_E2E_INSTALLER_RECORD'
 RELEASE_URL_VARIABLE = 'CCT_E2E_RELEASE_BASE_URL'
 # Argument that runs the installer through the cc-toolbox dispatcher
 VIA_CLI_ARGUMENT = '--via-cli'
+# Set to 1 to keep the installer's own lookup of the installed binary
+LOOKUP_VARIABLE = 'CCT_E2E_INSTALLER_KEEP_LOOKUP'
 TOOLBOX_VARIABLE_PREFIX = 'CLAUDE_CODE_TOOLBOX_'
 
 
@@ -86,6 +93,16 @@ def _ensure_claude() -> bool:
     return True
 
 
+def _install_native(version: str | None = None, *, exact_version_only: bool = False) -> bool:
+    _record('install_claude_native_cross_platform', version=version, exact_version_only=exact_version_only)
+    return True
+
+
+def _install_npm(upgrade: bool = False, version: str | None = None) -> bool:
+    _record('install_claude_npm', upgrade=upgrade, version=version)
+    return True
+
+
 def main() -> None:
     """Run the installer with the recorders in place."""
     via_cli = VIA_CLI_ARGUMENT in sys.argv[1:]
@@ -100,7 +117,11 @@ def main() -> None:
     install_claude.set_windows_env_var = _set_windows_env_var
     install_claude.configure_powershell_policy = _configure_powershell_policy
     install_claude.ensure_local_bin_in_path_windows = _ensure_local_bin_in_path_windows
-    install_claude.ensure_claude = _ensure_claude
+    if os.environ.get(LOOKUP_VARIABLE) == '1':
+        install_claude.install_claude_native_cross_platform = _install_native
+        install_claude.install_claude_npm = _install_npm
+    else:
+        install_claude.ensure_claude = _ensure_claude
     if via_cli:
         from scripts import cli
 
