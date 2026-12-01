@@ -1643,7 +1643,14 @@ def _dependency_entry_shape_error(entry: object) -> bool:
 
 
 def _leftover_item_shape_error(item: object) -> bool:
-    """Report whether a leftovers item is no file, destination, settings, variable, server or dependency entry record."""
+    """Report whether a leftovers item is no file, destination, settings, variable, server, entry or release record."""
+    if isinstance(item, dict) and item.get('kind') == 'claude-code-binary':
+        return (
+            set(item) != {'kind', 'path', 'version', 'identity'} or not isinstance(item['path'], str)
+            or not Path(item['path']).is_absolute() or Path(item['path']).parent.name != 'bin'
+            or not isinstance(item['version'], str) or not re.fullmatch(r'\d+\.\d+\.\d+', item['version'])
+            or not isinstance(item['identity'], str) or not item['identity']
+        )
     if isinstance(item, dict) and item.get('kind') == 'dependency-entry':
         return (
             set(item) != {'kind', 'path', 'command', 'identity'} or not isinstance(item['command'], str)

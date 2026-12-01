@@ -572,6 +572,33 @@ def _guard_real_os_env_reads(request: pytest.FixtureRequest, monkeypatch: pytest
 
 
 @pytest.fixture(autouse=True)
+def _guard_real_process_listing(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail a unit test that lists the machine's own running processes.
+
+    A re-run of a profile whose earlier runs installed a Claude Code release
+    it no longer runs asks whether a running process still executes that
+    file, through executable_in_use(): /proc on Linux, lsof on macOS,
+    Win32_Process on Windows. A unit test must decide what that listing
+    finds, so the reader is replaced by a guard that fails the test; a test
+    hands the leftovers code a reader of its own. E2E tests list the real
+    processes. Tests of the reader itself call the reference they capture at
+    import time.
+    """
+    if 'e2e' in request.path.parts:
+        return
+
+    def _refuse(path: Path) -> NoReturn:
+        pytest.fail(f'a unit test reached the real process listing for {path}')
+
+    for module_name in ('setup_environment', 'scripts.setup_environment'):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        monkeypatch.setattr(module, 'executable_in_use', _refuse)
+
+
+@pytest.fixture(autouse=True)
 def _mock_stale_controls_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent the stale-controls cleanup sweeps from touching the real filesystem.
 

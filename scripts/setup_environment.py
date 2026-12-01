@@ -8157,7 +8157,7 @@ class ProfileReleaseRecord(NamedTuple):
         path: The release file.
         owner: The profile whose run installs the file: the profile itself,
             or the source of a profile that links its content.
-        identity: The file's stat identity (entry_identity()) when the run
+        identity: The file's identity (release_file_identity()) when the run
             recorded it.
     """
 
@@ -20201,6 +20201,42 @@ def _destinations_recorded_elsewhere(home_dir: Path, profile_dir: Path) -> dict[
     return recorded
 
 
+def _release_files_recorded_elsewhere(home_dir: Path, profile_dir: Path) -> dict[str, list[str]]:
+    """Map each Claude Code release file another installed profile runs to the profiles that record it.
+
+    A profile that links content from the one whose release file this is
+    records that file as the release it runs, until its next run.
+
+    Args:
+        home_dir: User home directory.
+        profile_dir: The directory of the profile whose leftovers are read,
+            whose own manifest is left out.
+
+    Returns:
+        The comparison key of each release file (_destination_key()) to the
+        display names of the profiles whose manifests record it.
+
+    Raises:
+        LeftoverReadError: When another installed profile's manifest cannot
+            be read, or records its release in a form this setup cannot
+            read: whether it runs the file is then unknown.
+    """
+    own_key = _normalize_config_dir_key(str(profile_dir))
+    recorded: dict[str, list[str]] = {}
+    for profile in installed_profiles(home_dir):
+        if _normalize_config_dir_key(str(profile.directory)) == own_key:
+            continue
+        if profile.manifest is None:
+            raise LeftoverReadError(f'the manifest of profile {profile.name} cannot be read')
+        try:
+            record = profile_release_record(profile.manifest)
+        except ValueError as e:
+            raise LeftoverReadError(f'the manifest of profile {profile.name} cannot be read: {e}') from e
+        if record is not None:
+            recorded.setdefault(_destination_key(str(record.path)), []).append(profile.name)
+    return recorded
+
+
 def _under_directory_link(profile_dir: Path, relative: str) -> bool:
     """Report whether a profile-relative path is reached through a directory link.
 
@@ -20226,7 +20262,8 @@ def _under_directory_link(profile_dir: Path, relative: str) -> bool:
 # group Steps 14 and 18 wrote into settings.json, each with the sha256 of
 # its JSON, and the sha256 of the value of every OS environment variable
 # Step 7 set; every run records, per CLI scope, the sha256 of the entry each
-# MCP server it registered holds. A re-run compares those records, and the
+# MCP server it registered holds, and the identity of the Claude Code release
+# file a profile runs as its own. A re-run compares those records, and the
 # leftovers the previous run carried, with what the configuration installs
 # now: whatever it no
 # longer installs is a leftover of an earlier run. The installation summary,
@@ -20254,6 +20291,12 @@ LEFTOVER_MCP_SERVER = 'mcp-server'
 # created or recreated, and the manifest field that records them per command
 LEFTOVER_DEPENDENCY_ENTRY = 'dependency-entry'
 DEPENDENCY_ENTRIES_KEY = 'dependency_entries'
+# The Claude Code release file a profile ran as its own (claude-code-binary:
+# profile) and no longer runs, and why one stays: a running process executes
+# it, or the running processes cannot be listed
+LEFTOVER_CLAUDE_CODE_BINARY = 'claude-code-binary'
+LEFTOVER_IN_USE = 'in use by a running session'
+LEFTOVER_PROCESSES_UNREADABLE = 'the running processes cannot be listed'
 # The kinds whose leftover lies at a path of its own
 LEFTOVER_PATH_KINDS = frozenset({LEFTOVER_FILE, LEFTOVER_DESTINATION})
 SETTINGS_FILE_NAME = 'settings.json'
@@ -20431,17 +20474,20 @@ class LeftoverItem:
             LEFTOVER_HOOK_GROUP (a matcher group of a hook event),
             LEFTOVER_OS_ENV for an OS environment variable of the base
             profile, LEFTOVER_MCP_SERVER for an MCP server registered at one
-            CLI scope, and LEFTOVER_DEPENDENCY_ENTRY for a top-level entry
-            of a content directory that a dependency command installed.
+            CLI scope, LEFTOVER_DEPENDENCY_ENTRY for a top-level entry of a
+            content directory that a dependency command installed, and
+            LEFTOVER_CLAUDE_CODE_BINARY for the Claude Code release file the
+            profile ran as its own.
         path: The profile-relative POSIX path of a file or a dependency
-            entry, the absolute path of a destination, the keys of a
-            settings item joined with dots, the name of a variable or a
-            server.
+            entry, the absolute path of a destination or a release file, the
+            keys of a settings item joined with dots, the name of a variable
+            or a server.
         sha256: The digest of the bytes the run wrote, or of the JSON of a
             settings item, a variable's value or a server's entry
-            (leftover_digest()), or a dependency entry's identity
-            (entry_identity()); None when the run cannot vouch for what
-            sits there.
+            (leftover_digest()), a dependency entry's identity
+            (entry_identity()), or a release file's identity
+            (release_file_identity()); None when the run cannot vouch for
+            what sits there.
         keys: The keys from the top of settings.json to a settings item; a
             hook group's are 'hooks' and its event.
         matcher: The digest of a hook group's matcher.
@@ -20453,6 +20499,8 @@ class LeftoverItem:
         hook_helper: Whether a profile file was installed as a hooks.helpers
             module, which the hook scripts beside it import and no settings
             file wires.
+        version: The release a release file holds; empty for every other
+            item.
     """
 
     kind: str
@@ -20464,6 +20512,7 @@ class LeftoverItem:
     scope: str = ''
     command: str = ''
     hook_helper: bool = False
+    version: str = ''
 
     @classmethod
     def setting(
@@ -20493,6 +20542,11 @@ class LeftoverItem:
         """Build the item of a content directory entry a dependency command installed."""
         return cls(LEFTOVER_DEPENDENCY_ENTRY, path, identity, command=command)
 
+    @classmethod
+    def claude_code_release(cls, path: str, version: str, identity: str) -> 'LeftoverItem':
+        """Build the item of the Claude Code release file a profile ran as its own."""
+        return cls(LEFTOVER_CLAUDE_CODE_BINARY, path, identity, version=version)
+
     def is_setting(self) -> bool:
         """Report whether the item lives in the base settings.json."""
         return self.kind in LEFTOVER_SETTINGS_KINDS
@@ -20513,11 +20567,12 @@ class LeftoverItem:
             the case never removes the variable the run just set where
             names are case-insensitive (Windows); a server is one item per
             name and scope; a dependency entry is one item per path, as a
-            file is.
+            file is, and a release file one item per path, as a destination
+            is.
         """
         if self.kind in (LEFTOVER_FILE, LEFTOVER_DEPENDENCY_ENTRY):
             return self.kind, _file_key(self.path)
-        if self.kind == LEFTOVER_DESTINATION:
+        if self.kind in (LEFTOVER_DESTINATION, LEFTOVER_CLAUDE_CODE_BINARY):
             return self.kind, _destination_key(self.path)
         if self.kind == LEFTOVER_OS_ENV:
             return self.kind, self.path.casefold()
@@ -20536,7 +20591,8 @@ class LeftoverItem:
                 dependency entry is joined onto.
 
         Returns:
-            The path of a file, a dependency entry or a destination.
+            The path of a file, a dependency entry, a destination or a
+            release file.
 
         Raises:
             ValueError: For an item at no path of its own: a settings item,
@@ -20544,7 +20600,7 @@ class LeftoverItem:
         """
         if self.kind in (LEFTOVER_FILE, LEFTOVER_DEPENDENCY_ENTRY):
             return profile_dir.joinpath(*PurePosixPath(self.path).parts)
-        if self.kind == LEFTOVER_DESTINATION:
+        if self.kind in (LEFTOVER_DESTINATION, LEFTOVER_CLAUDE_CODE_BINARY):
             return Path(self.path)
         raise ValueError(f'{self.label()} lies at no path of its own')
 
@@ -20568,6 +20624,8 @@ class LeftoverItem:
             return f'MCP server: {self.path} (scope: {self.scope})'
         if self.kind == LEFTOVER_DEPENDENCY_ENTRY:
             return f'dependency entry: {self.path}'
+        if self.kind == LEFTOVER_CLAUDE_CODE_BINARY:
+            return f'Claude Code release {self.version}: {self.path}'
         return f'{SETTINGS_FILE_NAME}: {self._settings_part("")}'
 
     def display(self, profile_dir: Path, shown: str = '') -> str:
@@ -20598,6 +20656,8 @@ class LeftoverItem:
             return {'kind': self.kind, 'name': self.path, 'scope': self.scope, 'sha256': self.sha256}
         if self.kind == LEFTOVER_DEPENDENCY_ENTRY:
             return {'kind': self.kind, 'path': self.path, 'command': self.command, 'identity': self.sha256}
+        if self.kind == LEFTOVER_CLAUDE_CODE_BINARY:
+            return {'kind': self.kind, 'path': self.path, 'version': self.version, 'identity': self.sha256}
         if not self.is_setting():
             path_record: dict[str, Any] = {'kind': self.kind, 'path': self.path, 'sha256': self.sha256}
             if self.hook_helper:
@@ -20628,14 +20688,18 @@ class LeftoverItem:
             that is not one, a server without a name, with whitespace in
             it, or at a scope that is no CLI scope, or a dependency entry
             that is not one entry of a content directory, or lacks its
-            command or its identity; a hook_helper mark that is not a
-            boolean, or that marks anything but a file.
+            command or its identity; a release file that is no absolute
+            ``.../bin/claude[.exe]``, or lacks its release or its identity;
+            a hook_helper mark that is not a boolean, or that marks anything
+            but a file.
         """
         if not isinstance(record, dict):
             return None
         record_dict = cast(dict[str, Any], record)
         if record_dict.get('kind') == LEFTOVER_DEPENDENCY_ENTRY:
             return cls._dependency_entry_from_record(record_dict)
+        if record_dict.get('kind') == LEFTOVER_CLAUDE_CODE_BINARY:
+            return cls._release_from_record(record_dict)
         kind, path, digest = record_dict.get('kind'), record_dict.get('path'), record_dict.get('sha256')
         if 'sha256' not in record_dict or not (digest is None or isinstance(digest, str)):
             return None
@@ -20685,6 +20749,21 @@ class LeftoverItem:
             return None
         return cls.dependency_entry(str(path), command, identity)
 
+    @classmethod
+    def _release_from_record(cls, record: dict[str, Any]) -> 'LeftoverItem | None':
+        """Read a release file from its record, or None for any other shape (see from_record())."""
+        path, version, identity = record.get('path'), record.get('version'), record.get('identity')
+        if not isinstance(path, str) or not os.path.isabs(path):
+            return None
+        location = Path(path)
+        if location.name not in ('claude', 'claude.exe') or location.parent.name != PROFILE_RELEASE_DIR:
+            return None
+        if not isinstance(version, str) or not EXACT_RELEASE_VERSION_PATTERN.fullmatch(version):
+            return None
+        if not isinstance(identity, str) or not identity:
+            return None
+        return cls.claude_code_release(path, version, identity)
+
 
 def _is_dependency_entry_path(path: object) -> bool:
     """Report whether a recorded path names one top-level entry of a content directory.
@@ -20714,8 +20793,9 @@ class LeftoverEntry(NamedTuple):
             LEFTOVER_PARTIAL (a hook group changed since written that still
             holds some of the hooks the setup wrote), LEFTOVER_HELD (a
             destination another profile records, a hook helper kept while a
-            hook file beside it is wired, or a dependency entry whose
-            command failed), LEFTOVER_REFERENCED (a hook file a settings
+            hook file beside it is wired, a dependency entry whose command
+            failed, or a release file another profile still runs or a
+            running process executes), LEFTOVER_REFERENCED (a hook file a settings
             file still wires), LEFTOVER_UNREADABLE, LEFTOVER_CHANGED (other
             bytes or another value, or no longer a regular file),
             LEFTOVER_GONE, or LEFTOVER_LINKED (reached through a directory
@@ -20766,6 +20846,10 @@ class PlannedRecords:
             dependency entry that holds one of the files, or is one, counts
             as installed too, and so does a profile file that lies inside
             one of these entries, or is one: the command installed it.
+        release_files: The Claude Code release file the profile runs as its
+            own (claude-code-binary: profile, linking no content); empty
+            for a profile that runs the machine binary or its source's
+            release.
     """
 
     files: frozenset[str] = frozenset()
@@ -20777,6 +20861,7 @@ class PlannedRecords:
     os_env: frozenset[str] = frozenset()
     mcp_servers: frozenset[str] = frozenset()
     dependency_entries: frozenset[str] = frozenset()
+    release_files: frozenset[str] = frozenset()
     _keys: frozenset[tuple[str, str]] = field(init=False, repr=False, compare=False)
     _installed_entries: frozenset[str] = field(init=False, repr=False, compare=False)
 
@@ -20786,6 +20871,7 @@ class PlannedRecords:
             (LEFTOVER_DEPENDENCY_ENTRY, _content_entry_key(path)) for path in [*self.files, *self.dependency_entries]
         )
         keys.update(LeftoverItem(LEFTOVER_DESTINATION, path, None).key() for path in self.destinations)
+        keys.update(LeftoverItem(LEFTOVER_CLAUDE_CODE_BINARY, path, None).key() for path in self.release_files)
         keys.update(item.key() for item in self.settings)
         keys.update(LeftoverItem.os_env(name, None).key() for name in self.os_env)
         keys.update(
@@ -20828,6 +20914,7 @@ def planned_records(
     claude_dir: Path,
     reroot: ConfigHomeReroot | None = None,
     base: bool = False,
+    release_binary: Path | None = None,
 ) -> PlannedRecords:
     """Collect the files, destinations, base settings, OS environment variables and MCP servers a configuration installs.
 
@@ -20843,6 +20930,9 @@ def planned_records(
             Steps 14 and 18 write; an isolated profile's config.json is
             rebuilt each run and leaves nothing behind, and only its hooks
             and status line are planned, for the hook files.
+        release_binary: The Claude Code release file the run gives the
+            profile as its own (profile_release_binary()), or None for a run
+            whose profile runs the machine binary or its source's release.
 
     Returns:
         The planned records.
@@ -20862,6 +20952,7 @@ def planned_records(
         rebuilt_settings=None if base else _planned_profile_settings(config, profile_dir / LEFTOVER_HOOKS_DIR),
         os_env=_declared_os_env_names(config),
         mcp_servers=_declared_mcp_server_names(config),
+        release_files=frozenset({str(release_binary)}) if release_binary is not None else frozenset(),
     )
 
 
@@ -21468,6 +21559,127 @@ def _live_mcp_registrations(name: str, config_dir: Path | None) -> dict[str, Any
     return entries
 
 
+# Seconds the listing of the running processes may take
+PROCESS_LISTING_TIMEOUT_SECONDS = 60
+# Lists the file each running process executes, one per line, each in the
+# hexadecimal digits of its UTF-8 bytes, so no console code page alters a
+# path; a process whose file the user may not read reports none
+_WINDOWS_PROCESS_LISTING = (
+    'Get-CimInstance -ClassName Win32_Process | Where-Object { $_.ExecutablePath } | ForEach-Object { '
+    "[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($_.ExecutablePath)) -replace '-', '' }"
+)
+
+
+def _windows_process_executables() -> list[str] | None:
+    """List the file each running process executes, as Win32_Process.ExecutablePath names it.
+
+    Returns:
+        The paths, or None when PowerShell cannot be started, fails or
+        does not finish in time.
+    """
+    try:
+        completed = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-Command', _WINDOWS_PROCESS_LISTING],
+            capture_output=True, timeout=PROCESS_LISTING_TIMEOUT_SECONDS, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        return [
+            bytes.fromhex(line.strip()).decode('utf-8')
+            for line in completed.stdout.decode('ascii').splitlines() if line.strip()
+        ]
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _linux_process_executables() -> list[str] | None:
+    """List the file each running process executes, as its /proc/<pid>/exe link names it.
+
+    Returns:
+        The paths; a replaced or deleted file ends in ' (deleted)'. A
+        process that exits during the listing, a kernel thread and a process
+        of another user name none. None when /proc cannot be listed.
+    """
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        return None
+    executables: list[str] = []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            executables.append(os.readlink(f'/proc/{entry}/exe'))
+        except OSError:
+            continue  # the process names no file this user may read, or exited meanwhile
+    return executables
+
+
+def _lsof_finds_open(path: Path) -> bool | None:
+    """Ask lsof whether a running process holds a file open, its program file included.
+
+    Args:
+        path: The file.
+
+    Returns:
+        True when lsof lists a process; False when it exits 1 with nothing
+        listed and nothing to report; None when lsof cannot be started,
+        does not finish in time, reports an error or exits otherwise.
+    """
+    try:
+        completed = subprocess.run(
+            ['lsof', '-t', '--', str(path)],
+            capture_output=True, text=True, timeout=PROCESS_LISTING_TIMEOUT_SECONDS, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if any(line.strip().isdigit() for line in completed.stdout.splitlines()):
+        return True
+    if completed.returncode == 1 and not completed.stderr.strip():
+        return False
+    return None
+
+
+def _executable_key(path: str) -> str:
+    """Key a file a process executes for comparison: its real path, letter case folded on Windows."""
+    resolved = os.path.realpath(path)
+    return resolved.casefold() if sys.platform == 'win32' else resolved
+
+
+def executable_in_use(path: Path) -> bool | None:
+    """Report whether a running process executes a file.
+
+    Linux names the file each process runs at /proc/<pid>/exe, Windows in
+    Win32_Process.ExecutablePath; both paths are compared with the file's
+    by their real spelling (on Windows the long spelling, letter case
+    folded). macOS asks lsof, which lists every process that holds the file
+    open, its program file included.
+
+    Args:
+        path: The file.
+
+    Returns:
+        True when a running process executes the file, False when none
+        does, and None when the running processes cannot be listed or the
+        platform offers no listing.
+    """
+    if sys.platform == 'darwin':
+        return _lsof_finds_open(path)
+    if sys.platform == 'win32':
+        executables = _windows_process_executables()
+    elif sys.platform.startswith('linux'):
+        executables = _linux_process_executables()
+    else:
+        return None
+    if executables is None:
+        return None
+    target = _executable_key(str(path))
+    return any(_executable_key(executable) == target for executable in executables)
+
+
 @dataclass(frozen=True)
 class LiveLeftoverState:
     """The readers that tell what an earlier run's records find on disk now.
@@ -21501,6 +21713,14 @@ class LiveLeftoverState:
             as _live_mcp_registrations() does.
         identity: Reads the identity of a dependency entry, as
             entry_identity() does.
+        release_identity: Reads the identity of a release file, as
+            release_file_identity() does.
+        release_holders: Names the other installed profiles whose manifests
+            record a release file, raising LeftoverReadError when a
+            manifest cannot be read (see _release_files_recorded_elsewhere()).
+        executable_in_use: Reports whether a running process executes a
+            file, or None when the running processes cannot be listed, as
+            executable_in_use() does.
     """
 
     file_digest: Callable[[Path], str | None]
@@ -21517,6 +21737,9 @@ class LiveLeftoverState:
     os_env: Callable[[str], tuple[str, ...]] = field(default=lambda _name: ())
     mcp: Callable[[str], Mapping[str, Any]] = field(default=lambda _name: {})
     identity: Callable[[Path], str | None] = field(default=lambda _path: None)
+    release_identity: Callable[[Path], str | None] = field(default=lambda _path: None)
+    release_holders: Callable[[str], list[str]] = field(default=lambda _path: [])
+    executable_in_use: Callable[[Path], bool | None] = field(default=lambda _path: False)
 
     def wiring(self, relative: str) -> str | None:
         """Say where a hook file is still wired, reading the settings files through the view this state holds."""
@@ -21549,11 +21772,15 @@ class LiveLeftoverState:
                 CLI keeps in the profile's own .claude.json.
 
         Returns:
-            The readers; the holders of a destination, the wiring of a hook
-            file, a variable and a server are read as they are at each call.
+            The readers; the holders of a destination or a release file, the
+            wiring of a hook file, a variable, a server and the running
+            processes are read as they are at each call.
         """
         def _holders(dest: str) -> list[str]:
             return _destinations_recorded_elsewhere(home_dir, profile_dir).get(_normalize_config_dir_key(dest), [])
+
+        def _release_holders(path: str) -> list[str]:
+            return _release_files_recorded_elsewhere(home_dir, profile_dir).get(_destination_key(path), [])
 
         def _references(relative: str, view: Mapping[Path, dict[str, Any]]) -> str | None:
             return _hook_file_references(
@@ -21577,6 +21804,9 @@ class LiveLeftoverState:
             os_env=read_os_env_variable,
             mcp=lambda name: _live_mcp_registrations(name, profile_dir if isolated else None),
             identity=entry_identity,
+            release_identity=release_file_identity,
+            release_holders=_release_holders,
+            executable_in_use=executable_in_use,
         )
 
 
@@ -22605,9 +22835,10 @@ def _recorded_leftover_candidates(manifest: dict[str, Any], claude_dir: Path) ->
 
     Returns:
         The items of files_written, machine_wide_destinations,
-        settings_written, os_env_written, mcp_servers and the leftovers
-        field's items, each read only in its current shape; a machine-wide
-        binary control, in the settings env object or in the OS
+        settings_written, os_env_written, mcp_servers, the release file
+        claude_code_binary records (_release_record_items()) and the
+        leftovers field's items, each read only in its current shape; a
+        machine-wide binary control, in the settings env object or in the OS
         environment, is never one.
     """
     records: list[object] = [
@@ -22627,6 +22858,7 @@ def _recorded_leftover_candidates(manifest: dict[str, Any], claude_dir: Path) ->
     records.extend(cast(list[object], manifest.get(SETTINGS_WRITTEN_KEY) or []))
     records.extend(_os_env_record_items(manifest))
     records.extend(_mcp_server_record_items(manifest))
+    records.extend(_release_record_items(manifest))
     leftovers = manifest.get(LEFTOVERS_MANIFEST_KEY)
     if isinstance(leftovers, dict):
         records.extend(cast(list[object], cast(dict[str, Any], leftovers).get('items') or []))
@@ -22668,6 +22900,29 @@ def _mcp_server_record_items(manifest: dict[str, Any]) -> list[object]:
                 for scope, digest in cast(dict[str, Any], digests).items()
             )
     return items
+
+
+def _release_record_items(manifest: dict[str, Any]) -> list[object]:
+    """Read the Claude Code release file a manifest's profile ran as its own, as a leftover record.
+
+    Args:
+        manifest: The profile's manifest.
+
+    Returns:
+        The record of the file claude_code_binary names when the profile
+        itself installed it (its owner); none for the source's file a profile
+        that links content runs, and none for a record of another shape.
+    """
+    try:
+        record = profile_release_record(manifest)
+    except ValueError:
+        return []
+    if record is None or record.owner != manifest.get('name'):
+        return []
+    return [{
+        'kind': LEFTOVER_CLAUDE_CODE_BINARY, 'path': str(record.path), 'version': record.version,
+        'identity': record.identity,
+    }]
 
 
 def _machine_leftover_entry(item: LeftoverItem, live: LiveLeftoverState) -> LeftoverEntry:
@@ -22723,6 +22978,62 @@ def _dependency_leftover_entry(item: LeftoverItem, profile_dir: Path, live: Live
     return LeftoverEntry(item, LEFTOVER_REMOVABLE if identity == item.sha256 else LEFTOVER_CHANGED)
 
 
+def _release_files_moved_aside(path: Path) -> list[Path]:
+    """List the copies of a release file a replace moved aside beside it.
+
+    Windows lets a running executable be renamed but not replaced, so a
+    replace moves it to ``<name>.old`` or ``<name>.old.<n>`` (see
+    _rename_running_file_aside()), where it stays while a process runs it.
+
+    Args:
+        path: The release file.
+
+    Returns:
+        The copies, in name order; none when the directory cannot be read.
+    """
+    pattern = re.compile(re.escape(path.name) + r'\.old(\.\d+)?', re.IGNORECASE)
+    try:
+        names = sorted(os.listdir(path.parent))
+    except OSError:
+        return []
+    return [path.parent / name for name in names if pattern.fullmatch(name)]
+
+
+def _release_leftover_entry(item: LeftoverItem, live: LiveLeftoverState) -> LeftoverEntry:
+    """Find what a Claude Code release file the profile no longer runs is now.
+
+    Args:
+        item: The release file.
+        live: The live readers.
+
+    Returns:
+        Gone when nothing is at the path; changed for another identity (a
+        file written or replaced since); held while another installed
+        profile's manifest records the file as the release it runs, or while
+        a running process executes the file or a copy a replace moved aside
+        from it; unreadable when the path, another manifest or the running
+        processes cannot be read; removable otherwise.
+    """
+    path = Path(item.path)
+    try:
+        identity = live.release_identity(path)
+        if identity is None:
+            return LeftoverEntry(item, LEFTOVER_GONE)
+        if identity != item.sha256:
+            return LeftoverEntry(item, LEFTOVER_CHANGED)
+        holders = live.release_holders(item.path)
+    except LeftoverReadError as e:
+        return LeftoverEntry(item, LEFTOVER_UNREADABLE, str(e))
+    if holders:
+        return LeftoverEntry(item, LEFTOVER_HELD, f'still run by profile {", ".join(holders)}')
+    in_use = [live.executable_in_use(candidate) for candidate in (path, *_release_files_moved_aside(path))]
+    if True in in_use:
+        return LeftoverEntry(item, LEFTOVER_HELD, LEFTOVER_IN_USE)
+    if None in in_use:
+        return LeftoverEntry(item, LEFTOVER_UNREADABLE, LEFTOVER_PROCESSES_UNREADABLE)
+    return LeftoverEntry(item, LEFTOVER_REMOVABLE)
+
+
 def _leftover_entry(
     item: LeftoverItem,
     profile_dir: Path,
@@ -22741,7 +23052,8 @@ def _leftover_entry(
 
     Returns:
         The entry: for a dependency entry what
-        _dependency_leftover_entry() finds; for a variable or a server what
+        _dependency_leftover_entry() finds; for a release file what
+        _release_leftover_entry() finds; for a variable or a server what
         _machine_leftover_entry() finds; for a settings item what
         settings_item_state() finds, unreadable when settings.json cannot be
         read; for a file or a
@@ -22759,6 +23071,8 @@ def _leftover_entry(
         return settings_item_state(item, content, written=written or PlannedRecords())
     if item.kind == LEFTOVER_DEPENDENCY_ENTRY:
         return _dependency_leftover_entry(item, profile_dir, live)
+    if item.kind == LEFTOVER_CLAUDE_CODE_BINARY:
+        return _release_leftover_entry(item, live)
     if not item.has_path():
         return _machine_leftover_entry(item, live)
     if item.kind == LEFTOVER_FILE and live.under_link(item.path):
@@ -22833,9 +23147,10 @@ def _hold_with_wired_hook_files(
 
 
 def _leftover_order(entry: LeftoverEntry) -> tuple[int, str]:
-    """Order leftovers for the summary: files, destinations, settings.json items, variables, servers, dependency entries."""
+    """Order leftovers: files, destinations, settings.json items, variables, servers, dependency entries, releases."""
     kinds = {
         LEFTOVER_FILE: 0, LEFTOVER_DESTINATION: 1, LEFTOVER_OS_ENV: 3, LEFTOVER_MCP_SERVER: 4, LEFTOVER_DEPENDENCY_ENTRY: 5,
+        LEFTOVER_CLAUDE_CODE_BINARY: 6,
     }
     return kinds.get(entry.item.kind, 2), entry.item.key()[1]
 
@@ -23061,8 +23376,26 @@ def _remove_dependency_entry(path: Path) -> None:
         path.unlink()
 
 
+def _remove_release_file(path: Path) -> None:
+    """Remove a Claude Code release file a profile no longer runs, with what it leaves beside it.
+
+    The copies a replace moved aside go first and the file itself last, so a
+    copy that cannot be removed stops the removal while the file is still
+    there to be found by the next run. Then the bin directory goes when the
+    removal left it empty; a directory holding anything else stays.
+
+    Args:
+        path: The release file.
+    """
+    for moved in _release_files_moved_aside(path):
+        moved.unlink()
+    path.unlink()
+    if not any(path.parent.iterdir()):
+        path.parent.rmdir()
+
+
 def _remove_leftover(entry: LeftoverEntry, profile_dir: Path) -> str | None:
-    """Remove one leftover file, destination or dependency entry.
+    """Remove one leftover file, destination, dependency entry or release file.
 
     Args:
         entry: The leftover, found removable an instant before.
@@ -23075,6 +23408,8 @@ def _remove_leftover(entry: LeftoverEntry, profile_dir: Path) -> str | None:
     try:
         if entry.item.kind == LEFTOVER_DEPENDENCY_ENTRY:
             _remove_dependency_entry(path)
+        elif entry.item.kind == LEFTOVER_CLAUDE_CODE_BINARY:
+            _remove_release_file(path)
         else:
             path.unlink()
     except OSError as e:
@@ -23238,7 +23573,7 @@ def _leftover_step_outcome(
     written: PlannedRecords,
     profile_dir: Path,
 ) -> LeftoverOutcome:
-    """Decide and carry out what Step 23 does with one leftover file or destination, as found an instant before.
+    """Decide and carry out what Step 23 does with one leftover at a path, as found an instant before.
 
     Args:
         entry: The leftover with the state Step 23 found.
@@ -23343,9 +23678,10 @@ def run_leftovers_step(
     settings.json as their removal leaves it: a hook file and the hook group
     wiring it leave together. The OS environment variables follow, with one
     call of the OS environment writer for all, then the MCP server
-    registrations, and the dependency entries an earlier run listed last; a
-    dependency entry whose command failed in this run stays, and the ones
-    Step 6 of this run listed are never removed by it.
+    registrations, the dependency entries an earlier run listed, and last
+    the Claude Code release file the profile no longer runs; a dependency
+    entry whose command failed in this run stays, and the ones Step 6 of
+    this run listed are never removed by it.
 
     Args:
         report: The leftovers the run found before consent, or None for a
@@ -23415,8 +23751,17 @@ def run_leftovers_step(
             )
             for entry in looked_at if entry.item.kind == LEFTOVER_DEPENDENCY_ENTRY
         ]
+        release_outcomes = [
+            _leftover_step_outcome(
+                _leftover_entry(entry.item, profile_dir, live), written=written, profile_dir=profile_dir,
+            )
+            for entry in looked_at if entry.item.kind == LEFTOVER_CLAUDE_CODE_BINARY
+        ]
         removal = LeftoverRemoval(
-            outcomes=(*settings_outcomes, *path_outcomes, *os_env_outcomes, *mcp_outcomes, *dependency_outcomes),
+            outcomes=(
+                *settings_outcomes, *path_outcomes, *os_env_outcomes, *mcp_outcomes, *dependency_outcomes,
+                *release_outcomes,
+            ),
         )
     _record_manifest_leftovers(manifest_path, leftovers_manifest_record(report, run_at=run_at, removal=removal))
     return removal
@@ -29335,6 +29680,10 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 planned=planned_records(
                     config, target_config_dir, claude_dir=home_dir / '.claude', reroot=reroot,
                     base=not primary_command_name,
+                    release_binary=(
+                        profile_release_binary(target_config_dir)
+                        if runs_profile_release(config) and dependent_of is None else None
+                    ),
                 ),
                 live=pre_consent_live,
                 claude_dir=home_dir / '.claude',
