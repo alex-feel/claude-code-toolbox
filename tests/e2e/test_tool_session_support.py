@@ -8,6 +8,7 @@ binary.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -103,9 +104,25 @@ def test_denied_tools_reads_the_result_denials() -> None:
 
 
 def test_wait_returns_the_parsed_run_with_stdin_closed(tmp_path: Path, server: FakeAnthropicServer) -> None:
-    """A finished session yields its exit code and stream-json; its standard input is at its end from the start."""
-    with _session(tmp_path, server, _FINISHED_SESSION) as session:
-        run = session.wait()
+    """A finished session yields its exit code and stream-json; its standard input is at its end from the start.
+
+    The test's own standard input is an open pipe nothing writes to while
+    the session starts, as a terminal or a calling process can hand it, so
+    a session that inherited it would wait for input instead of finishing.
+    """
+    read_end, write_end = os.pipe()
+    saved_stdin = os.dup(0)
+    try:
+        os.dup2(read_end, 0)
+        try:
+            session = _session(tmp_path, server, _FINISHED_SESSION)
+        finally:
+            os.dup2(saved_stdin, 0)
+        with session:
+            run = session.wait(timeout=30)
+    finally:
+        for descriptor in (saved_stdin, read_end, write_end):
+            os.close(descriptor)
 
     assert run.returncode == 0, run.describe()
     assert run.init is not None
