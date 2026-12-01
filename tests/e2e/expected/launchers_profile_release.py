@@ -3,7 +3,7 @@
 The profile is ``golden-cmd`` in ``~/.claude/golden-cmd`` with its release at
 ``~/.claude/golden-cmd/bin/claude`` (``claude.exe`` on Windows). Its launch.sh
 is the default rendering of the same variant (``DEFAULT_RENDERINGS``) with
-PROFILE_RELEASE_BLOCKS in place of MACHINE_BINARY_BLOCK: the release's path,
+PROFILE_RELEASE_BLOCKS in place of MACHINE_BINARY_BLOCKS: the release's path,
 the check that the file is there, its directory first on PATH (and on
 ORIGINAL_PATH on Windows) and the exported update controls.
 """
@@ -11,11 +11,59 @@ ORIGINAL_PATH on Windows) and the exported update controls.
 from tests.e2e.expected.launchers import DEFAULT_RENDERINGS
 
 # The block every launch.sh of a profile that runs the machine's Claude Code
-# carries right after the env loader.
-MACHINE_BINARY_BLOCK = '''# Start Claude Code from PATH
+# carries right after the env loader, per platform prefix of the
+# DEFAULT_RENDERINGS keys.
+MACHINE_BINARY_BLOCKS: dict[str, str] = {
+    'unix': r'''# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
 CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
 
-'''
+''',
+    'windows': r'''# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
+CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$(cygpath -u -p "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS" 2>/dev/null ||
+    printf '%s' "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS"):"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+      if [ -n "${ORIGINAL_PATH:-}" ]; then
+        KEPT_PATH=":$ORIGINAL_PATH:"
+        KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+        KEPT_PATH="${KEPT_PATH#:}"
+        export ORIGINAL_PATH="${KEPT_PATH%:}"
+      fi
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
+
+''',
+}
 
 # The block in its place for a profile that runs its own release, per
 # platform prefix of the DEFAULT_RENDERINGS keys.
@@ -29,6 +77,10 @@ if [ ! -x "$CLAUDE_BIN" ]; then
   exit 1
 fi
 export PATH="$HOME/.claude/golden-cmd/bin:$PATH"
+# List the directory, so a profile of the machine's binary started from
+# this session leaves it out of PATH again.
+RELEASE_DIRS="${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}"
+export CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS="${RELEASE_DIRS:+$RELEASE_DIRS:}$HOME/.claude/golden-cmd/bin"
 export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1
 
 ''',
@@ -47,6 +99,13 @@ export PATH="$CLAUDE_BIN_DIR:$PATH"
 if [ -n "${ORIGINAL_PATH:-}" ]; then
   export ORIGINAL_PATH="$CLAUDE_BIN_DIR:$ORIGINAL_PATH"
 fi
+# List the directory, so a profile of the machine's binary started from
+# this session leaves it out of PATH again.
+RELEASE_DIRS="${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}"
+if [ -n "$RELEASE_DIRS" ]; then
+  RELEASE_DIRS="$(cygpath -u -p "$RELEASE_DIRS" 2>/dev/null || printf '%s' "$RELEASE_DIRS")"
+fi
+export CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS="${RELEASE_DIRS:+$RELEASE_DIRS:}$CLAUDE_BIN_DIR"
 export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1
 
 ''',
@@ -64,5 +123,6 @@ def profile_release_rendering(key: str) -> str:
         replaced by the profile-release block of its platform.
     """
     default = DEFAULT_RENDERINGS[key]
-    assert default.count(MACHINE_BINARY_BLOCK) == 1, f'{key} lacks the machine-binary block'
-    return default.replace(MACHINE_BINARY_BLOCK, PROFILE_RELEASE_BLOCKS[key.split('/', 1)[0]])
+    platform_key = key.split('/', 1)[0]
+    assert default.count(MACHINE_BINARY_BLOCKS[platform_key]) == 1, f'{key} lacks the machine-binary block'
+    return default.replace(MACHINE_BINARY_BLOCKS[platform_key], PROFILE_RELEASE_BLOCKS[platform_key])

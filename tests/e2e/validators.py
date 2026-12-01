@@ -21,6 +21,7 @@ from typing import cast
 
 from scripts.setup_environment import FIRST_ARGUMENT_COMMANDS_GUARD
 from scripts.setup_environment import HOME_FOLDER_SETTINGS_GUARD
+from scripts.setup_environment import PROFILE_RELEASE_DIRS_VARIABLE
 from scripts.setup_environment import WINDOWS_SLASH_ARGUMENTS_GUARD
 from scripts.setup_environment import WINDOWS_WORKING_DIRECTORY_SPELLING_GUARD
 from scripts.setup_environment import _hook_file_basename
@@ -990,18 +991,29 @@ def validate_launcher_script(
 # off Claude Code's updates and its IDE extension install.
 PROFILE_RELEASE_EXPORTS = 'export DISABLE_AUTOUPDATER=1 DISABLE_UPDATES=1 CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1'
 
+# What the machine-binary block runs to leave the listed release directories
+# out of PATH, and on Windows out of ORIGINAL_PATH, and to forget the list.
+MACHINE_BINARY_DROPS = (
+    'KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}',
+    'export PATH="${KEPT_PATH%:}"',
+    f'unset {PROFILE_RELEASE_DIRS_VARIABLE}',
+)
+WINDOWS_MACHINE_BINARY_DROPS = (f'cygpath -u -p "${PROFILE_RELEASE_DIRS_VARIABLE}"', 'export ORIGINAL_PATH="${KEPT_PATH%:}"')
+
 
 def validate_launcher_runs_profile_release(launch_sh: Path, *, binary: str | None, windows: bool) -> list[str]:
     """Validate which Claude Code launch.sh starts, and what it sets up for a profile's own release.
 
     Every launch.sh assigns CLAUDE_BIN exactly once, before every guard and
     every line that runs claude, and names claude only through it. A profile
-    that runs the machine's binary assigns ``CLAUDE_BIN=claude`` and exports
-    no update control. A profile that runs its own release assigns the
-    release file's spelling and, in the same block, stops with the remedy
-    when the file is missing, puts its directory first on PATH (on Windows
-    also on ORIGINAL_PATH) and exports the update controls once. No launcher
-    exports FORCE_AUTOUPDATE_PLUGINS.
+    that runs the machine's binary assigns ``CLAUDE_BIN=claude``, exports no
+    update control and, in the same block, leaves the release directories
+    PROFILE_RELEASE_DIRS_VARIABLE lists out of PATH (on Windows also out of
+    ORIGINAL_PATH) and unsets the list. A profile that runs its own release
+    assigns the release file's spelling and, in the same block, stops with
+    the remedy when the file is missing, puts its directory first on PATH (on
+    Windows also on ORIGINAL_PATH), appends it to the list and exports the
+    update controls once. No launcher exports FORCE_AUTOUPDATE_PLUGINS.
 
     Args:
         launch_sh: The generated launch.sh.
@@ -1036,12 +1048,18 @@ def validate_launcher_runs_profile_release(launch_sh: Path, *, binary: str | Non
         errors.append(f'{launch_sh}: lines run claude by name instead of "$CLAUDE_BIN": {bare}')
     if 'FORCE_AUTOUPDATE_PLUGINS' in content:
         errors.append(f'{launch_sh}: exports FORCE_AUTOUPDATE_PLUGINS')
-    if binary is None:
-        if PROFILE_RELEASE_EXPORTS in content or 'ORIGINAL_PATH' in content:
-            errors.append(f'{launch_sh}: a machine-binary launcher sets up a profile release')
-        return errors
     block_end = content.index('\n\n', assigned + 1)
     block = content[assigned:block_end]
+    if binary is None:
+        if PROFILE_RELEASE_EXPORTS in content or ':$PATH"' in block or ':$ORIGINAL_PATH"' in block:
+            errors.append(f'{launch_sh}: a machine-binary launcher sets up a profile release')
+        drops = [*MACHINE_BINARY_DROPS, *(WINDOWS_MACHINE_BINARY_DROPS if windows else ())]
+        errors.extend(
+            f'{launch_sh}: the machine-binary block lacks {fragment!r}' for fragment in drops if fragment not in block
+        )
+        if not windows and 'ORIGINAL_PATH' in content:
+            errors.append(f'{launch_sh}: a Unix launcher touches ORIGINAL_PATH')
+        return errors
     test = '-f' if windows else '-x'
     fragments = [
         f'if [ ! {test} "$CLAUDE_BIN" ]; then',
@@ -1049,12 +1067,15 @@ def validate_launcher_runs_profile_release(launch_sh: Path, *, binary: str | Non
         '  exit 1',
         'export PATH="$CLAUDE_BIN_DIR:$PATH"' if windows else 'export PATH="',
         PROFILE_RELEASE_EXPORTS,
+        f'export {PROFILE_RELEASE_DIRS_VARIABLE}="${{RELEASE_DIRS:+$RELEASE_DIRS:}}',
     ]
     if windows:
-        fragments.append('export ORIGINAL_PATH="$CLAUDE_BIN_DIR:$ORIGINAL_PATH"')
+        fragments += ['export ORIGINAL_PATH="$CLAUDE_BIN_DIR:$ORIGINAL_PATH"', 'cygpath -u -p "$RELEASE_DIRS"']
     errors.extend(
         f'{launch_sh}: the profile-release block lacks {fragment!r}' for fragment in fragments if fragment not in block
     )
+    if f'unset {PROFILE_RELEASE_DIRS_VARIABLE}' in content:
+        errors.append(f'{launch_sh}: a profile-release launcher drops the release directories of the session')
     if content.count(PROFILE_RELEASE_EXPORTS) != 1:
         errors.append(f'{launch_sh}: expected the update-control exports exactly once')
     return errors

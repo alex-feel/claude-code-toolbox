@@ -176,8 +176,16 @@ class TestBlockText:
     """What each block holds and leaves out."""
 
     @pytest.mark.parametrize('windows', [True, False], ids=['windows', 'unix'])
-    def test_machine_binary_block_names_claude_from_path(self, windows: bool) -> None:
-        assert _claude_binary_block(None, windows=windows) == '# Start Claude Code from PATH\nCLAUDE_BIN=claude\n\n'
+    def test_machine_binary_block_names_claude_from_path_and_exports_no_control(self, windows: bool) -> None:
+        block = _claude_binary_block(None, windows=windows)
+
+        assert block.splitlines().count('CLAUDE_BIN=claude') == 1
+        assert block.count('CLAUDE_BIN=') == 1
+        assert block.endswith('\nfi\n\n')
+        assert ('ORIGINAL_PATH' in block) is windows
+        assert ('cygpath' in block) is windows
+        for name in CONTROL_NAMES:
+            assert name not in block
 
     @pytest.mark.parametrize('windows', [True, False], ids=['windows', 'unix'])
     def test_own_release_block_exports_every_update_control_and_nothing_for_plugins(

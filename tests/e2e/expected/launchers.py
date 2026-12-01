@@ -27,8 +27,25 @@ export CLAUDE_CONFIG_DIR="$HOME/.claude/golden-cmd"
 ENV_FILE="$HOME/.claude/golden-cmd/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-# Start Claude Code from PATH
+# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
 CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
 
 SETTINGS_PATH="$HOME/.claude/golden-cmd/config.json"
 
@@ -92,8 +109,25 @@ export CLAUDE_CONFIG_DIR="$HOME/.claude/golden-cmd"
 ENV_FILE="$HOME/.claude/golden-cmd/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-# Start Claude Code from PATH
+# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
 CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
 
 SETTINGS_PATH="$HOME/.claude/golden-cmd/config.json"
 PROMPT_PATH="$HOME/.claude/golden-cmd/prompts/golden-prompt.md"
@@ -239,8 +273,25 @@ export CLAUDE_CONFIG_DIR="$HOME/.claude/golden-cmd"
 ENV_FILE="$HOME/.claude/golden-cmd/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-# Start Claude Code from PATH
+# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
 CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
 
 SETTINGS_PATH="$HOME/.claude/golden-cmd/config.json"
 PROMPT_PATH="$HOME/.claude/golden-cmd/prompts/golden-prompt.md"
@@ -456,8 +507,32 @@ export CLAUDE_CONFIG_DIR="$HOME/.claude/golden-cmd"
 ENV_FILE="$HOME/.claude/golden-cmd/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-# Start Claude Code from PATH
+# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
 CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$(cygpath -u -p "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS" 2>/dev/null ||
+    printf '%s' "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS"):"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+      if [ -n "${ORIGINAL_PATH:-}" ]; then
+        KEPT_PATH=":$ORIGINAL_PATH:"
+        KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+        KEPT_PATH="${KEPT_PATH#:}"
+        export ORIGINAL_PATH="${KEPT_PATH%:}"
+      fi
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
 
 # Get Windows path for settings
 SETTINGS_WIN="$(cygpath -m "$HOME/.claude/golden-cmd/config.json" 2>/dev/null ||
@@ -546,8 +621,32 @@ export CLAUDE_CONFIG_DIR="$HOME/.claude/golden-cmd"
 ENV_FILE="$HOME/.claude/golden-cmd/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-# Start Claude Code from PATH
+# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
 CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$(cygpath -u -p "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS" 2>/dev/null ||
+    printf '%s' "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS"):"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+      if [ -n "${ORIGINAL_PATH:-}" ]; then
+        KEPT_PATH=":$ORIGINAL_PATH:"
+        KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+        KEPT_PATH="${KEPT_PATH#:}"
+        export ORIGINAL_PATH="${KEPT_PATH%:}"
+      fi
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
 
 # Get Windows path for settings
 SETTINGS_WIN="$(cygpath -m "$HOME/.claude/golden-cmd/config.json" 2>/dev/null ||
@@ -722,8 +821,32 @@ export CLAUDE_CONFIG_DIR="$HOME/.claude/golden-cmd"
 ENV_FILE="$HOME/.claude/golden-cmd/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-# Start Claude Code from PATH
+# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
 CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$(cygpath -u -p "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS" 2>/dev/null ||
+    printf '%s' "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS"):"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+      if [ -n "${ORIGINAL_PATH:-}" ]; then
+        KEPT_PATH=":$ORIGINAL_PATH:"
+        KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+        KEPT_PATH="${KEPT_PATH#:}"
+        export ORIGINAL_PATH="${KEPT_PATH%:}"
+      fi
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
 
 # Get Windows path for settings
 SETTINGS_WIN="$(cygpath -m "$HOME/.claude/golden-cmd/config.json" 2>/dev/null ||

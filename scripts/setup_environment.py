@@ -26415,12 +26415,90 @@ class ProfileBinary(NamedTuple):
     owner: str
 
 
-# Block of a launch.sh that starts the Claude Code PATH resolves: the
-# machine's binary, which the setup installs for every profile that runs it.
-MACHINE_CLAUDE_BINARY_BLOCK = '''# Start Claude Code from PATH
-CLAUDE_BIN=claude
+# Variable the launch.sh of a profile that runs its own release appends its
+# release's directory to, after putting the directory first on PATH. The
+# launch.sh of a profile that runs the machine's binary, started from such a
+# session, leaves each listed directory out of PATH again and unsets it.
+PROFILE_RELEASE_DIRS_VARIABLE = 'CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS'
 
-'''
+
+def _drop_release_dir_lines(variable: str, indent: str) -> list[str]:
+    """Render the lines that remove the first entry equal to $RELEASE_DIR from a PATH-like variable.
+
+    The list is wrapped in colons, so the first and the last entry match like
+    any other and an empty entry, which names the working directory, stays;
+    the quoted pattern matches the directory literally.
+
+    Args:
+        variable: PATH or ORIGINAL_PATH.
+        indent: The indentation of each line.
+
+    Returns:
+        The lines.
+    """
+    return [
+        f'{indent}KEPT_PATH=":${variable}:"',
+        f'{indent}KEPT_PATH=${{KEPT_PATH/":$RELEASE_DIR:"/:}}',
+        f'{indent}KEPT_PATH="${{KEPT_PATH#:}}"',
+        f'{indent}export {variable}="${{KEPT_PATH%:}}"',
+    ]
+
+
+def _machine_claude_binary_block(*, windows: bool) -> str:
+    """Render the launch.sh block of a profile that runs the machine's Claude Code binary.
+
+    The block names claude, which PATH resolves. Started from the session of
+    a profile that runs its own release, whose launcher put that release's
+    directory first on PATH and listed it in PROFILE_RELEASE_DIRS_VARIABLE,
+    it removes one PATH entry per listed directory (on Windows also one
+    ORIGINAL_PATH entry, from which a Git Bash login shell rebuilds PATH)
+    and unsets the list, so this launcher and its session's hooks and Bash
+    tool find the machine's binary, while an entry a user put on PATH as well
+    stays. On Windows the list arrives in the spelling Git Bash gave it for a
+    native process (``C:/a``, or ``C:\\a;C:\\b``), which ``cygpath -u -p``
+    turns back into PATH's spelling.
+
+    Args:
+        windows: Whether the block is for the Windows launch.sh, which runs
+            under Git Bash.
+
+    Returns:
+        The block, ending with a blank line.
+    """
+    listed = PROFILE_RELEASE_DIRS_VARIABLE
+    if windows:
+        read = [
+            f'  RELEASE_DIRS="$(cygpath -u -p "${listed}" 2>/dev/null ||',
+            f'    printf \'%s\' "${listed}"):"',
+        ]
+    else:
+        read = [f'  RELEASE_DIRS="${listed}:"']
+    drop = _drop_release_dir_lines('PATH', '      ')
+    if windows:
+        drop += [
+            '      if [ -n "${ORIGINAL_PATH:-}" ]; then',
+            *_drop_release_dir_lines('ORIGINAL_PATH', '        '),
+            '      fi',
+        ]
+    lines = [
+        "# Start Claude Code from PATH: the machine's binary. Started from the session of",
+        '# a profile that runs its own release, leave out of PATH each directory that',
+        f'# launcher put first on it and listed in {listed},',
+        "# so this session finds the machine's binary too; an entry you put there stays.",
+        'CLAUDE_BIN=claude',
+        f'if [ -n "${{{listed}:-}}" ]; then',
+        *read,
+        '  while [ -n "$RELEASE_DIRS" ]; do',
+        '    RELEASE_DIR="${RELEASE_DIRS%%:*}"',
+        '    RELEASE_DIRS="${RELEASE_DIRS#*:}"',
+        '    if [ -n "$RELEASE_DIR" ]; then',
+        *drop,
+        '    fi',
+        '  done',
+        f'  unset {listed}',
+        'fi',
+    ]
+    return '\n'.join(lines) + '\n\n'
 
 
 def _claude_binary_block(claude_binary: ProfileBinary | None, *, windows: bool) -> str:
@@ -26439,8 +26517,12 @@ def _claude_binary_block(claude_binary: ProfileBinary | None, *, windows: bool) 
     from which a Git Bash login shell such as the Bash tool's rebuilds PATH,
     in the POSIX spelling cygpath gives, because the mixed ``C:/...``
     spelling of a directory outside the home would split PATH at its colon.
-    The exports live here and never in an env loader, which people source by
-    hand into shells where a plain claude runs.
+    The block appends the directory to PROFILE_RELEASE_DIRS_VARIABLE, so a
+    profile of the machine's binary started from the session leaves it out
+    of PATH again (_machine_claude_binary_block()); on Windows the list it
+    inherited through a native process is first turned back into PATH's
+    spelling. The exports live here and never in an env loader, which people
+    source by hand into shells where a plain claude runs.
 
     Args:
         claude_binary: The profile's release file, or None for a profile that
@@ -26452,7 +26534,7 @@ def _claude_binary_block(claude_binary: ProfileBinary | None, *, windows: bool) 
         The block, ending with a blank line.
     """
     if claude_binary is None:
-        return MACHINE_CLAUDE_BINARY_BLOCK
+        return _machine_claude_binary_block(windows=windows)
     binary = _spell_posix_path(claude_binary.path)
     directory = _spell_posix_path(claude_binary.path.parent)
     owner = _escape_bash_double_quoted(claude_binary.owner)
@@ -26475,9 +26557,23 @@ def _claude_binary_block(claude_binary: ProfileBinary | None, *, windows: bool) 
             'if [ -n "${ORIGINAL_PATH:-}" ]; then',
             '  export ORIGINAL_PATH="$CLAUDE_BIN_DIR:$ORIGINAL_PATH"',
             'fi',
+            "# List the directory, so a profile of the machine's binary started from",
+            '# this session leaves it out of PATH again.',
+            f'RELEASE_DIRS="${{{PROFILE_RELEASE_DIRS_VARIABLE}:-}}"',
+            'if [ -n "$RELEASE_DIRS" ]; then',
+            '  RELEASE_DIRS="$(cygpath -u -p "$RELEASE_DIRS" 2>/dev/null || printf \'%s\' "$RELEASE_DIRS")"',
+            'fi',
+            f'export {PROFILE_RELEASE_DIRS_VARIABLE}="${{RELEASE_DIRS:+$RELEASE_DIRS:}}$CLAUDE_BIN_DIR"',
         ]
     else:
-        lines.append(f'export PATH="{directory}:$PATH"')
+        listed = PROFILE_RELEASE_DIRS_VARIABLE
+        lines += [
+            f'export PATH="{directory}:$PATH"',
+            "# List the directory, so a profile of the machine's binary started from",
+            '# this session leaves it out of PATH again.',
+            f'RELEASE_DIRS="${{{listed}:-}}"',
+            f'export {listed}="${{RELEASE_DIRS:+$RELEASE_DIRS:}}{directory}"',
+        ]
     lines.append('export ' + ' '.join(f'{name}={value}' for name, value in PROFILE_RELEASE_CONTROLS))
     return '\n'.join(lines) + '\n\n'
 
