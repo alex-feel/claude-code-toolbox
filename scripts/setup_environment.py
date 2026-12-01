@@ -5570,9 +5570,11 @@ def _other_profile_pins(
     recognized as its own rather than counted as another profile. A manifest
     the same invocation rewrites to this run's configuration -- the stale
     source a dependent run refreshes first, the dependents that refresh
-    covers (SourceRefresh.covered_profiles()), and this profile's own content
-    dependents, which its Step 24 refreshes -- is skipped like the run's own,
-    because the pin it records is the one this run is replacing.
+    covers (SourceRefresh.covered_profiles()), this profile's own content
+    dependents, which its Step 24 refreshes, and the dependent whose run
+    started the refresh of its stale source, which installs itself once
+    that source's run returns -- is skipped like the run's own, because the
+    pin it records is the one this run is replacing.
 
     An absent manifest records no profile and counts as unpinned, as does a
     manifest that carries no pin. A manifest or profile directory that
@@ -6165,9 +6167,11 @@ def find_stale_controls_in_other_profiles(
             _collect_user_declared_control_keys().
         refreshed: Display names of the profiles the same command
             refreshes with this run's configuration and has not refreshed
-            yet when the listing is read: this run's content dependents,
+            yet when the listing is read: this run's content dependents and
+            the dependent a --for-dependent or --pending-profile value names,
             and before consent the stale source a dependent run refreshes
-            first. Compared case-insensitively.
+            first with the other dependents that source's run refreshes.
+            Compared case-insensitively.
 
     Returns:
         One entry per file holding at least one stale control, base profile
@@ -17464,8 +17468,16 @@ RUN_ALL_COMMANDS_FLAG = '--run-all-commands'
 # The hidden argument a dependent run adds, beside --child-run, to the
 # refresh of its stale source: the named dependent installs itself once the
 # source's run returns, so the source's Step 24 refreshes every other
-# dependent and leaves that one out
+# dependent and leaves that one out, and the source's run neither reads its
+# pin nor lists its copies of the update controls
 FOR_DEPENDENT_FLAG = '--for-dependent'
+
+# The hidden argument such a source run adds, beside --child-run, to each
+# other dependent its Step 24 refreshes: it names the dependent that installs
+# itself once the source's run returns, whose manifest still records the
+# configuration the command replaces, so the child neither reads its pin nor
+# lists its copies of the update controls
+PENDING_PROFILE_FLAG = '--pending-profile'
 
 # The second --command-names entry that drops every alias of a profile:
 # NAME,none installs the profile NAME under that one command
@@ -20119,6 +20131,7 @@ def refresh_dependents(
     source_commands: frozenset[str] = frozenset(),
     run_all_commands: bool = False,
     remove_leftovers: bool = False,
+    pending_profile: str | None = None,
 ) -> list[DependentResult]:
     """Re-run every profile that links content from this one, each in its own child run.
 
@@ -20128,13 +20141,16 @@ def refresh_dependents(
     repository credential and CLAUDE_CONFIG_DIR removed from its environment,
     so a variable set for the source cannot change what a dependent installs.
     ``--child-run`` because this run's summary reports on every installed
-    profile, so the child lists none as unrefreshed; ``--skip-install``
-    because the source just installed the Claude Code its dependents run,
-    the machine's binary or the source's own release; ``--no-admin`` so no
-    child relaunches through UAC and exits 0 unobserved; ``--run-all-commands``
-    and ``--remove-leftovers`` when this run was given them, because the
-    child's environment lost their twins. Every dependent runs whatever the
-    others returned.
+    profile, so the child lists none as unrefreshed; ``--pending-profile
+    NAME`` after it when a dependent's run started this one to refresh its
+    stale source, so the child leaves that dependent's recorded pin and its
+    copies of the update controls to that dependent's own run;
+    ``--skip-install`` because the source just installed the Claude Code its
+    dependents run, the machine's binary or the source's own release;
+    ``--no-admin`` so no child relaunches through UAC and exits 0
+    unobserved; ``--run-all-commands`` and ``--remove-leftovers`` when this
+    run was given them, because the child's environment lost their twins.
+    Every dependent runs whatever the others returned.
 
     Args:
         dependents: The profiles to refresh, from content_dependents().
@@ -20145,12 +20161,18 @@ def refresh_dependents(
         run_all_commands: Whether this run was given --run-all-commands.
         remove_leftovers: Whether this run was given --remove-leftovers,
             so each dependent removes its own leftovers in its Step 23.
+        pending_profile: The dependent that installs itself once this run
+            returns (the --for-dependent value), or None.
 
     Returns:
         One result per dependent, in order.
     """
     launch = [sys.executable, *_elevation_launch_args(__name__, sys.argv[0])]
-    child_flags = ['--yes', CHILD_RUN_FLAG, '--skip-install', '--no-admin']
+    child_flags = [
+        '--yes', CHILD_RUN_FLAG,
+        *([PENDING_PROFILE_FLAG, pending_profile] if pending_profile is not None else []),
+        '--skip-install', '--no-admin',
+    ]
     if run_all_commands:
         child_flags.append(RUN_ALL_COMMANDS_FLAG)
     if remove_leftovers:
@@ -28642,7 +28664,7 @@ def run_dependent_refresh_step(
         for_dependent: The dependent whose run started this one to refresh
             its stale source: it installs itself afterwards, so this step
             refreshes every other dependent and leaves it out, whatever
-            ``child_run`` says.
+            ``child_run`` says, and names it to each of them.
         source_commands: The dependency commands this run executes on this
             platform (see refresh_dependents()).
         run_all_commands: Whether this run was given --run-all-commands,
@@ -28664,7 +28686,7 @@ def run_dependent_refresh_step(
         print(f'{Colors.CYAN}Step 24: Refreshing {len(others)} other dependent profile(s): {names} {note}...{Colors.NC}')
         return refresh_dependents(
             others, source_commands=source_commands, run_all_commands=run_all_commands,
-            remove_leftovers=remove_leftovers,
+            remove_leftovers=remove_leftovers, pending_profile=for_dependent,
         )
     if child_run:
         print(f'{Colors.CYAN}Step 24: Dependent profiles are refreshed by the run that started this one{Colors.NC}')
@@ -30097,6 +30119,7 @@ def main() -> None:
     parser.add_argument(CHILD_RUN_FLAG, dest='child_run', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument(SCHEDULED_RUN_FLAG, dest='scheduled_run', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument(FOR_DEPENDENT_FLAG, dest='for_dependent', type=str, metavar='NAME', help=argparse.SUPPRESS)
+    parser.add_argument(PENDING_PROFILE_FLAG, dest='pending_profile', type=str, metavar='NAME', help=argparse.SUPPRESS)
     args = parser.parse_args()
     resolve_args(args)
 
@@ -30795,14 +30818,23 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # one does, this run keeps the controls in place instead of removing
         # them. The stale source this run refreshes first, and the dependents
         # that refresh covers, are rewritten to this configuration's pin before
-        # this profile installs, and this profile's own content dependents take
-        # its configuration in its Step 24 (the one whose run started this one
-        # in its own run right after), so their recorded pins are not read.
-        # The dependents and the stale source settle their own files in their
-        # own runs, so the summary lists no stale control in them; Step 16
-        # reads the source's files after its run and leaves out the dependents.
-        dependent_names = [profile.name for profile in dependents]
-        rewritten_profiles = [*dependent_names, *(source_refresh.covered_profiles() if source_refresh is not None else [])]
+        # this profile installs; this profile's own content dependents take
+        # its configuration in its Step 24; and the dependent whose run
+        # refreshes its stale source (--for-dependent in the source's run,
+        # --pending-profile in each other dependent the source's Step 24
+        # refreshes) installs itself once that run returns. Their recorded
+        # pins are not read. They settle their own files in their own runs,
+        # so the summary lists no stale control in them; Step 16 reads the
+        # files of the source and its other dependents after their runs and
+        # leaves out the profiles that run after this one. One of those other
+        # dependents still reads the recorded pin of another the source's
+        # Step 24 refreshes after it, so the copies it keeps for that pin
+        # show up in Step 16 alone.
+        settled_later = [
+            *(profile.name for profile in dependents),
+            *(name for name in (args.for_dependent, args.pending_profile) if name is not None),
+        ]
+        rewritten_profiles = [*settled_later, *(source_refresh.covered_profiles() if source_refresh is not None else [])]
         profile_pin_scan = _other_profile_pins(
             get_real_user_home(), primary_command_name, pending=frozenset(rewritten_profiles),
         )
@@ -31129,7 +31161,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             profile_dir=pre_consent_profile_dir,
             machine_pinned=machine_pinned,
             user_declared_keys=user_declared_control_keys,
-            refreshed=[*dependent_names, *([source_refresh.source] if source_refresh is not None else [])],
+            refreshed=rewritten_profiles,
         )
         plan.leftovers = leftover_report
         plan.remove_leftovers = remove_leftovers
@@ -31620,22 +31652,23 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # Step 16: Cleanup stale auto-update and IDE extension controls in
         # this profile's own files -- none for a profile that runs its own
         # release, whose files hold that release; stale copies in other
-        # profiles are listed and left alone, except in the content dependents
-        # this run's Step 24 refreshes.
+        # profiles are listed and left alone, except in the profiles whose
+        # runs in this command come after this one: the content dependents
+        # this run's Step 24 refreshes and the dependent that started it.
         if profile_mode:
             stale_controls_elsewhere = _keep_profile_release_controls(
                 machine_pinned=machine_pinned,
                 user_declared_keys=user_declared_control_keys,
                 profile_dir=isolated_config_dir,
                 runs=runs_text,
-                refreshed=dependent_names,
+                refreshed=settled_later,
             )
         else:
             stale_controls_elsewhere = _run_stale_controls_cleanup(
                 machine_pinned=machine_pinned,
                 user_declared_keys=user_declared_control_keys,
                 profile_dir=isolated_config_dir,
-                refreshed=dependent_names,
+                refreshed=settled_later,
             )
 
         # What this run wrote and chose, as Step 20 records it: a later

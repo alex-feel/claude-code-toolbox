@@ -1506,6 +1506,28 @@ class TestRefreshDependents:
             for name in ('team-2', 'team-3')
         ]
 
+    def test_the_dependent_that_installs_afterwards_is_named_to_every_child(self, tmp_path: Path) -> None:
+        """A source refreshed for a dependent names that dependent to each other dependent it refreshes."""
+        calls: list[list[str]] = []
+
+        def _run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with (
+            patch.object(setup_environment.subprocess, 'run', side_effect=_run),
+            patch('sys.argv', ['/repo/scripts/setup_environment.py', '--profile', 'team-1', '--for-dependent', 'team-4']),
+        ):
+            setup_environment.refresh_dependents(
+                self._dependents(tmp_path), pending_profile='team-4', remove_leftovers=True,
+            )
+        script = '/repo/scripts/setup_environment.py'
+        assert calls == [
+            [sys.executable, script, '--profile', name, '--yes', '--child-run', '--pending-profile', 'team-4',
+             '--skip-install', '--no-admin', '--remove-leftovers']
+            for name in ('team-2', 'team-3')
+        ]
+
     def test_unstartable_child_and_elevation_remedy(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         """The remedy names the elevated terminal only for a global npm install the dependent's run itself executes."""
         dependents = self._dependents(tmp_path)[:1]
@@ -1583,7 +1605,11 @@ class TestDependentRefreshStep:
     def test_run_started_by_a_dependent_refreshes_the_others_and_leaves_that_dependent_out(
         self, capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """A source run a dependent started refreshes every other dependent, whatever --child-run says."""
+        """A source run a dependent started refreshes every other dependent, whatever --child-run says.
+
+        Each of them is told the name of the dependent that installs itself
+        once this run returns.
+        """
         dep = setup_environment.InstalledProfile('Dep', Path('/dep'), Path('/dep/manifest.json'), None)
         other = setup_environment.InstalledProfile('other', Path('/o'), Path('/o/manifest.json'), None)
         expected = [setup_environment.DependentResult('other', 0, False)]
@@ -1598,6 +1624,7 @@ class TestDependentRefreshStep:
             ) == []
         refresh.assert_called_once_with(
             [other], source_commands=frozenset(), run_all_commands=False, remove_leftovers=False,
+            pending_profile='dep',
         )
         output = capsys.readouterr().out
         assert (
@@ -1619,6 +1646,7 @@ class TestDependentRefreshStep:
             )
         refresh.assert_called_once_with(
             [other], source_commands=frozenset({'npm install -g x'}), run_all_commands=True, remove_leftovers=True,
+            pending_profile='dep',
         )
 
 

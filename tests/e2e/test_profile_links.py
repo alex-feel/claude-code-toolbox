@@ -2397,9 +2397,10 @@ class TestStaleSourceRefresh:
         """The pins the refreshed source and its dependents still record are not read: this run unpins the machine.
 
         The source's run reads neither dependent's old pin and removes its own
-        copies, so the summary before consent lists only the copies of the
-        other dependent, whose run the source's Step 24 starts while this
-        profile still records the old pin.
+        copies, and the other dependent, whose run the source's Step 24 starts
+        while this profile still records the old pin, is told that this
+        profile installs itself afterwards and removes its own copies too, so
+        no summary of the command lists a stale copy.
         """
         cfg = write_config(configs, 'team.yaml', {**_team(), 'claude-code-version': '2.1.280'})
         claude_dir = e2e_isolated_home['claude_dir']
@@ -2427,14 +2428,11 @@ class TestStaleSourceRefresh:
         )
         parent_summary = _first_installation_summary(output)
         assert SOURCE_REFRESH_HEADER in parent_summary
-        assert 'Stale update controls in other profiles (not edited by this run):' in parent_summary
-        assert (
-            f'team-3: {claude_dir / "team-3" / ".claude.json"} (autoUpdates, autoInstallIdeExtension) '
-            '-- re-run with --profile team-3'
-        ) in parent_summary
-        assert 're-run with --profile team-1' not in parent_summary
+        assert 'Stale update controls in other profiles' not in parent_summary
+        assert '=== Dependent profile team-3 ===' in output
+        assert 're-run with --profile' not in output
         assert 'autoUpdates' not in _read_json(claude_dir / 'team-1' / '.claude.json')
-        assert _read_json(claude_dir / 'team-3' / '.claude.json')['autoUpdates'] is False
+        assert 'autoUpdates' not in _read_json(claude_dir / 'team-3' / '.claude.json')
         assert 'Kept at' not in output
         assert any(
             write.get('DISABLE_AUTOUPDATER', '1') is None and write.get('DISABLE_UPDATES', '1') is None
@@ -2444,7 +2442,8 @@ class TestStaleSourceRefresh:
         for name in ('team-1', 'team-2', 'team-3'):
             assert read_manifest(claude_dir / name)['claude_code_version'] is None, name
         dependent_summary = output[output.rindex('Setup Complete!'):]
-        assert 'Stale update controls left in other profiles (re-run each with --profile to remove them):' in dependent_summary
+        assert 'Source profile refreshed before this run: team-1' in dependent_summary
+        assert 'Stale update controls left in other profiles' not in dependent_summary
 
     @pytest.mark.parametrize('flags', [[], ['--remove-leftovers']], ids=['plain', 'remove-leftovers'])
     def test_sibling_failure_in_the_source_refresh_installs_this_profile_and_exits_1(
