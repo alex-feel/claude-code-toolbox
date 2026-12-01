@@ -285,6 +285,40 @@ class TestMainTargetMode:
             call.install_claude_into_directory(RELEASE, tmp_path),
         ]
 
+    def test_root_is_refused_before_target_mode(
+        self, tmp_path: Path, machine_steps: MagicMock, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.delenv('CLAUDE_CODE_TOOLBOX_ALLOW_ROOT', raising=False)
+        with (
+            patch('platform.system', return_value='Linux'),
+            patch('os.geteuid', return_value=0, create=True),
+            patch.object(install_claude, '_run_target_mode') as target_mode,
+        ):
+            code = _run_main(
+                monkeypatch, {'CLAUDE_CODE_TOOLBOX_INSTALL_DIR': str(tmp_path), 'CLAUDE_CODE_TOOLBOX_VERSION': RELEASE},
+            )
+
+        assert code == 1
+        target_mode.assert_not_called()
+        assert machine_steps.mock_calls == []
+        assert 'This script should NOT be run as root or with sudo' in capsys.readouterr().err
+
+    def test_allowed_root_reaches_target_mode(
+        self, tmp_path: Path, machine_steps: MagicMock, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        with patch('platform.system', return_value='Linux'), patch('os.geteuid', return_value=0, create=True):
+            code = _run_main(monkeypatch, {
+                'CLAUDE_CODE_TOOLBOX_INSTALL_DIR': str(tmp_path), 'CLAUDE_CODE_TOOLBOX_VERSION': RELEASE,
+                'CLAUDE_CODE_TOOLBOX_ALLOW_ROOT': '1',
+            })
+
+        assert code == 0
+        assert machine_steps.mock_calls == [
+            call._ensure_local_bin_in_path_unix(),
+            call.install_claude_into_directory(RELEASE, tmp_path),
+        ]
+
     def test_refusal_exits_before_any_step(
         self, tmp_path: Path, machine_steps: MagicMock, monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
