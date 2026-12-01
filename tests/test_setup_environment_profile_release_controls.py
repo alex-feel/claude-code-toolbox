@@ -35,7 +35,8 @@ def _apply(
     other_profile_pinned: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, str | None] | None, list[str], list[str]]:
     result = setup_environment.apply_profile_release_settings(
-        global_config, user_settings, os_env_variables, other_profile_pinned=other_profile_pinned,
+        global_config, user_settings, os_env_variables,
+        other_profile_pinned=other_profile_pinned, runs='its own Claude Code release',
     )
     global_out, user_out, os_out, warnings, injected = result
     assert global_out is not None
@@ -196,7 +197,7 @@ class TestStep16OfAnOwnRelease:
         own_claude_json = (own / '.claude.json').read_bytes()
 
         found = setup_environment._keep_profile_release_controls(
-            machine_pinned=False, user_declared_keys=frozenset(), profile_dir=own,
+            machine_pinned=False, user_declared_keys=frozenset(), profile_dir=own, runs='its own Claude Code release',
         )
 
         assert (own / 'settings.json').read_bytes() == own_settings

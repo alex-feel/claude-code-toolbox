@@ -6434,15 +6434,18 @@ def _keep_profile_release_controls(
     machine_pinned: bool,
     user_declared_keys: frozenset[str],
     profile_dir: Path | None,
+    *,
+    runs: str,
 ) -> list[StaleControlCopy]:
-    """Execute Step 16 for a run that runs its own Claude Code release.
+    """Execute Step 16 for a run in profile mode: its own release, or its source's.
 
-    The profile's .claude.json and config.json hold the controls of its
-    own release, which apply_profile_release_settings() just wrote, so
-    none of the profile's files is swept, its settings.json included. The
-    stale controls other installed profiles still hold are reported,
-    without editing, as an unpinned run of the machine's binary reports
-    them.
+    The controls apply_profile_release_settings() put into global-config
+    and user-settings.env hold the release this profile runs: Step 15 has
+    written them into the profile's .claude.json, and Step 18 builds them
+    into its config.json. So none of the profile's files is swept, its
+    settings.json included. The stale controls other installed profiles
+    still hold are reported, without editing, as an unpinned run of the
+    machine's binary reports them.
 
     Args:
         machine_pinned: Whether a profile of the machine's binary pins a
@@ -6450,12 +6453,14 @@ def _keep_profile_release_controls(
         user_declared_keys: Control keys the configuration declares, computed
             before injection by _collect_user_declared_control_keys().
         profile_dir: The running profile's directory.
+        runs: The release the profile runs, as claude_code_run_text()
+            names it.
 
     Returns:
         The stale controls found in other profiles, for the final summary.
     """
     _print_stale_controls_heading()
-    info('This profile runs its own Claude Code release, so its own files keep their update controls')
+    info(f'This profile runs {runs}, so its own files keep their update controls')
     return _report_stale_controls_elsewhere(
         get_real_user_home(),
         machine_pinned=machine_pinned,
@@ -6688,6 +6693,7 @@ def apply_profile_release_settings(
     os_env_variables: dict[str, str | None] | None,
     *,
     other_profile_pinned: bool,
+    runs: str,
 ) -> tuple[
     dict[str, Any] | None,
     dict[str, Any] | None,
@@ -6735,6 +6741,8 @@ def apply_profile_release_settings(
         other_profile_pinned: Whether another installed profile pins a
             Claude Code version of the machine's binary, as reported by
             _ProfilePinScan.other_profile_pinned.
+        runs: The release the profile runs, as claude_code_run_text()
+            names it, for the warnings.
 
     Returns:
         Tuple of (global_config, user_settings, os_env_variables,
@@ -6743,7 +6751,7 @@ def apply_profile_release_settings(
     """
     warnings_list: list[str] = []
     auto_injected: list[str] = []
-    intent = 'this profile runs its own Claude Code release, held with'
+    intent = f'this profile runs {runs}, held with'
 
     if global_config is None:
         global_config = {}
@@ -30614,6 +30622,11 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # release channel
         profile_mode = runs_profile_release(config)
         owns_profile_release = profile_mode and dependent_of is None
+        # The profile whose release file this profile runs in profile mode
+        # (itself, or the source it links content from), and the words the
+        # controls lines of such a run name that release with
+        release_owner = dependent_of.name if dependent_of is not None else profile_name
+        runs_text = claude_code_run_text(profile_name, release_owner)
         source_release: ProfileReleaseRecord | None = None
         if profile_mode and dependent_of is not None and source_refresh is None:
             try:
@@ -30773,8 +30786,9 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         )
 
         if profile_mode:
-            # A release of the profile's own is held by the profile's own
-            # files alone; toward the machine the run is an unpinned one
+            # The release the profile runs, its own or its source's, is held
+            # by the profile's own files alone; toward the machine the run is
+            # an unpinned one
             (
                 global_config,
                 user_settings,
@@ -30786,6 +30800,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 user_settings,
                 os_env_variables,
                 other_profile_pinned=other_profile_pinned,
+                runs=runs_text,
             )
         else:
             # Apply automatic auto-update settings based on version pinning
@@ -31062,7 +31077,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # run different releases
         plan.shared_history_warnings = shared_history_warnings(
             profile_name,
-            (dependent_of.name if dependent_of is not None else profile_name) if profile_mode else None,
+            release_owner if profile_mode else None,
             link_spec=link_spec, link_source=link_source, installed=installed,
         )
         plan.account_key_warnings = account_key_deletion_warnings(
@@ -31566,12 +31581,19 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # this profile's own files -- none for a profile that runs its own
         # release, whose files hold that release; stale copies in other
         # profiles are listed and left alone.
-        stale_controls_step = _keep_profile_release_controls if profile_mode else _run_stale_controls_cleanup
-        stale_controls_elsewhere = stale_controls_step(
-            machine_pinned=machine_pinned,
-            user_declared_keys=user_declared_control_keys,
-            profile_dir=isolated_config_dir,
-        )
+        if profile_mode:
+            stale_controls_elsewhere = _keep_profile_release_controls(
+                machine_pinned=machine_pinned,
+                user_declared_keys=user_declared_control_keys,
+                profile_dir=isolated_config_dir,
+                runs=runs_text,
+            )
+        else:
+            stale_controls_elsewhere = _run_stale_controls_cleanup(
+                machine_pinned=machine_pinned,
+                user_declared_keys=user_declared_control_keys,
+                profile_dir=isolated_config_dir,
+            )
 
         # What this run wrote and chose, as Step 20 records it: a later
         # re-run reads the names and the component delta and compares the

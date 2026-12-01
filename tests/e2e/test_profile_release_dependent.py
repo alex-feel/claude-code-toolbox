@@ -7,7 +7,8 @@ run, ``--run-all-commands`` and ``--skip-install`` included. The dependent
 asks the release channel nothing and installs nothing into a bin directory
 of its own; its launcher starts the source's file and names the source in
 the remedy for a missing file; its manifest records the source's release
-with the source as its owner. A source whose file is missing, or whose
+with the source as its owner, and its controls lines name that release as
+the source's. A source whose file is missing, or whose
 manifest records no release in the shape the setup reads, stops the run
 with the source's ``--profile`` command. Every run goes through main() in
 an isolated home.
@@ -47,10 +48,22 @@ def configs(tmp_path: Path) -> Path:
     return directory
 
 
-def _install_source(claude_dir: Path, stub_releases: StubReleases, configs: Path) -> tuple[Path, Path]:
-    """Install the source profile src on release 2.1.900 and return its configuration and its release file."""
+def _install_source(
+    claude_dir: Path, stub_releases: StubReleases, configs: Path, **extra: Any,
+) -> tuple[Path, Path]:
+    """Install the source profile src on release 2.1.900 and return its configuration and its release file.
+
+    Args:
+        claude_dir: The isolated home's ~/.claude.
+        stub_releases: Writes the release file in place.
+        configs: The directory of the test's configurations.
+        **extra: Further top-level keys of the shared configuration.
+
+    Returns:
+        The configuration and the source's release file.
+    """
     binary = stub_releases.write(release_binary(claude_dir, 'src'), '2.1.900')
-    cfg = write_config(configs, 'own.yaml', profile_config('2.1.900', name=None))
+    cfg = write_config(configs, 'own.yaml', profile_config('2.1.900', name=None, **extra))
     assert run_main([str(cfg), '--command-names', 'src', '--skip-install', *INSTALL]) == 0
     return cfg, binary
 
@@ -95,6 +108,29 @@ class TestDependent:
         assert f'Claude Code: 2.1.900, the release of profile "src" (claude-code-binary: profile) -> {binary}' in printed
         assert MACHINE_ROW in printed
         assert 'Step 2: Skipping IDE extensions (this profile runs the Claude Code release of profile "src")' in printed
+
+    def test_controls_lines_name_the_source_release(
+        self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, configs: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Step 16 and the warning about a declared control name the release the dependent runs: its source's."""
+        claude_dir = e2e_isolated_home['claude_dir']
+        cfg, _binary = _install_source(claude_dir, stub_releases, configs, **{'global-config': {'autoUpdates': True}})
+        printed = output(capsys)
+        assert 'This profile runs its own Claude Code release, so its own files keep their update controls' in printed
+        assert 'this profile runs its own Claude Code release, held with False' in printed
+
+        assert run_main([str(cfg), *DEPENDENT, *INSTALL]) == 0
+
+        printed = output(capsys)
+        assert (
+            'This profile runs the Claude Code release of profile "src", so its own files keep their update controls'
+        ) in printed
+        assert (
+            'User set global-config.autoUpdates to True (this profile runs the Claude Code release of profile '
+            '"src", held with False). Respecting user value.'
+        ) in printed
+        assert 'its own Claude Code release' not in printed
 
     def test_profile_rerun_keeps_running_the_source_release(
         self, e2e_isolated_home: dict[str, Path], stub_releases: StubReleases, installer_record: Path,
