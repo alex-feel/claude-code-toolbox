@@ -9034,7 +9034,8 @@ class ClaudeExecutable(NamedTuple):
         path: The executable.
         extra_env: The variables every claude command of the run receives on
             top of the run's environment: the update controls for a profile
-            that runs its own release, none for the machine's binary.
+            that runs a Claude Code release of its own or its source's (any
+            run with a release record), none for the machine's binary.
     """
 
     path: str
@@ -13254,8 +13255,8 @@ def partition_os_env_variables(
     A base run writes every entry to the OS environment, so everything is
     OS-level and nothing goes to a loader. An isolated run writes only the
     MACHINE_WIDE_ENV_CONTROLS entries to the OS environment -- they hold the
-    machine's Claude Code binary, which every profile without a release of
-    its own runs -- and every other entry to its
+    machine's Claude Code binary, which every profile that runs neither a
+    release of its own nor its source's runs -- and every other entry to its
     own env loader files, so a profile's variables reach that profile's
     sessions and nothing else on the machine. A machine-wide control never
     enters a loader file: an unset line there would strip the control from

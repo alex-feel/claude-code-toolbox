@@ -4749,7 +4749,9 @@ def _fail_installation(message: str) -> NoReturn:
 
 
 def _require_git_bash() -> None:
-    """Find or install Git Bash, and name it for Claude Code when bash.exe is not on PATH.
+    """Find or install Git Bash, and record it in CLAUDE_CODE_TOOLBOX_GIT_BASH_PATH when bash.exe is not on PATH.
+
+    The toolbox's own Git Bash lookups read that variable.
 
     Raises:
         Exception: Git Bash is still unavailable after the installation attempts.
