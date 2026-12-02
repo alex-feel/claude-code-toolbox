@@ -61,7 +61,8 @@ class TestFailedDownload:
         claude_dir = e2e_isolated_home['claude_dir']
         binary = _install_first(claude_dir, setup_release_channel, stub_releases, configs)
         capsys.readouterr()
-        # The manifest describes other bytes, so the download fails its checksum
+        # The manifest describes other bytes of another length, so the
+        # download fails the size check of its verification
         setup_release_channel.add_release('2.1.901', stub_releases.payload('2.1.901'), advertised=b'other bytes')
         cfg = write_config(configs, 'own.yaml', profile_config('2.1.901'))
 

@@ -1088,6 +1088,12 @@ def validate_launcher_runs_profile_release(launch_sh: Path, *, binary: str | Non
             f'{launch_sh}: a machine-binary launcher records {record}'
             for _, record in UPDATE_CONTROL_RECORDS if f'export {record}=' in content
         )
+        for name, _ in UPDATE_CONTROL_RECORDS:
+            exports = [line.strip() for line in content.splitlines() if re.search(rf'\bexport\b.*\b{name}=', line)]
+            if len(exports) != 1:
+                errors.append(
+                    f'{launch_sh}: a machine-binary launcher exports {name} other than from its record: {exports}',
+                )
         if not windows and 'ORIGINAL_PATH' in content:
             errors.append(f'{launch_sh}: a Unix launcher touches ORIGINAL_PATH')
         return errors
