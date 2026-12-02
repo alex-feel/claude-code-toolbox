@@ -1,13 +1,15 @@
 """E2E tests of the process listing that tells whether a profile's release file still runs.
 
 executable_in_use() reads the running processes of the machine the suite
-runs on: /proc on Linux, lsof on macOS, Win32_Process on Windows. Each test
-starts a native process from a file of its own (tests/e2e/release_process_support.py)
-and asks about that file while the process runs and after it ended.
+runs on: /proc on Linux, the path each process was started from on macOS,
+Win32_Process on Windows. Each test starts a native process from a file of
+its own (tests/e2e/release_process_support.py) and asks about that file, a
+copy of it or a hard link of it while the process runs and after it ended.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -52,6 +54,19 @@ def test_file_no_process_runs_from_is_not_in_use(tmp_path: Path, stub_releases: 
 
     with running(path, tmp_path):
         assert setup_environment.executable_in_use(copy) is False
+
+
+def test_hard_link_no_process_started_from_is_not_in_use(tmp_path: Path, stub_releases: StubReleases) -> None:
+    """A hard link of a running file is another name of it: a process started through one name does not run the other."""
+    path = _release_file(tmp_path / 'first' / 'bin', stub_releases)
+    link = tmp_path / 'second' / 'bin' / path.name
+    link.parent.mkdir(parents=True)
+    os.link(path, link)
+    assert os.path.samefile(path, link)
+
+    with running(path, tmp_path):
+        assert setup_environment.executable_in_use(path) is True
+        assert setup_environment.executable_in_use(link) is False
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='only Windows gives a path a second, short spelling')

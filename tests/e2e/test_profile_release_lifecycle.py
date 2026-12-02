@@ -14,9 +14,12 @@ refresh. Every run goes through main() in an isolated home.
 A stub release on Windows is a native executable, so a process started from
 it is what the setup's process listing finds. Elsewhere a stub release is a
 shell script that hands over to the test interpreter, which leaves no
-process running from the file itself; the tests that need one copy the
-native ``sleep`` program over the profile's file and record that file's
-identity in the manifest, as the setup records the release it installed.
+process running from the file itself; the tests that need one copy a
+native program over the profile's file (tests/e2e/release_process_support.py)
+and record that file's identity in the manifest, as the setup records the
+release it installed. Two full profiles on one release share it through a
+hard link, and a session started from one profile's name holds that name
+only.
 """
 
 from __future__ import annotations
@@ -407,3 +410,35 @@ class TestHardLinkedLeftover:
 
         assert _row('remove', first) in _block(output(capsys)), 'the first profile still finds its release unchanged'
         assert not first.exists()
+
+    def test_session_of_the_other_profile_leaves_the_name_it_did_not_start_from_removable(
+        self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
+        stub_releases: StubReleases, configs: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A session started from the first profile's name runs that name only: the second profile's name goes."""
+        claude_dir = e2e_isolated_home['claude_dir']
+        setup_release_channel.add_release(VERSION, stub_releases.payload(VERSION))
+        cfg = write_config(configs, 'own.yaml', profile_config(VERSION, name=None))
+        for name in ('first', 'second'):
+            assert run_main([str(cfg), '--command-names', name, *INSTALL]) == 0
+        first, second = release_binary(claude_dir, 'first'), release_binary(claude_dir, 'second')
+        make_native(first)
+        assert os.path.samefile(first, second), 'the profiles share one release file'
+        for name, binary in (('first', first), ('second', second)):
+            _set_release_identity(claude_dir / name, binary)
+        write_config(configs, cfg.name, {'name': 'Own Release', 'claude-code-binary': 'machine'})
+        capsys.readouterr()
+
+        with running(first, tmp_path):
+            assert setup_environment.executable_in_use(first) is True, 'the listing finds the session'
+            assert run_main(['--profile', 'second', *SKIP, FLAG]) == 0
+            printed = output(capsys)
+            assert first.is_file()
+
+        assert _block(printed) == [
+            _row('remove', second),
+            '  Step 23 removes each item marked [remove] only while it still holds what the setup wrote.',
+        ]
+        assert not second.parent.exists()
+        assert first.stat().st_nlink == 1
+        assert read_manifest(claude_dir / 'second')['leftovers']['removed'] == [_label(second)]

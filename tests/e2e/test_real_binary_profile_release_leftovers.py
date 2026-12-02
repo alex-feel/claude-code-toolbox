@@ -9,8 +9,9 @@ leftover of its earlier runs.
 
 While a session runs from that file, held mid-turn by the fake Messages API,
 a run given ``--remove-leftovers`` keeps the file with ``kept: in use by a
-running session``: the setup's process listing (/proc on Linux, lsof on
-macOS, Win32_Process on Windows) finds the session. The session then runs
+running session``: the setup's process listing (/proc on Linux, the path
+each process was started from on macOS, Win32_Process on Windows) finds
+the session. The session then runs
 its Bash tool call and its Stop hook and finishes, and the next flagged run
 removes the file and the bin directory it leaves empty. A control session
 from the same file, held and released with nothing done in between, tells a

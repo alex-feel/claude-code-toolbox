@@ -508,6 +508,11 @@ STATUS_LINE_YAML_KEYS: frozenset[str] = frozenset({
 if sys.platform == 'win32' or TYPE_CHECKING:
     import winreg
 
+# ctypes is imported where a call needs it, since an interpreter built
+# without libffi lacks it; type checkers read it for the annotations
+if TYPE_CHECKING:
+    import ctypes
+
 
 # Helper function to detect if we're running in pytest
 def is_running_in_pytest() -> bool:
@@ -22170,29 +22175,110 @@ def _linux_process_executables() -> list[str] | None:
     return executables
 
 
-def _lsof_finds_open(path: Path) -> bool | None:
-    """Ask lsof whether a running process holds a file open, its program file included.
+# The macOS system library that holds sysctl() and proc_listallpids()
+MACOS_LIBSYSTEM = '/usr/lib/libSystem.B.dylib'
+# sysctl names from macOS <sys/sysctl.h>: the kernel's limit on the size of
+# a process's argument area, and that area itself, which opens with argc and
+# the path the process was started from
+MACOS_CTL_KERN = 1
+MACOS_KERN_ARGMAX = 8
+MACOS_KERN_PROCARGS2 = 49
 
-    Args:
-        path: The file.
+
+def _macos_libsystem() -> 'ctypes.CDLL | None':
+    """Load the macOS system library with the signatures of the calls _macos_process_executables() makes.
 
     Returns:
-        True when lsof lists a process; False when it exits 1 with nothing
-        listed and nothing to report; None when lsof cannot be started,
-        does not finish in time, reports an error or exits otherwise.
+        The library, or None when it cannot be loaded.
     """
+    import ctypes
+
     try:
-        completed = subprocess.run(
-            ['lsof', '-t', '--', str(path)],
-            capture_output=True, text=True, timeout=PROCESS_LISTING_TIMEOUT_SECONDS, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        libsystem = ctypes.CDLL(MACOS_LIBSYSTEM)
+    except OSError:
         return None
-    if any(line.strip().isdigit() for line in completed.stdout.splitlines()):
-        return True
-    if completed.returncode == 1 and not completed.stderr.strip():
-        return False
+    libsystem.sysctl.argtypes = [
+        ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t,
+    ]
+    libsystem.sysctl.restype = ctypes.c_int
+    libsystem.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libsystem.proc_listallpids.restype = ctypes.c_int
+    return libsystem
+
+
+def _macos_process_ids(libsystem: 'ctypes.CDLL') -> list[int] | None:
+    """List the ids of the running processes through proc_listallpids().
+
+    Args:
+        libsystem: The library _macos_libsystem() loads.
+
+    Returns:
+        The process ids, or None when the kernel lists none. A first call
+        without a buffer gives the count to allocate; a listing that fills
+        its whole buffer is taken again with twice the room, so processes
+        started meanwhile are listed too.
+    """
+    import ctypes
+
+    capacity = libsystem.proc_listallpids(None, 0)
+    while capacity > 0:
+        pids = (ctypes.c_int * capacity)()
+        listed = libsystem.proc_listallpids(pids, ctypes.sizeof(pids))
+        if listed <= 0:
+            return None
+        if listed < capacity:
+            return list(pids[:listed])
+        capacity *= 2
     return None
+
+
+def _macos_process_executables() -> list[str] | None:
+    """List the path each running process was started from, as macOS recorded it when the process started.
+
+    The KERN_PROCARGS2 sysctl returns a process's argument area: argc,
+    then the path given to exec(), saved before the kernel resolved it, then
+    the arguments and the environment. That path names the file through the
+    name the process was started from, so of two hard links of one file only
+    the one a process started through names its file, as /proc/<pid>/exe
+    does on Linux; the path sits before the arguments, so a process that
+    rewrites its arguments to change its name leaves it as exec() received
+    it. It stays the same after the file it names is replaced or removed,
+    so a process started from a release file replaced since still counts
+    as running that file's path.
+
+    Returns:
+        The paths; a process of another user, one that exited during the
+        listing and one started through a relative path, which names its
+        file only from the directory it started in, name none. None when
+        the system library cannot be loaded, the size of the argument area
+        cannot be read or the processes cannot be listed.
+    """
+    import ctypes
+
+    libsystem = _macos_libsystem()
+    if libsystem is None:
+        return None
+    argmax = ctypes.c_int(0)
+    size = ctypes.c_size_t(ctypes.sizeof(argmax))
+    name = (ctypes.c_int * 2)(MACOS_CTL_KERN, MACOS_KERN_ARGMAX)
+    if libsystem.sysctl(name, 2, ctypes.pointer(argmax), ctypes.pointer(size), None, 0) != 0 or argmax.value <= 0:
+        return None
+    pids = _macos_process_ids(libsystem)
+    if pids is None:
+        return None
+    area = ctypes.create_string_buffer(argmax.value)
+    argc_size = ctypes.sizeof(ctypes.c_int)
+    executables: list[str] = []
+    for pid in pids:
+        size = ctypes.c_size_t(argmax.value)
+        name = (ctypes.c_int * 3)(MACOS_CTL_KERN, MACOS_KERN_PROCARGS2, pid)
+        if libsystem.sysctl(name, 3, area, ctypes.pointer(size), None, 0) != 0:
+            continue  # a process of another user, or one that exited meanwhile
+        started = os.fsdecode(memoryview(area)[argc_size:size.value].tobytes().split(b'\0', 1)[0])
+        if PurePosixPath(started).is_absolute():
+            executables.append(started)
+    return executables
 
 
 def _executable_key(path: str) -> str:
@@ -22205,10 +22291,12 @@ def executable_in_use(path: Path) -> bool | None:
     """Report whether a running process executes a file.
 
     Linux names the file each process runs at /proc/<pid>/exe, Windows in
-    Win32_Process.ExecutablePath; both paths are compared with the file's
-    by their real spelling (on Windows the long spelling, letter case
-    folded). macOS asks lsof, which lists every process that holds the file
-    open, its program file included.
+    Win32_Process.ExecutablePath, macOS in the path each process was
+    started from (_macos_process_executables()); each path is compared with
+    the file's by its real spelling (on Windows the long spelling, letter
+    case folded). Each names the file through the name a process started
+    from, so a hard link of a running file that no process started through
+    is not in use.
 
     Args:
         path: The file.
@@ -22219,8 +22307,8 @@ def executable_in_use(path: Path) -> bool | None:
         platform offers no listing.
     """
     if sys.platform == 'darwin':
-        return _lsof_finds_open(path)
-    if sys.platform == 'win32':
+        executables = _macos_process_executables()
+    elif sys.platform == 'win32':
         executables = _windows_process_executables()
     elif sys.platform.startswith('linux'):
         executables = _linux_process_executables()

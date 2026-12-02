@@ -597,8 +597,8 @@ def _guard_real_process_listing(request: pytest.FixtureRequest, monkeypatch: pyt
 
     A re-run of a profile whose earlier runs installed a Claude Code release
     it no longer runs asks whether a running process still executes that
-    file, through executable_in_use(): /proc on Linux, lsof on macOS,
-    Win32_Process on Windows. A unit test must decide what that listing
+    file, through executable_in_use(): /proc on Linux, the path each process
+    was started from on macOS, Win32_Process on Windows. A unit test must decide what that listing
     finds, so the reader is replaced by a guard that fails the test; a test
     hands the leftovers code a reader of its own. E2E tests list the real
     processes. Tests of the reader itself call the reference they capture at

@@ -13,9 +13,11 @@ tests call the reference captured at import time.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +67,83 @@ def _live(
         release_holders=_holders,
         executable_in_use=lambda path: (in_use or {}).get(path, False),
     )
+
+
+# The size of a process's argument area the fake macOS kernel reports
+FAKE_ARGMAX = 4096
+
+
+def _procargs(started: str, *arguments: str) -> bytes:
+    """The argument area macOS's KERN_PROCARGS2 returns for a process started from ``started``.
+
+    Args:
+        started: The path given to exec().
+        *arguments: The arguments after the name the process gives itself.
+
+    Returns:
+        argc, ``started`` padded with NUL bytes, then the argument vector,
+        whose first entry is the name the process gives itself rather than
+        that path.
+    """
+    argv = ['claude', *arguments]
+    strings = b'\0'.join(argument.encode('utf-8') for argument in argv) + b'\0'
+    return len(argv).to_bytes(ctypes.sizeof(ctypes.c_int), sys.byteorder) + started.encode('utf-8') + b'\0\0\0' + strings
+
+
+class _FakeLibSystem:
+    """The two calls of the macOS system library the process listing makes, answered from a table of processes.
+
+    Attributes:
+        processes: Process id to the argument area KERN_PROCARGS2 returns,
+            or None for a process whose area the caller may not read.
+        estimate: The count proc_listallpids() gives without a buffer.
+        failure: The call that fails: 'argmax', 'count' or 'listing'.
+    """
+
+    def __init__(self, processes: Mapping[int, bytes | None], *, estimate: int | None, failure: str | None) -> None:
+        self.processes = dict(processes)
+        self.estimate = len(processes) + 20 if estimate is None else estimate
+        self.failure = failure
+
+    def sysctl(
+        self, name: ctypes.Array[ctypes.c_int], namelen: int,
+        oldp: ctypes._Pointer[ctypes.c_int] | ctypes.Array[ctypes.c_char],
+        oldlenp: ctypes._Pointer[ctypes.c_size_t], newp: None, newlen: int,
+    ) -> int:
+        assert (newp, newlen) == (None, 0), 'the listing only reads'
+        if (namelen, name[0], name[1]) == (2, setup_environment.MACOS_CTL_KERN, setup_environment.MACOS_KERN_ARGMAX):
+            if self.failure == 'argmax':
+                return -1
+            ctypes.cast(oldp, ctypes.POINTER(ctypes.c_int)).contents.value = FAKE_ARGMAX
+            return 0
+        assert (namelen, name[0], name[1]) == (3, setup_environment.MACOS_CTL_KERN, setup_environment.MACOS_KERN_PROCARGS2)
+        area = self.processes.get(name[2])
+        if area is None:
+            return -1
+        assert oldlenp.contents.value == FAKE_ARGMAX == ctypes.sizeof(oldp), 'the whole argument area is asked for'
+        ctypes.memmove(oldp, area, len(area))
+        oldlenp.contents.value = len(area)
+        return 0
+
+    def proc_listallpids(self, buffer: ctypes.Array[ctypes.c_int] | None, buffersize: int) -> int:
+        if buffer is None:
+            return 0 if self.failure == 'count' else self.estimate
+        if self.failure == 'listing':
+            return 0
+        listed = list(self.processes)[:buffersize // ctypes.sizeof(ctypes.c_int)]
+        for index, pid in enumerate(listed):
+            buffer[index] = pid
+        return len(listed)
+
+
+def _use_fake_libsystem(
+    monkeypatch: pytest.MonkeyPatch, processes: Mapping[int, bytes | None], *,
+    estimate: int | None = None, failure: str | None = None,
+) -> None:
+    """Make the setup on macOS list ``processes`` through a fake system library."""
+    fake = _FakeLibSystem(processes, estimate=estimate, failure=failure)
+    monkeypatch.setattr(setup_environment.sys, 'platform', 'darwin')
+    monkeypatch.setattr(setup_environment, '_macos_libsystem', lambda: fake)
 
 
 def _manifest(name: str, record: object) -> dict[str, Any]:
@@ -405,35 +484,46 @@ class TestProcessListing:
 
         assert _REAL_EXECUTABLE_IN_USE(tmp_path / 'claude.exe') is None
 
-    @pytest.mark.parametrize(
-        ('completed', 'expected'),
-        [((0, '4242\n', ''), True), ((1, '', ''), False), ((1, '', 'lsof: status error'), None), ((2, '', ''), None)],
-        ids=['listed', 'not-open', 'error', 'other-exit-code'],
-    )
-    def test_macos_asks_lsof(
+    def test_macos_compares_the_path_each_process_was_started_from(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A process started through one hard link of a release runs that name, never the other link's."""
+        started, other = '/Users/me/.claude/first/bin/claude', '/Users/me/.claude/second/bin/claude'
+        _use_fake_libsystem(monkeypatch, {1: _procargs('/sbin/launchd'), 42: _procargs(started, '--resume')})
+        monkeypatch.setattr(setup_environment.os.path, 'realpath', lambda value: str(value).replace('\\', '/'))
+
+        assert _REAL_EXECUTABLE_IN_USE(Path(started)) is True
+        assert _REAL_EXECUTABLE_IN_USE(Path(other)) is False
+
+    def test_macos_lists_the_started_path_of_each_process_it_may_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Another user's process names no path, nor does one started through a relative path."""
+        processes = {
+            1: _procargs('/sbin/launchd'), 7: None, 8: _procargs('bin/claude'), 9: _procargs(''),
+            42: _procargs('/Users/me/.claude/first/bin/claude', 'session'),
+        }
+        _use_fake_libsystem(monkeypatch, processes)
+
+        assert setup_environment._macos_process_executables() == ['/sbin/launchd', '/Users/me/.claude/first/bin/claude']
+
+    def test_macos_lists_every_process_when_more_run_than_first_counted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Processes started between the count and the listing are listed too."""
+        processes = {pid: _procargs(f'/usr/bin/tool-{pid}') for pid in range(1, 51)}
+        _use_fake_libsystem(monkeypatch, processes, estimate=10)
+
+        assert setup_environment._macos_process_executables() == [f'/usr/bin/tool-{pid}' for pid in range(1, 51)]
+
+    @pytest.mark.parametrize('failure', ['argmax', 'count', 'listing'])
+    def test_macos_listing_that_fails_cannot_tell(self, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+        _use_fake_libsystem(monkeypatch, {42: _procargs('/usr/bin/tool')}, failure=failure)
+
+        assert _REAL_EXECUTABLE_IN_USE(Path('/usr/bin/tool')) is None
+
+    def test_macos_without_the_system_library_cannot_tell(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        completed: tuple[int, str, str], expected: bool | None,
     ) -> None:
-        calls: list[list[str]] = []
-
-        def _run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            calls.append(argv)
-            return self._text(*completed)
-
+        monkeypatch.setattr(setup_environment, 'MACOS_LIBSYSTEM', str(tmp_path / 'libSystem.B.dylib'))
         monkeypatch.setattr(setup_environment.sys, 'platform', 'darwin')
-        monkeypatch.setattr(setup_environment.subprocess, 'run', _run)
 
-        assert _REAL_EXECUTABLE_IN_USE(tmp_path / 'claude') is expected
-        assert calls == [['lsof', '-t', '--', str(tmp_path / 'claude')]]
-
-    def test_macos_without_lsof_cannot_tell(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        def _run(_argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            raise FileNotFoundError(2, 'No such file or directory')
-
-        monkeypatch.setattr(setup_environment.sys, 'platform', 'darwin')
-        monkeypatch.setattr(setup_environment.subprocess, 'run', _run)
-
-        assert _REAL_EXECUTABLE_IN_USE(tmp_path / 'claude') is None
+        assert setup_environment._macos_libsystem() is None
+        assert _REAL_EXECUTABLE_IN_USE(Path('/usr/bin/tool')) is None
 
     def test_other_system_cannot_tell(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(setup_environment.sys, 'platform', 'freebsd14')
