@@ -12,12 +12,15 @@ its controls lines name that release as the source's. A source whose file
 is missing, or whose
 manifest records no release in the shape the setup reads, stops the run
 with the source's ``--profile`` command. Every run goes through main() in
-an isolated home.
+an isolated home. The ``--run-all-commands`` entry of ``setup --help``, in
+the script and through ``cc-toolbox``, states that exception.
 """
 
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +34,7 @@ from tests.e2e.profile_release_support import launcher_errors
 from tests.e2e.profile_release_support import output
 from tests.e2e.profile_release_support import profile_config
 from tests.e2e.profile_release_support import release_binary
+from tests.e2e.profile_support import REPO_ROOT
 from tests.e2e.profile_support import read_manifest
 from tests.e2e.profile_support import run_main
 from tests.e2e.profile_support import write_config
@@ -211,3 +215,49 @@ class TestDependent:
         assert '--profile src' in printed
         assert 'Installation Summary' not in printed
         assert not (claude_dir / 'dep' / 'manifest.json').exists()
+
+
+def _help_entry(help_text: str, flag: str) -> str:
+    """Return what --help prints for one flag, its wrapped lines joined into one.
+
+    Args:
+        help_text: The output of ``setup --help``.
+        flag: The flag whose entry to return.
+
+    Returns:
+        The flag's entry, whitespace collapsed; empty when --help lists no such flag.
+    """
+    lines = help_text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.strip().startswith(flag)), None)
+    if start is None:
+        return ''
+    entry = [lines[start]]
+    for line in lines[start + 1:]:
+        if not line.strip() or line.lstrip().startswith('-'):
+            break
+        entry.append(line)
+    return ' '.join(' '.join(entry).split())
+
+
+class TestHelp:
+    """The --run-all-commands help states what the flag does for a dependent of a source with a release of its own."""
+
+    @pytest.mark.parametrize(
+        'command',
+        [
+            pytest.param([sys.executable, '-m', 'scripts.cli', 'setup', '--help'], id='cc-toolbox'),
+            pytest.param([sys.executable, str(REPO_ROOT / 'scripts' / 'setup_environment.py'), '--help'], id='script'),
+        ],
+    )
+    def test_run_all_commands_help_names_the_source_release(self, command: list[str]) -> None:
+        """The help promises Node.js and the commands, and Claude Code and the IDE extension only for the machine binary."""
+        result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=120, check=False)
+
+        assert result.returncode == 0, result.stderr
+        entry = _help_entry(result.stdout, '--run-all-commands')
+        assert entry.startswith('--run-all-commands'), result.stdout
+        assert 'Node.js' in entry
+        assert 'every dependency command' in entry
+        assert 'IDE extension' in entry
+        assert 'claude-code-binary: profile' in entry
+        assert "keeps running the source's release file and installs neither" in entry

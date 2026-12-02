@@ -30264,10 +30264,12 @@ def main() -> None:
     parser.add_argument(
         RUN_ALL_COMMANDS_FLAG,
         action='store_true',
-        help='In a profile that links content from another profile, install Claude Code, the IDE extension and '
-        'Node.js and run every dependency command in this run too, instead of leaving the work the source '
-        "profile's run does for the machine to that run; --profile all, a source's refresh of its dependents "
-        'and the refresh of a stale source hand it to every profile they run',
+        help='In a profile that links content from another profile, do in this run too the work the source '
+        "profile's run does for the machine: install Node.js, run every dependency command, and install Claude "
+        'Code and the IDE extension, except when the source runs a Claude Code release of its own '
+        "(claude-code-binary: profile): then this profile keeps running the source's release file and installs "
+        "neither; --profile all, a source's refresh of its dependents and the refresh of a stale source hand it "
+        'to every profile they run',
     )
     parser.add_argument(CHILD_RUN_FLAG, dest='child_run', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument(SCHEDULED_RUN_FLAG, dest='scheduled_run', action='store_true', help=argparse.SUPPRESS)
