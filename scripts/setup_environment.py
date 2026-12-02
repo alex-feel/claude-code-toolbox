@@ -29106,8 +29106,8 @@ def claude_code_run_text(profile: str, owner: str) -> str:
 
     Those are the shared-history line, the WARN-but-Respect warnings of
     apply_profile_release_settings(), the Step 16 line of
-    _keep_profile_release_controls(), so a change of wording here changes
-    all of them.
+    _keep_profile_release_controls() and the Step 2 line that skips the IDE
+    extensions, so a change of wording here changes all of them.
 
     Args:
         profile: The profile's display name.
@@ -31495,10 +31495,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # from installing one, and the machine's extension stays as it is.
         if release_record is not None:
             print()
-            runs = (
-                'its own Claude Code release' if release_record.owner == profile_name
-                else f'the Claude Code release of profile "{release_record.owner}"'
-            )
+            runs = claude_code_run_text(profile_name, release_record.owner)
             print(f'{Colors.CYAN}Step 2: Skipping IDE extensions (this profile runs {runs}){Colors.NC}')
         elif claude_code_version_normalized is not None and not skip_claude_install:
             print()
