@@ -22953,6 +22953,24 @@ def _hook_wiring_sources(
     return sources
 
 
+def _until_dependents_refreshed(count: int) -> str:
+    """Say how long a leftover a dependent profile still uses stays, and what removes it then.
+
+    A profile that links content from the one whose leftover this is keeps
+    using the leftover until its next run rebuilds what it records, and the
+    source's Step 23 runs before its Step 24 refreshes the dependents, so a
+    later run with the flag is the one that removes it.
+
+    Args:
+        count: How many dependent profiles still use the leftover.
+
+    Returns:
+        The clause that follows the dependents' names.
+    """
+    waits = 'that profile is' if count == 1 else 'those profiles are'
+    return f'until {waits} refreshed; a later run with {REMOVE_LEFTOVERS_FLAG} removes it'
+
+
 def _hook_file_references(
     relative: str,
     *,
@@ -22999,8 +23017,8 @@ def _hook_file_references(
         if source.dependent is None:
             return f'still wired in {source.settings_file} {where}'
         return (
-            f'still wired in profile {source.dependent} ({source.settings_file} {where}) until that profile is '
-            f'refreshed; a later run with {REMOVE_LEFTOVERS_FLAG} removes it'
+            f'still wired in profile {source.dependent} ({source.settings_file} {where}) '
+            f'{_until_dependents_refreshed(1)}'
         )
     return None
 
@@ -23672,7 +23690,11 @@ def _release_leftover_entry(item: LeftoverItem, live: LiveLeftoverState) -> Left
     except LeftoverReadError as e:
         return LeftoverEntry(item, LEFTOVER_UNREADABLE, str(e))
     if holders:
-        return LeftoverEntry(item, LEFTOVER_HELD, f'still run by profile {", ".join(holders)}')
+        profiles = 'profile' if len(holders) == 1 else 'profiles'
+        return LeftoverEntry(
+            item, LEFTOVER_HELD,
+            f'still run by {profiles} {", ".join(holders)} {_until_dependents_refreshed(len(holders))}',
+        )
     in_use = [live.executable_in_use(candidate) for candidate in (path, *_release_files_moved_aside(path))]
     if True in in_use:
         return LeftoverEntry(item, LEFTOVER_HELD, LEFTOVER_IN_USE)

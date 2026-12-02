@@ -53,6 +53,7 @@ SKIP = ['--skip-install', *INSTALL]
 FLAG = '--remove-leftovers'
 HEADING = 'Leftovers of earlier runs (this configuration no longer installs them):'
 IN_USE = 'in use by a running session'
+UNTIL_REFRESHED = 'until that profile is refreshed; a later run with --remove-leftovers removes it'
 
 
 @pytest.fixture
@@ -367,8 +368,13 @@ class TestHeldByDependent:
 
         assert run_main(['--profile', 'src', *SKIP, FLAG], argv0=str(runner)) == 0
 
-        captured = capfd.readouterr()
-        assert _row('kept: still run by profile dep', binary) in _block(_text(captured))
+        text = _text(capfd.readouterr())
+        kept = f'kept: still run by profile dep {UNTIL_REFRESHED}'
+        assert _row(kept, binary) in _block(text)
+        assert f'   * Leftovers left in place (1):\n       - {_label(binary)} ({kept})\n' in text, (
+            'the completion summary names the remedy beside the dependent that holds the release'
+        )
+        assert {'label': _label(binary), 'reason': kept} in read_manifest(claude_dir / 'src')['leftovers']['kept']
         assert binary.is_file()
         assert read_manifest(claude_dir / 'dep')['claude_code_binary'] is None, 'Step 24 refreshed the dependent'
 

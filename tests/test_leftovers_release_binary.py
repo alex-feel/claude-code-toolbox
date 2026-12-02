@@ -270,7 +270,23 @@ class TestLiveState:
 
         entry = setup_environment._leftover_entry(_item(path), tmp_path / 'p', _live(holders=['dep']))
 
-        assert (entry.state, entry.detail) == ('held', 'still run by profile dep')
+        assert (entry.state, entry.detail) == (
+            'held',
+            'still run by profile dep until that profile is refreshed; a later run with --remove-leftovers removes it',
+        )
+
+    def test_file_several_profiles_record_names_each_and_the_refresh_of_all(self, tmp_path: Path) -> None:
+        path = _release(tmp_path / 'p')
+
+        entry = setup_environment._leftover_entry(_item(path), tmp_path / 'p', _live(holders=['dep', 'lab']))
+
+        assert (entry.state, entry.detail) == (
+            'held',
+            (
+                'still run by profiles dep, lab until those profiles are refreshed; '
+                'a later run with --remove-leftovers removes it'
+            ),
+        )
 
     def test_unreadable_manifest_elsewhere_cannot_be_checked(self, tmp_path: Path) -> None:
         path = _release(tmp_path / 'p')
