@@ -69,6 +69,7 @@ class TestFailedDownload:
 
         printed = output(capsys)
         assert 'Setup Completed with Errors' in printed
+        assert 'The Claude Code installer of this profile failed:' in printed
         assert NOT_INSTALLED in printed
         assert 'retry with --profile own' in printed
         assert binary.read_bytes() == stub_releases.payload('2.1.900')

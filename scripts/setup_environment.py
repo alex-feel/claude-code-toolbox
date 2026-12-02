@@ -32253,7 +32253,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             print(f'{Colors.RED}========================================================================{Colors.NC}')
             print()
             if release_failure:
-                error('The Claude Code release of this profile was not installed:')
+                error('The Claude Code installer of this profile failed:')
                 error(f'  - {release_failure}')
                 error(f'    retry with --profile {profile_name}')
                 print()
