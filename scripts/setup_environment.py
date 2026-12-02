@@ -1270,9 +1270,11 @@ class InstallationPlan:
     keep_installed_claude: bool = False
     claude_install_reason: str | None = None
     claude_install_warning: str | None = None
-    # Whether the run installs a profile that runs a Claude Code release of
-    # its own (claude-code-binary: profile), which leaves the machine binary
-    # alone; the release a profile that owns its release holds once Step 1
+    # Whether the run is in profile mode (claude-code-binary: profile): a
+    # profile that runs a Claude Code release of its own, or one that links
+    # its content from such a source and runs the source's release, both of
+    # which leave the machine binary alone; the release a profile that owns
+    # its release holds once Step 1
     # has run (None for every other run and under --skip-install); and the
     # summary row of a profile that links its content and runs its source's
     # release (None for every other run)
