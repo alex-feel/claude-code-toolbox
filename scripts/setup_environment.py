@@ -5744,10 +5744,10 @@ def _decide_claude_install(
 ) -> _ClaudeInstallDecision:
     """Decide what Step 1 installs on the machine's Claude Code binary.
 
-    Every profile without a release of its own runs that one binary. A
-    pinned run installs its own pin, and an unpinned run on a machine
-    where no other profile pins a version installs or upgrades to the
-    latest release. An unpinned run while another installed profile pins
+    Every profile that runs neither a release of its own nor its source's
+    runs that one binary. A pinned run installs its own pin, and an
+    unpinned run on a machine where no other profile pins a version
+    installs or upgrades to the latest release. An unpinned run while another installed profile pins
     a version (or a profile manifest could not be read) must not move the
     binary off that pin: a working installation is kept by requesting its
     own version, so the installer changes nothing about the version while
@@ -31106,23 +31106,23 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         )
 
         # The controls that hold the machine's Claude Code binary at a pinned
-        # version are machine-global, because every profile without a release
-        # of its own runs that binary. Read the profile manifests once to
-        # learn whether any OTHER installed profile still pins a version; while
-        # one does, this run keeps the controls in place instead of removing
-        # them. The stale source this run refreshes first, and the dependents
-        # that refresh covers, are rewritten to this configuration's pin before
-        # this profile installs; this profile's own content dependents take
-        # its configuration in its Step 24, or in runs of their own when a
-        # --profile all run started this one; the dependent whose run refreshes
-        # its stale source (--for-dependent in the source's run) installs
-        # itself once that run returns; and a dependent a source's Step 24 or
-        # --profile all starts is told every other profile the command
-        # reinstalls from the same configuration (--pending-profile). Their
-        # recorded pins are not read. They settle their own files in their
-        # own runs, so neither the summary nor Step 16 lists a stale control
-        # in them, except that Step 16 reads the files of the stale source
-        # and its other dependents, whose runs end before it.
+        # version are machine-global, because every profile that runs neither a
+        # release of its own nor its source's runs that binary. Read the
+        # profile manifests once to learn whether any OTHER installed profile
+        # still pins a version; while one does, this run keeps the controls in
+        # place instead of removing them. The stale source this run refreshes
+        # first, and the dependents that refresh covers, are rewritten to this
+        # configuration's pin before this profile installs; this profile's own
+        # content dependents take its configuration in its Step 24, or in runs
+        # of their own when a --profile all run started this one; the dependent
+        # whose run refreshes its stale source (--for-dependent in the source's
+        # run) installs itself once that run returns; and a dependent a
+        # source's Step 24 or --profile all starts is told every other profile
+        # the command reinstalls from the same configuration
+        # (--pending-profile). Their recorded pins are not read. They settle
+        # their own files in their own runs, so neither the summary nor Step 16
+        # lists a stale control in them, except that Step 16 reads the files of
+        # the stale source and its other dependents, whose runs end before it.
         settled_later = [
             *(profile.name for profile in dependents),
             *([args.for_dependent] if args.for_dependent is not None else []),
