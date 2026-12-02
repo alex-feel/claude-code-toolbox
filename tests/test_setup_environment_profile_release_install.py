@@ -319,8 +319,25 @@ class TestSourceRelease:
     def test_missing_source_file_names_the_source_run(self, tmp_path: Path) -> None:
         binary = tmp_path / 'src' / 'bin' / 'claude'
 
-        with pytest.raises(ProfileReleaseError, match=r'Claude Code for profile "src" is missing .*--profile src'):
+        with pytest.raises(ProfileReleaseError) as caught:
             setup_environment.release_record_of('2.1.900', '2.1.900', binary, 'src')
+
+        assert str(caught.value) == f'Claude Code for profile "src" is missing ({binary}); run the setup with --profile src'
+
+    def test_missing_source_file_names_the_clearing_of_the_skip_install_variable(self, tmp_path: Path) -> None:
+        """The source's run installs its release only once the variable that skips the install is cleared."""
+        binary = tmp_path / 'src' / 'bin' / 'claude'
+
+        with pytest.raises(ProfileReleaseError) as caught:
+            setup_environment.release_record_of(
+                '2.1.900', '2.1.900', binary, 'src', skip_install_variable='CLAUDE_CODE_TOOLBOX_SKIP_INSTALL',
+            )
+
+        assert str(caught.value) == (
+            f'Claude Code for profile "src" is missing ({binary}); run the setup with --profile src, after clearing '
+            'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL (unset CLAUDE_CODE_TOOLBOX_SKIP_INSTALL, '
+            'or Remove-Item Env:CLAUDE_CODE_TOOLBOX_SKIP_INSTALL in PowerShell)'
+        )
 
 
 class TestRows:

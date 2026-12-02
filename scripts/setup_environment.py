@@ -8621,7 +8621,9 @@ def profile_release_record(manifest: dict[str, Any] | None) -> ProfileReleaseRec
     return ProfileReleaseRecord(version, requested, Path(path), owner, identity)
 
 
-def release_record_of(version: str, requested: str, path: Path, owner: str) -> ProfileReleaseRecord:
+def release_record_of(
+    version: str, requested: str, path: Path, owner: str, *, skip_install_variable: str | None = None,
+) -> ProfileReleaseRecord:
     """Record the release file a profile runs, with the identity it has now.
 
     Args:
@@ -8629,6 +8631,11 @@ def release_record_of(version: str, requested: str, path: Path, owner: str) -> P
         requested: What claude-code-version asks for.
         path: The release file.
         owner: The profile whose run installs the file.
+        skip_install_variable: The environment variable that turns
+            --skip-install on for every run while it is set
+            (skip_install_variable_in_effect()), or None. The owner's run
+            the error names installs the file only once it is cleared, so
+            the error names the clearing too.
 
     Returns:
         The record.
@@ -8639,7 +8646,8 @@ def release_record_of(version: str, requested: str, path: Path, owner: str) -> P
     identity = release_file_identity(path)
     if identity is None:
         raise ProfileReleaseError(
-            f'Claude Code for profile "{owner}" is missing ({path}); run the setup with --profile {owner}',
+            f'Claude Code for profile "{owner}" is missing ({path}); run the setup with --profile {owner}'
+            f'{skip_install_clearing(skip_install_variable)}',
         )
     return ProfileReleaseRecord(version, requested, path, owner, identity)
 
@@ -9030,6 +9038,7 @@ def run_profile_release_step(
     plan: ProfileReleasePlan | None,
     source: 'LinkSource | None',
     install_remedy: str,
+    skip_install_variable: str | None,
 ) -> tuple[ProfileReleaseRecord, str | None]:
     """Run Step 1 of a profile that runs a Claude Code release of its own.
 
@@ -9051,6 +9060,11 @@ def run_profile_release_step(
         install_remedy: The run that installs the release a --skip-install
             run of a profile that owns its release finds missing
             (release_install_remedy()).
+        skip_install_variable: The environment variable that turns
+            --skip-install on for every run while it is set
+            (skip_install_variable_in_effect()), or None; a profile that
+            links its content names its clearing beside the source's run
+            when the source's file is missing.
 
     Returns:
         The record of the release the profile runs, and the failure the run
@@ -9069,7 +9083,10 @@ def run_profile_release_step(
                 f'--profile {source.name}',
             ) from exc
         recorded = source_release_record(LinkSource(source.name, source.directory, manifest), profile_name=profile_name)
-        record = release_record_of(recorded.version, recorded.requested, recorded.path, recorded.owner)
+        record = release_record_of(
+            recorded.version, recorded.requested, recorded.path, recorded.owner,
+            skip_install_variable=skip_install_variable,
+        )
     elif plan is None:
         print(f'{Colors.CYAN}Step 1: Skipping Claude Code installation (skip-install mode){Colors.NC}')
         record = check_profile_release(
@@ -31665,6 +31682,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         release_record: ProfileReleaseRecord | None = None
         release_failure: str | None = None
         if profile_mode:
+            skip_install_variable = skip_install_variable_in_effect()
             release_record, release_failure = run_profile_release_step(
                 profile_name=profile_name,
                 requested=claude_code_version_normalized or LATEST_RELEASE_REQUEST,
@@ -31677,8 +31695,9 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                         target_manifest is not None
                         and manifest_config_identity(target_manifest) == this_identity
                     ),
-                    skip_install_variable=skip_install_variable_in_effect(),
+                    skip_install_variable=skip_install_variable,
                 ),
+                skip_install_variable=skip_install_variable,
             )
         elif not skip_claude_install and claude_install_decision is not None:
             if claude_install_decision.kept:

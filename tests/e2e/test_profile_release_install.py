@@ -29,8 +29,10 @@ from tests.e2e.installer_child_support import INSTALL_METHOD_VARIABLE
 from tests.e2e.installer_child_support import SHELL_PATH_FILES
 from tests.e2e.installer_child_support import VERSION_VARIABLE
 from tests.e2e.profile_release_support import BINARY_NAME
+from tests.e2e.profile_release_support import CLEARING
 from tests.e2e.profile_release_support import INSTALL
 from tests.e2e.profile_release_support import MACHINE_ROW
+from tests.e2e.profile_release_support import SKIP_INSTALL_VARIABLE
 from tests.e2e.profile_release_support import expected_record
 from tests.e2e.profile_release_support import installer_starts
 from tests.e2e.profile_release_support import installer_steps
@@ -50,7 +52,6 @@ IDE_ROW = f'IDE extension {setup_environment.IDE_EXTENSION_ID}'
 STEP_2_SKIPPED = 'Step 2: Skipping IDE extensions (this profile runs its own Claude Code release)'
 MISSING = 'Claude Code for profile "own" is missing or does not run'
 THIS_COMMAND = 'install it by running this command again without --skip-install'
-SKIP_INSTALL_VARIABLE = 'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'
 
 
 @pytest.fixture
@@ -423,10 +424,7 @@ class TestSkipInstall:
 
         assert run_main([str(cfg), *INSTALL]) == 1
 
-        assert (
-            f'{THIS_COMMAND}, after clearing {SKIP_INSTALL_VARIABLE} (unset {SKIP_INSTALL_VARIABLE}, '
-            f'or Remove-Item Env:{SKIP_INSTALL_VARIABLE} in PowerShell)'
-        ) in output(capsys)
+        assert f'{THIS_COMMAND}{CLEARING}' in output(capsys)
 
         monkeypatch.delenv(SKIP_INSTALL_VARIABLE)
         assert run_main([str(cfg), *INSTALL]) == 0

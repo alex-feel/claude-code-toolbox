@@ -33,7 +33,9 @@ from tests.e2e.fixtures.setup_child import SIMULATE_NON_ADMIN_VARIABLE
 from tests.e2e.installer_child_support import INSTALL_DIR_VARIABLE
 from tests.e2e.installer_child_support import VERSION_VARIABLE
 from tests.e2e.profile_release_support import BINARY_NAME
+from tests.e2e.profile_release_support import CLEARING
 from tests.e2e.profile_release_support import INSTALL
+from tests.e2e.profile_release_support import SKIP_INSTALL_VARIABLE
 from tests.e2e.profile_release_support import expected_record
 from tests.e2e.profile_release_support import installer_starts
 from tests.e2e.profile_release_support import launcher_errors
@@ -53,11 +55,6 @@ from tests.e2e.user_environment_fake import FakeUserEnvironment
 SHARED_COMMAND = 'echo shared-tool'
 CONTROLS = (*(key for key, _ in setup_environment.AUTO_UPDATE_ENV_CONTROLS), setup_environment.IDE_SKIP_AUTO_INSTALL_KEY)
 LEFT_TO_SOURCE = 'Left to source profile "zsrc"'
-SKIP_INSTALL_VARIABLE = 'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'
-CLEARING = (
-    f', after clearing {SKIP_INSTALL_VARIABLE} (unset {SKIP_INSTALL_VARIABLE}, '
-    f'or Remove-Item Env:{SKIP_INSTALL_VARIABLE} in PowerShell)'
-)
 _ANSI = re.compile(r'\x1b\[[0-9;]*m')
 
 

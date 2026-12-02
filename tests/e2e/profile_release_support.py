@@ -29,6 +29,13 @@ MACHINE_ROW = 'Machine Claude Code binary: left unchanged'
 RECORD_FIELDS = ('version', 'requested', 'path', 'owner', 'identity')
 # Every name a claude on PATH can have
 CLAUDE_NAMES = ('claude', 'claude.exe', 'claude.cmd', 'claude.bat', 'claude.ps1')
+# The variable that turns --skip-install on, and the clearing a command the
+# setup names carries while it is 1
+SKIP_INSTALL_VARIABLE = 'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'
+CLEARING = (
+    f', after clearing {SKIP_INSTALL_VARIABLE} (unset {SKIP_INSTALL_VARIABLE}, '
+    f'or Remove-Item Env:{SKIP_INSTALL_VARIABLE} in PowerShell)'
+)
 
 
 def profile_config(version: object = '2.1.900', *, name: str | None = 'own', **extra: Any) -> dict[str, Any]:

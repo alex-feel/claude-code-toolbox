@@ -9,9 +9,10 @@ and installs nothing into a bin directory of its own; its launcher starts
 the source's file and names the source in the remedy for a missing file;
 its manifest records the source's release with the source as its owner, and
 its controls lines name that release as the source's. A source whose file
-is missing, or whose
-manifest records no release in the shape the setup reads, stops the run
-with the source's ``--profile`` command. Every run goes through main() in
+is missing, or whose manifest records no release in the shape the setup
+reads, stops the run with the source's ``--profile`` command, after the
+clearing of CLAUDE_CODE_TOOLBOX_SKIP_INSTALL for a missing file while that
+variable is set. Every run goes through main() in
 an isolated home. The ``--run-all-commands`` entry of ``setup --help``, in
 the script and through ``cc-toolbox``, states that exception.
 """
@@ -26,8 +27,10 @@ from typing import Any
 
 import pytest
 
+from tests.e2e.profile_release_support import CLEARING
 from tests.e2e.profile_release_support import INSTALL
 from tests.e2e.profile_release_support import MACHINE_ROW
+from tests.e2e.profile_release_support import SKIP_INSTALL_VARIABLE
 from tests.e2e.profile_release_support import expected_record
 from tests.e2e.profile_release_support import installer_starts
 from tests.e2e.profile_release_support import launcher_errors
@@ -194,7 +197,36 @@ class TestDependent:
         printed = output(capsys)
         assert 'Claude Code for profile "src" is missing' in printed
         assert '--profile src' in printed
+        assert 'after clearing' not in printed
         assert not (claude_dir / 'dep' / 'launch.sh').exists()
+
+    def test_missing_source_file_under_the_skip_install_variable_names_its_clearing(
+        self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
+        stub_releases: StubReleases, configs: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The source's command comes after clearing the variable, and following it installs the release the dependent runs."""
+        claude_dir = e2e_isolated_home['claude_dir']
+        setup_release_channel.add_release('2.1.900', stub_releases.payload('2.1.900'))
+        cfg, binary = _install_source(claude_dir, stub_releases, configs)
+        binary.unlink()
+        monkeypatch.setenv(SKIP_INSTALL_VARIABLE, '1')
+        capsys.readouterr()
+
+        assert run_main([str(cfg), *DEPENDENT, *INSTALL]) == 1
+
+        assert (
+            f'Claude Code for profile "src" is missing ({binary}); run the setup with --profile src{CLEARING}\n'
+        ) in output(capsys)
+        assert not binary.exists()
+
+        monkeypatch.delenv(SKIP_INSTALL_VARIABLE)
+        assert run_main(['--profile', 'src', *INSTALL]) == 0
+        assert run_main([str(cfg), *DEPENDENT, *INSTALL]) == 0
+
+        assert binary.read_bytes() == stub_releases.payload('2.1.900')
+        dep_dir = claude_dir / 'dep'
+        assert launcher_errors(dep_dir, binary) == []
+        assert read_manifest(dep_dir)['claude_code_binary'] == expected_record('2.1.900', '2.1.900', binary, 'src')
 
     @pytest.mark.parametrize(
         'record', [None, {'version': 5}, 'claude'], ids=['no-record', 'wrong-fields', 'not-an-object'],
