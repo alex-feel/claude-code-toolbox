@@ -6001,20 +6001,22 @@ def _remove_auto_update_controls(
     dict[str, Any] | None,
     dict[str, str | None] | None,
 ]:
-    """Handle auto-update controls when nothing on the machine pins a version.
+    """Schedule the OS-level deletion of the auto-update controls while nothing pins the machine's binary.
 
-    Called only when neither this run nor any other installed profile pins
-    a Claude Code version. Nothing has been auto-injected into the
-    in-memory dicts, so every control key present comes from the user's
-    YAML and is PRESERVED (the removal counterpart of WARN-but-Respect on
-    the write side). On-disk controls the YAML does not keep are removed
-    by the Step 16 stale-controls sweep instead, whoever set them.
-
-    The OS-level variables have no filesystem sweep, so for each
-    AUTO_UPDATE_ENV_CONTROLS key the user does not declare in
-    os-env-variables, a deletion entry (None) is scheduled here and
+    For each AUTO_UPDATE_ENV_CONTROLS key the configuration does not
+    declare in os-env-variables, a deletion entry (None) is scheduled, and
     set_all_os_env_variables() removes the OS-level variable, whoever set
-    it. Deleting an absent variable is a safe no-op on all platforms.
+    it; deleting an absent variable is a safe no-op on all platforms.
+    Nothing in global_config or user_settings changes.
+
+    Two callers run it while no other installed profile pins the machine's
+    binary to a version. apply_auto_update_settings() runs it for a run
+    that pins none either and injects nothing, so every control left in
+    the in-memory dicts is the configuration's own and stays (the removal
+    counterpart of WARN-but-Respect). apply_profile_release_settings()
+    runs it after its own injection, because the release a profile runs
+    pins nothing on the machine. The on-disk counterpart, the Step 16
+    stale-controls sweep, runs only for a run of the machine's binary.
 
     Returns:
         Tuple of (global_config, user_settings, os_env_variables) with the
@@ -6706,20 +6708,22 @@ def _remove_ide_extension_controls(
     dict[str, Any] | None,
     dict[str, str | None] | None,
 ]:
-    """Handle IDE extension controls when nothing on the machine pins a version.
+    """Schedule the OS-level deletion of the IDE extension control while nothing pins the machine's binary.
 
-    Called only when neither this run nor any other installed profile pins
-    a Claude Code version. Nothing has been auto-injected into the
-    in-memory dicts, so every control key present comes from the user's
-    YAML and is PRESERVED (the removal counterpart of WARN-but-Respect on
-    the write side). On-disk controls the YAML does not keep are removed
-    by the Step 16 stale-controls sweep instead, whoever set them.
+    When the configuration does not declare CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL
+    in os-env-variables, a deletion entry (None) is scheduled, and
+    set_all_os_env_variables() removes the OS-level variable, whoever set
+    it; deleting an absent variable is a safe no-op on all platforms.
+    Nothing in global_config or user_settings changes.
 
-    The OS-level variable has no filesystem sweep, so when the user does
-    not declare CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL in os-env-variables, a
-    deletion entry (None) is scheduled here and set_all_os_env_variables()
-    removes the OS-level variable, whoever set it. Deleting an absent
-    variable is a safe no-op on all platforms.
+    Two callers run it while no other installed profile pins the machine's
+    binary to a version. apply_ide_extension_settings() runs it for a run
+    that pins none either and injects nothing, so every control left in
+    the in-memory dicts is the configuration's own and stays (the removal
+    counterpart of WARN-but-Respect). apply_profile_release_settings()
+    runs it after its own injection, because the release a profile runs
+    pins nothing on the machine. The on-disk counterpart, the Step 16
+    stale-controls sweep, runs only for a run of the machine's binary.
 
     Returns:
         Tuple of (global_config, user_settings, os_env_variables) with the
@@ -28933,8 +28937,9 @@ class SourceWork(NamedTuple):
     a command may write into a content directory it holds for real. The flag
     --run-all-commands makes the run do all of it itself. A dependent of a
     source with a release of its own runs the source's release file, which
-    neither run installs on the machine, so it leaves the source no binary
-    and no IDE extension.
+    the source's run installs into the source's own bin directory and not
+    as the machine's binary, so the dependent leaves the source no machine
+    binary and no IDE extension, and the flag installs neither.
 
     Attributes:
         source: The source profile's display name.

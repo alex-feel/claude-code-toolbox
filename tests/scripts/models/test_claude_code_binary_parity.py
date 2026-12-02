@@ -5,8 +5,11 @@ setup_environment.py validates the resolved configuration the setup applies
 (the standalone script policy prevents a cross-import, so the two are
 deliberate duplicates). Both accept machine, profile and no value, and
 reject everything else, so a typo never installs as the machine binary.
-The profile-mode refusals that need the run (a base run, the version, the
-update controls) are the runtime's alone.
+The profile-mode refusals are the runtime's alone. Only the base-run
+refusal needs the run, because a typed --command-names can make a run
+isolated; the version and update-control refusals read the resolved
+configuration, whose claude-code-version and user-settings can come from
+an inherited file.
 """
 
 from __future__ import annotations
