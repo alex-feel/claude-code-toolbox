@@ -5411,7 +5411,9 @@ MACHINE_WIDE_ENV_CONTROLS: tuple[str, ...] = (
 # the release of a profile that runs its own: its config.json carries them,
 # its launcher exports them to every start, and the setup's own claude
 # commands and Step 6 dependency commands of such a profile get them the
-# same way, while the OS environment never gets them from such a run.
+# same way. Such a run never injects them into the OS environment; a value
+# its configuration declares in os-env-variables still reaches the OS
+# environment through Step 7, as from any isolated run.
 PROFILE_RELEASE_CONTROLS: tuple[tuple[str, str], ...] = (
     *AUTO_UPDATE_ENV_CONTROLS,
     (IDE_SKIP_AUTO_INSTALL_KEY, IDE_SKIP_AUTO_INSTALL_VALUE),
@@ -8097,10 +8099,12 @@ def _urlopen(
 
 
 # claude-code-binary: which Claude Code an isolated profile runs. Without the
-# key, or with machine, the profile runs the machine binary
-# (~/.local/bin/claude[.exe]); with profile it runs a release of its own from
-# PROFILE_RELEASE_DIR inside its directory, the release claude-code-version
-# names (latest when absent)
+# key, or with machine, the profile runs the machine's one Claude Code binary
+# (normally ~/.local/bin/claude[.exe], or an npm or winget installation); with
+# profile a full profile runs a release of its own from PROFILE_RELEASE_DIR
+# inside its directory, the release claude-code-version names (latest when
+# absent), and a profile that links its content from such a source runs that
+# source's file
 CLAUDE_CODE_BINARY_KEY = 'claude-code-binary'
 CLAUDE_CODE_BINARY_PROFILE = 'profile'
 CLAUDE_CODE_BINARY_VALUES = ('machine', CLAUDE_CODE_BINARY_PROFILE)
@@ -8638,11 +8642,10 @@ def _release_stat_identity(status: os.stat_result) -> str:
 
     Returns:
         The digest of its device, its file ID, its size and its
-        modification time. The inode change time stays out: a hard link
-        made to the file or removed from it changes that time where the
-        platform carries no birth time (Linux), while the file stays the
-        same. A file written again or replaced gets another modification
-        time or file ID.
+        modification time. The inode change time (st_ctime on Linux and
+        macOS) stays out: a hard link made to the file or removed from it
+        updates that time while the file stays the same. A file written
+        again or replaced gets another modification time or file ID.
     """
     return leftover_digest([status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns])
 
@@ -29099,7 +29102,12 @@ UNREADABLE_RELEASE_RUN = 'a Claude Code release its manifest records in a shape 
 
 
 def claude_code_run_text(profile: str, owner: str) -> str:
-    """Name the release a profile runs, for the shared-history line.
+    """Name the release a profile runs, for each line that names it.
+
+    Those are the shared-history line, the WARN-but-Respect warnings of
+    apply_profile_release_settings(), the Step 16 line of
+    _keep_profile_release_controls(), so a change of wording here changes
+    all of them.
 
     Args:
         profile: The profile's display name.
@@ -30966,7 +30974,8 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # them. The stale source this run refreshes first, and the dependents
         # that refresh covers, are rewritten to this configuration's pin before
         # this profile installs; this profile's own content dependents take
-        # its configuration in its Step 24; the dependent whose run refreshes
+        # its configuration in its Step 24, or in runs of their own when a
+        # --profile all run started this one; the dependent whose run refreshes
         # its stale source (--for-dependent in the source's run) installs
         # itself once that run returns; and a dependent a source's Step 24 or
         # --profile all starts is told every other profile the command
@@ -31802,8 +31811,9 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # release, whose files hold that release; stale copies in other
         # profiles are listed and left alone, except in the profiles this
         # command reinstalls from this configuration in runs of their own:
-        # the content dependents this run's Step 24 refreshes, the dependent
-        # that started this run, and the profiles --pending-profile names.
+        # the content dependents of this profile, which this run's Step 24 or
+        # the --profile all run that started it reinstalls, the dependent that
+        # started this run, and the profiles --pending-profile names.
         if profile_mode:
             stale_controls_elsewhere = _keep_profile_release_controls(
                 machine_pinned=machine_pinned,
