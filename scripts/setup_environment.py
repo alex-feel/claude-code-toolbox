@@ -746,10 +746,16 @@ ENV_TWINS: tuple[EnvTwin, ...] = (
     EnvTwin('CLAUDE_CODE_TOOLBOX_REMOVE_LEFTOVERS', 'remove_leftovers', 'switch'),
 )
 
-# Twins a child run started by --profile all keeps: the repository credential
-# names nothing in the child's own arguments, while every other twin would
-# change what the child installs
+# Twins every child run keeps: the repository credential names nothing in the
+# child's own arguments, while every other twin would change what the child
+# installs (a child that runs with --skip-install also keeps that switch's
+# twin, which can change nothing there; see child_run_environment())
 CHILD_RUN_INHERITED_TWINS: frozenset[str] = frozenset({'CLAUDE_CODE_TOOLBOX_ENV_AUTH'})
+
+# The twin of --skip-install: it turns the skip on for every run started from
+# a shell that holds it at 1, so a command the setup names for the user names
+# clearing it (skip_install_clearing())
+SKIP_INSTALL_VARIABLE: str = next(twin.variable for twin in ENV_TWINS if twin.dest == 'skip_install')
 
 # Variables the elevated process needs that no argument stands in for: the
 # repository credentials and the Claude Code version the installer pins.
@@ -8838,6 +8844,35 @@ def install_profile_release(
     return release_record_of(held, requested, plan.binary, profile_name), failure
 
 
+def skip_install_variable_in_effect() -> str | None:
+    """Name CLAUDE_CODE_TOOLBOX_SKIP_INSTALL when it is 1 in this run's environment.
+
+    The variable turns --skip-install on for every run started from a shell
+    that holds it, the run a command the setup names for the user included.
+
+    Returns:
+        The variable's name while its value is 1, else None.
+    """
+    return SKIP_INSTALL_VARIABLE if os.environ.get(SKIP_INSTALL_VARIABLE) == '1' else None
+
+
+def skip_install_clearing(skip_install_variable: str | None) -> str:
+    """Render the clearing a command the setup names for the user needs while a variable turns --skip-install on.
+
+    Args:
+        skip_install_variable: The variable that turns --skip-install on for
+            every run while it is set (skip_install_variable_in_effect()),
+            or None.
+
+    Returns:
+        ``, after clearing VARIABLE (unset ..., or Remove-Item ... in
+        PowerShell)``, to append to the command, or an empty string for None.
+    """
+    if skip_install_variable is None:
+        return ''
+    return f', after clearing {clear_variables_text([skip_install_variable])}'
+
+
 def release_install_remedy(
     profile_name: str, *, installed_from_this_configuration: bool, skip_install_variable: str | None,
 ) -> str:
@@ -8855,8 +8890,8 @@ def release_install_remedy(
         installed_from_this_configuration: Whether the profile's manifest
             records the configuration this run was given.
         skip_install_variable: The environment variable that turns
-            --skip-install on for every run while it is set, or None when it
-            is not set.
+            --skip-install on for every run while it is set
+            (skip_install_variable_in_effect()), or None when it is not set.
 
     Returns:
         The remedy, after ``install it by ``.
@@ -8865,10 +8900,7 @@ def release_install_remedy(
         f'running the setup with --profile {profile_name} and' if installed_from_this_configuration
         else 'running this command again'
     )
-    remedy = f'{command} without --skip-install'
-    if skip_install_variable is not None:
-        remedy += f', after clearing {clear_variables_text([skip_install_variable])}'
-    return remedy
+    return f'{command} without --skip-install{skip_install_clearing(skip_install_variable)}'
 
 
 def check_profile_release(
@@ -20239,8 +20271,10 @@ def refresh_dependents(
     A child runs ``--profile <dependent> --yes --child-run --skip-install
     --no-admin`` through the same program this run started from (the script,
     or the packaged entry point), with every argument twin except the
-    repository credential and CLAUDE_CONFIG_DIR removed from its environment,
-    so a variable set for the source cannot change what a dependent installs.
+    repository credential and CLAUDE_CODE_TOOLBOX_SKIP_INSTALL, and
+    CLAUDE_CONFIG_DIR, removed from its environment
+    (child_run_environment()), so a variable set for the source cannot change
+    what a dependent installs.
     ``--child-run`` because this run's summary reports on every installed
     profile, so the child lists none as unrefreshed; after it one
     ``--pending-profile NAME`` per other profile the command reinstalls from
@@ -20276,7 +20310,7 @@ def refresh_dependents(
         run_flags.append(RUN_ALL_COMMANDS_FLAG)
     if remove_leftovers:
         run_flags.append(REMOVE_LEFTOVERS_FLAG)
-    env = child_run_environment()
+    env = child_run_environment(skip_install=True)
     results: list[DependentResult] = []
     for index, profile in enumerate(dependents):
         pending = [
@@ -28913,19 +28947,29 @@ def run_dependent_refresh_step(
     )
 
 
-def child_run_environment() -> dict[str, str]:
+def child_run_environment(*, skip_install: bool) -> dict[str, str]:
     """Build the environment of a child run (of --profile all, a source's Step 24, or a dependent's source refresh).
 
     Every argument twin except the repository credential is dropped, so a
     variable set for the parent cannot change what a child installs, and
     CLAUDE_CONFIG_DIR is dropped so each child resolves its own profile.
+    CLAUDE_CODE_TOOLBOX_SKIP_INSTALL stays in the environment of a child
+    that runs with --skip-install, which turns the skip on anyway: a child
+    whose profile's release file is missing then names clearing the
+    variable in the command that installs it (release_install_remedy()),
+    because that command, run from the same shell, skips the installation
+    too while the variable is set.
+
+    Args:
+        skip_install: Whether the child runs with --skip-install.
 
     Returns:
         The child's environment.
     """
+    kept = CHILD_RUN_INHERITED_TWINS | ({SKIP_INSTALL_VARIABLE} if skip_install else set())
     env = dict(os.environ)
     for twin in ENV_TWINS:
-        if twin.variable not in CHILD_RUN_INHERITED_TWINS:
+        if twin.variable not in kept:
             env.pop(twin.variable, None)
     env.pop('CLAUDE_CONFIG_DIR', None)
     return env
@@ -29478,6 +29522,10 @@ class SourceRefresh(NamedTuple):
             snapshot whose digest is ``digest``; the commands this run leaves
             to the source are read from it, because the source's file holds
             it only once the refresh ran.
+        skip_install_variable: CLAUDE_CODE_TOOLBOX_SKIP_INSTALL when it turns
+            --skip-install on for this run and every run of its shell
+            (skip_install_variable_in_effect()), so each retry names clearing
+            it; None otherwise.
     """
 
     source: str
@@ -29489,6 +29537,7 @@ class SourceRefresh(NamedTuple):
     run_all_commands: bool
     remove_leftovers: bool
     snapshot: dict[str, Any]
+    skip_install_variable: str | None = None
 
     def covered_profiles(self) -> list[str]:
         """Name the profiles the refresh rewrites to this run's configuration: the source, then its other dependents."""
@@ -29528,9 +29577,15 @@ class SourceRefresh(NamedTuple):
 
         Returns:
             ``--profile NAME``, with ``--remove-leftovers`` when the refresh
-            ran with it, so the retry removes the leftovers too.
+            ran with it, so the retry removes the leftovers too, then the
+            clearing of CLAUDE_CODE_TOOLBOX_SKIP_INSTALL when that variable
+            turned --skip-install on, because the retry is the profile's own
+            full run, which the variable would skip in this shell.
         """
-        return f'--profile {profile}' + (f' {REMOVE_LEFTOVERS_FLAG}' if self.remove_leftovers else '')
+        return (
+            f'--profile {profile}' + (f' {REMOVE_LEFTOVERS_FLAG}' if self.remove_leftovers else '')
+            + skip_install_clearing(self.skip_install_variable)
+        )
 
     def elevation_reasons(
         self, home_dir: Path, profile_names: Iterable[str], *, node_upgrade: 'NodeUpgradePlan | None' = None,
@@ -29658,6 +29713,7 @@ def resolve_dependent_configuration(
         bool(args.run_all_commands),
         bool(args.remove_leftovers),
         candidate,
+        skip_install_variable_in_effect(),
     )
     warning(f'Profile "{source.name}" is stale: {refresh.reason_text()}; it is refreshed before this profile installs')
     # The snapshot the refreshed source records, shaped as a run by name
@@ -29674,8 +29730,9 @@ def refresh_source_profile(refresh: SourceRefresh, this_profile: str) -> int:
     The child runs ``--profile SOURCE --yes --child-run --for-dependent
     THIS [--skip-install] --no-admin [--run-all-commands]
     [--remove-leftovers]`` through the same program this run started from,
-    with the environment child_run_environment() builds: ``--child-run``
-    because this run reports on the profiles the refresh covers,
+    with the environment child_run_environment() builds (which keeps
+    CLAUDE_CODE_TOOLBOX_SKIP_INSTALL beside a forwarded --skip-install):
+    ``--child-run`` because this run reports on the profiles the refresh covers,
     ``--for-dependent`` so the source's Step 24 refreshes its other
     dependents and leaves this profile to install itself, the parent's
     ``--skip-install`` so the binary is installed where the parent would
@@ -29698,7 +29755,8 @@ def refresh_source_profile(refresh: SourceRefresh, this_profile: str) -> int:
     print(f'{Colors.CYAN}=== Source profile {refresh.source} ==={Colors.NC}')
     try:
         return subprocess.run(
-            [*launch, *refresh.child_arguments(this_profile)], env=child_run_environment(), check=False,
+            [*launch, *refresh.child_arguments(this_profile)],
+            env=child_run_environment(skip_install=refresh.skip_install), check=False,
         ).returncode
     except OSError as e:
         error(f'Cannot start the run of profile "{refresh.source}": {e}')
@@ -30057,7 +30115,9 @@ def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = F
     recorded pins and their copies of the update controls to their own
     runs. The report at the end names each
     profile with its result and the --profile command that retries a
-    failed one, and, except after a dry run, what the profile's manifest
+    failed one (followed by the clearing of CLAUDE_CODE_TOOLBOX_SKIP_INSTALL
+    while that variable is 1, because the retry is the profile's full run),
+    and, except after a dry run, what the profile's manifest
     records about its leftovers (profile_leftovers_lines()); a parent
     relaunched through UAC then holds its window under the success or
     errors banner until Enter, because that window closes when the process
@@ -30163,7 +30223,7 @@ def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = F
         ) if present
     ]
     launch = [sys.executable, *_elevation_launch_args(__name__, sys.argv[0])]
-    env = child_run_environment()
+    env = child_run_environment(skip_install=bool(args.skip_install))
     # A child's leftovers record counts as this run's only when written
     # after this moment
     started_at = datetime.now(UTC)
@@ -30183,7 +30243,13 @@ def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = F
     print()
     print(f'{Colors.YELLOW}Profiles refreshed:{Colors.NC}')
     failed = 0
-    retry_flags = f' {REMOVE_LEFTOVERS_FLAG}' if args.remove_leftovers else ''
+    # A retry is the profile's own full run: it drops the parent's
+    # --skip-install, and names clearing the variable that would turn the
+    # skip on again in this shell
+    retry_flags = (
+        (f' {REMOVE_LEFTOVERS_FLAG}' if args.remove_leftovers else '')
+        + skip_install_clearing(skip_install_variable_in_effect())
+    )
     for profile, code in results:
         if code == 0:
             print(f'   * {profile.name}: ok')
@@ -31471,7 +31537,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                         f'Its run could not refresh: {", ".join(source_refresh_failures)}',
                     )
                 for name in source_refresh_failures:
-                    info(f'Retry it with {source_refresh.retry_command(name)} after this run.')
+                    info(f'Once this run ends, retry it with {source_refresh.retry_command(name)}.')
             success(
                 f'Profile "{source_refresh.source}" refreshed; installing "{profile_name}" from its '
                 f'{RESOLVED_CONFIG_FILENAME}',
@@ -31523,7 +31589,6 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         release_record: ProfileReleaseRecord | None = None
         release_failure: str | None = None
         if profile_mode:
-            skip_install_variable = next(twin.variable for twin in ENV_TWINS if twin.dest == 'skip_install')
             release_record, release_failure = run_profile_release_step(
                 profile_name=profile_name,
                 requested=claude_code_version_normalized or LATEST_RELEASE_REQUEST,
@@ -31536,9 +31601,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                         target_manifest is not None
                         and manifest_config_identity(target_manifest) == this_identity
                     ),
-                    skip_install_variable=(
-                        skip_install_variable if os.environ.get(skip_install_variable) == '1' else None
-                    ),
+                    skip_install_variable=skip_install_variable_in_effect(),
                 ),
             )
         elif not skip_claude_install and claude_install_decision is not None:

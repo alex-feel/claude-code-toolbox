@@ -923,12 +923,22 @@ class TestChildRunEnvironment:
         values['CLAUDE_CONFIG_DIR'] = '/somewhere'
         values['GITHUB_TOKEN'] = 'token'
         with patch.dict(os.environ, values):
-            env = setup_environment.child_run_environment()
+            env = setup_environment.child_run_environment(skip_install=False)
         assert env['CLAUDE_CODE_TOOLBOX_ENV_AUTH'] == 'set'
         assert env['GITHUB_TOKEN'] == 'token'
         assert 'CLAUDE_CONFIG_DIR' not in env
         stripped = {twin.variable for twin in setup_environment.ENV_TWINS} - setup_environment.CHILD_RUN_INHERITED_TWINS
         assert not stripped & set(env)
+
+    def test_a_child_that_skips_the_install_keeps_the_variable_that_skips_it(self) -> None:
+        """The child names clearing the variable in a remedy, because the variable skips that command too."""
+        values = {twin.variable: '1' for twin in setup_environment.ENV_TWINS}
+        with patch.dict(os.environ, values):
+            env = setup_environment.child_run_environment(skip_install=True)
+        assert env['CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'] == '1'
+        assert env['CLAUDE_CODE_TOOLBOX_ENV_AUTH'] == '1'
+        kept = setup_environment.CHILD_RUN_INHERITED_TWINS | {'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'}
+        assert not ({twin.variable for twin in setup_environment.ENV_TWINS} - kept) & set(env)
 
     def test_every_twin_resolve_args_reads_is_stripped_or_listed_as_inherited(self) -> None:
         """A new twin must be a stripping decision, never an accidental leak."""
@@ -993,6 +1003,48 @@ class TestRefreshAllProfiles:
         assert '* base: ok' in out
         assert '* a: failed (exit code 1); retry with --profile a' in out
         assert '* b: ok' in out
+
+    @pytest.mark.parametrize(
+        ('variable', 'clearing'),
+        [
+            (
+                '1',
+                (
+                    ', after clearing CLAUDE_CODE_TOOLBOX_SKIP_INSTALL (unset CLAUDE_CODE_TOOLBOX_SKIP_INSTALL, '
+                    'or Remove-Item Env:CLAUDE_CODE_TOOLBOX_SKIP_INSTALL in PowerShell)'
+                ),
+            ),
+            (None, ''),
+        ],
+        ids=['variable', 'flag'],
+    )
+    def test_skip_install_variable_reaches_the_children_and_the_retry_names_its_clearing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], variable: str | None, clearing: str,
+    ) -> None:
+        """A retry is the profile's full run, which the variable would skip in this shell."""
+        self._profiles(tmp_path)
+        envs: list[dict[str, str]] = []
+
+        def _run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            envs.append(kwargs['env'])
+            return subprocess.CompletedProcess(argv, 1)
+
+        environment = {} if variable is None else {'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL': variable}
+        with (
+            patch.object(setup_environment, 'get_real_user_home', return_value=tmp_path),
+            patch.object(setup_environment, 'installed_profiles', _REAL_INSTALLED_PROFILES),
+            patch.object(setup_environment.subprocess, 'run', side_effect=_run),
+            patch.dict(os.environ, environment),
+        ):
+            code = setup_environment.refresh_all_profiles(
+                _args(profile='all', yes=True, skip_install=True, remove_leftovers=True),
+            )
+
+        assert code == 1
+        assert [env.get('CLAUDE_CODE_TOOLBOX_SKIP_INSTALL') for env in envs] == [variable] * 3
+        out = capsys.readouterr().out
+        for name in ('base', 'a', 'b'):
+            assert f'* {name}: failed (exit code 1); retry with --profile {name} --remove-leftovers{clearing}\n' in out
 
     @pytest.mark.parametrize(
         ('parent', 'expected_flags'),

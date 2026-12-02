@@ -2476,7 +2476,7 @@ class TestStaleSourceRefresh:
         assert 'The refresh of profile "team-1" failed' not in output
         assert 'Profile "team-1" refreshed with errors (exit code 1); review its output above' in output
         assert 'Its run could not refresh: team-3' in output
-        assert f'Retry it with --profile team-3{suffix} after this run.' in output
+        assert f'Once this run ends, retry it with --profile team-3{suffix}.' in output
         assert 'Profile "team-1" refreshed; installing "team-2" from its resolved-config.yaml' in output
         fresh_digest = read_manifest(claude_dir / 'team-1')['config_digest']
         assert fresh_digest != stale_digest

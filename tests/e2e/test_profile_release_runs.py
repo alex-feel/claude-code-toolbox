@@ -53,6 +53,11 @@ from tests.e2e.user_environment_fake import FakeUserEnvironment
 SHARED_COMMAND = 'echo shared-tool'
 CONTROLS = (*(key for key, _ in setup_environment.AUTO_UPDATE_ENV_CONTROLS), setup_environment.IDE_SKIP_AUTO_INSTALL_KEY)
 LEFT_TO_SOURCE = 'Left to source profile "zsrc"'
+SKIP_INSTALL_VARIABLE = 'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'
+CLEARING = (
+    f', after clearing {SKIP_INSTALL_VARIABLE} (unset {SKIP_INSTALL_VARIABLE}, '
+    f'or Remove-Item Env:{SKIP_INSTALL_VARIABLE} in PowerShell)'
+)
 _ANSI = re.compile(r'\x1b\[[0-9;]*m')
 
 
@@ -273,6 +278,85 @@ class TestProfileAll:
         assert _os_controls() == dict.fromkeys(CONTROLS, ()), (
             'with nothing pinning the machine binary every child deletes the controls and none sets them'
         )
+
+
+@pytest.mark.usefixtures('e2e_isolated_home')
+class TestSkipInstallVariableInChildRuns:
+    """A child run that CLAUDE_CODE_TOOLBOX_SKIP_INSTALL put under --skip-install names clearing it, as its parent does."""
+
+    def test_profile_all_child_names_the_clearing_and_the_run_after_it_installs_the_release(
+        self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
+        stub_releases: StubReleases, configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+    ) -> None:
+        """The child's remedy and the parent's retry both clear the variable, and the run they name installs."""
+        claude_dir = e2e_isolated_home['claude_dir']
+        setup_release_channel.add_release('2.1.900', stub_releases.payload('2.1.900'))
+        cfg = write_config(configs, 'own.yaml', profile_config('2.1.900'))
+        assert run_main([str(cfg), *INSTALL]) == 0
+        binary = release_binary(claude_dir)
+        binary.unlink()
+        runner = write_child_runner(tmp_path, monkeypatch)
+        monkeypatch.setenv(SKIP_INSTALL_VARIABLE, '1')
+        capfd.readouterr()
+
+        assert run_main(['--profile', 'all', '--yes', '--no-admin'], argv0=str(runner)) == 1
+
+        printed = _text(capfd.readouterr())
+        assert (
+            f'Claude Code for profile "own" is missing or does not run ({binary}); install it by running the setup '
+            f'with --profile own and without --skip-install{CLEARING}\n'
+        ) in printed
+        assert f'* own: failed (exit code 1); retry with --profile own{CLEARING}\n' in printed
+        assert not binary.exists()
+
+        monkeypatch.delenv(SKIP_INSTALL_VARIABLE)
+        assert run_main(['--profile', 'own', *INSTALL]) == 0
+
+        assert binary.read_bytes() == stub_releases.payload('2.1.900')
+        assert read_manifest(claude_dir / 'own')['claude_code_binary'] == expected_record(
+            '2.1.900', '2.1.900', binary, 'own',
+        )
+        assert launcher_errors(claude_dir / 'own', binary) == []
+
+    def test_source_refresh_names_the_clearing_and_the_runs_after_it_install_the_release(
+        self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
+        stub_releases: StubReleases, configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+    ) -> None:
+        """The stale source's run and the dependent run that started it both clear the variable before the retry."""
+        claude_dir = e2e_isolated_home['claude_dir']
+        setup_release_channel.add_release('2.1.900', stub_releases.payload('2.1.900'))
+        cfg = _install_source_and_dependent(configs, '2.1.900')
+        source_binary = release_binary(claude_dir, 'zsrc')
+        source_binary.unlink()
+        write_config(configs, 'team.yaml', {**_source_config('2.1.900'), 'user-settings': {'theme': 'light'}})
+        dependent = [str(cfg), '--command-names', 'adep', *INSTALL]
+        runner = write_child_runner(tmp_path, monkeypatch)
+        monkeypatch.setenv(SKIP_INSTALL_VARIABLE, '1')
+        capfd.readouterr()
+
+        assert run_main(dependent, argv0=str(runner)) == 1
+
+        printed = _text(capfd.readouterr())
+        assert '=== Source profile zsrc ===' in printed
+        assert (
+            f'Claude Code for profile "zsrc" is missing or does not run ({source_binary}); install it by running the '
+            f'setup with --profile zsrc and without --skip-install{CLEARING}\n'
+        ) in printed
+        assert f'Retry the source with --profile zsrc{CLEARING}, then run this command again.\n' in printed
+        assert not source_binary.exists()
+
+        monkeypatch.delenv(SKIP_INSTALL_VARIABLE)
+        assert run_main(['--profile', 'zsrc', *INSTALL], argv0=str(runner)) == 0
+        assert run_main(dependent, argv0=str(runner)) == 0
+
+        assert source_binary.read_bytes() == stub_releases.payload('2.1.900')
+        for name in ('zsrc', 'adep'):
+            assert read_manifest(claude_dir / name)['claude_code_binary'] == expected_record(
+                '2.1.900', '2.1.900', source_binary, 'zsrc',
+            ), name
+        assert launcher_errors(claude_dir / 'adep', source_binary) == []
 
 
 def _platform(home: Path, fake: FakeScheduler) -> SchedulerPlatform:

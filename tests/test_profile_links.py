@@ -847,6 +847,37 @@ class TestDependentConfiguration:
         ) in output
         assert 'Applying the configuration profile' not in output
 
+    @pytest.mark.parametrize(
+        ('environment', 'variable'),
+        [({'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL': '1'}, 'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'), ({}, None)],
+        ids=['variable', 'flag'],
+    )
+    def test_skip_install_variable_reaches_the_source_run_and_every_retry_names_its_clearing(
+        self, tmp_path: Path, environment: dict[str, str], variable: str | None,
+    ) -> None:
+        """A retry is the profile's full run, which the variable would skip in this shell."""
+        fetched = {'name': 'Team', 'agents': ['agents/core.md']}
+        source = _source(tmp_path, digest=None)
+        with (
+            patch.object(setup_environment, 'fetch_configuration', return_value=_loaded(fetched)),
+            patch.dict(os.environ, environment),
+        ):
+            refresh = _resolve(source, _args(config=TEAM_URL, skip_install=True), tmp_path).refresh
+            assert refresh is not None
+            child_environment = setup_environment.child_run_environment(skip_install=refresh.skip_install)
+        assert refresh.skip_install_variable == variable
+        assert child_environment.get('CLAUDE_CODE_TOOLBOX_SKIP_INSTALL') == environment.get(
+            'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL',
+        )
+        clearing = (
+            '' if variable is None else
+            f', after clearing {variable} (unset {variable}, or Remove-Item Env:{variable} in PowerShell)'
+        )
+        assert refresh.retry_command('team-1') == f'--profile team-1{clearing}'
+        assert refresh._replace(remove_leftovers=True).retry_command('team-3') == (
+            f'--profile team-3 --remove-leftovers{clearing}'
+        )
+
     def test_missing_digest_refreshes_the_source(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         fetched = {'name': 'Team', 'agents': ['agents/core.md']}
         source = _source(tmp_path, digest=None)
