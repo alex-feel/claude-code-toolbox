@@ -746,6 +746,11 @@ TEAM_URL = 'https://example.com/team.yaml'
 SNAPSHOT_TEXT = 'name: Team\nagents:\n- agents/core.md\n'
 
 
+def _probe_release_file(binary: Path) -> str | None:
+    """Stand in for probe_profile_release(): a release file that is there runs."""
+    return '2.1.900' if binary.is_file() else None
+
+
 def _loaded(config: dict[str, Any], version: str | None = '1.1.0') -> setup_environment.LoadedConfiguration:
     """A configuration as fetch_configuration() returns it."""
     return setup_environment.LoadedConfiguration(config, TEAM_URL, version, [])
@@ -852,10 +857,10 @@ class TestDependentConfiguration:
         [({'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL': '1'}, 'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'), ({}, None)],
         ids=['variable', 'flag'],
     )
-    def test_skip_install_variable_reaches_the_source_run_and_every_retry_names_its_clearing(
+    def test_skip_install_variable_reaches_the_source_run(
         self, tmp_path: Path, environment: dict[str, str], variable: str | None,
     ) -> None:
-        """A retry is the profile's full run, which the variable would skip in this shell."""
+        """The source's run keeps the variable beside --skip-install, so its own remedy can name the clearing."""
         fetched = {'name': 'Team', 'agents': ['agents/core.md']}
         source = _source(tmp_path, digest=None)
         with (
@@ -869,13 +874,62 @@ class TestDependentConfiguration:
         assert child_environment.get('CLAUDE_CODE_TOOLBOX_SKIP_INSTALL') == environment.get(
             'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL',
         )
-        clearing = (
-            '' if variable is None else
-            f', after clearing {variable} (unset {variable}, or Remove-Item Env:{variable} in PowerShell)'
-        )
-        assert refresh.retry_command('team-1') == f'--profile team-1{clearing}'
-        assert refresh._replace(remove_leftovers=True).retry_command('team-3') == (
-            f'--profile team-3 --remove-leftovers{clearing}'
+
+    @pytest.mark.parametrize(
+        ('variable', 'clearing'),
+        [
+            (
+                'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL',
+                (
+                    ', after clearing CLAUDE_CODE_TOOLBOX_SKIP_INSTALL (unset CLAUDE_CODE_TOOLBOX_SKIP_INSTALL, '
+                    'or Remove-Item Env:CLAUDE_CODE_TOOLBOX_SKIP_INSTALL in PowerShell)'
+                ),
+            ),
+            (None, ''),
+        ],
+        ids=['variable', 'flag'],
+    )
+    def test_a_source_whose_release_is_missing_is_retried_by_the_run_that_installs_it(
+        self, tmp_path: Path, variable: str | None, clearing: str,
+    ) -> None:
+        """The source's retry drops --skip-install and clears the variable; a sibling's retry does neither."""
+        refresh = self._refresh(tmp_path, variable, {'claude-code-binary': 'profile'})
+
+        with patch.object(setup_environment, 'probe_profile_release', _probe_release_file):
+            retry = refresh.source_retry_command()
+
+        assert retry == f'--profile team-1 --remove-leftovers{clearing}'
+        assert refresh.retry_command('team-3') == '--profile team-3 --remove-leftovers'
+
+    @pytest.mark.parametrize(
+        ('snapshot', 'release_runs'),
+        [({'claude-code-binary': 'profile'}, True), ({}, False)],
+        ids=['release-runs', 'machine-binary'],
+    )
+    @pytest.mark.parametrize('variable', ['CLAUDE_CODE_TOOLBOX_SKIP_INSTALL', None], ids=['variable', 'flag'])
+    def test_a_source_that_failed_for_another_reason_is_retried_as_the_refresh_ran_it(
+        self, tmp_path: Path, snapshot: dict[str, Any], release_runs: bool, variable: str | None,
+    ) -> None:
+        """The source's retry keeps --skip-install and names no clearing; neither does a sibling's."""
+        refresh = self._refresh(tmp_path, variable, snapshot)
+        if release_runs:
+            binary = setup_environment.profile_release_binary(refresh.directory)
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'release')
+
+        with patch.object(setup_environment, 'probe_profile_release', _probe_release_file):
+            retry = refresh.source_retry_command()
+
+        assert retry == '--profile team-1 --skip-install --remove-leftovers'
+        assert refresh.retry_command('team-3') == '--profile team-3 --remove-leftovers'
+
+    def _refresh(
+        self, tmp_path: Path, variable: str | None, snapshot: dict[str, Any],
+    ) -> setup_environment.SourceRefresh:
+        """A refresh of team-1 under --skip-install and --remove-leftovers, its release file not installed."""
+        source = _source(tmp_path, digest=None)
+        return setup_environment.SourceRefresh(
+            'team-1', source.directory, 'missing', 'digest', ['team-3'], True, False, True, snapshot, variable,
         )
 
     def test_missing_digest_refreshes_the_source(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

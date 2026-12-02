@@ -319,6 +319,31 @@ class TestSkipInstallVariableInChildRuns:
         )
         assert launcher_errors(claude_dir / 'own', binary) == []
 
+    def test_profile_all_retries_a_child_that_failed_for_another_reason_as_it_ran(
+        self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
+        stub_releases: StubReleases, configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+    ) -> None:
+        """A child whose release runs and whose dependency fails is retried with --skip-install and no clearing."""
+        claude_dir = e2e_isolated_home['claude_dir']
+        setup_release_channel.add_release('2.1.900', stub_releases.payload('2.1.900'))
+        cfg = write_config(configs, 'own.yaml', profile_config('2.1.900'))
+        assert run_main([str(cfg), *INSTALL]) == 0
+        write_config(configs, 'own.yaml', profile_config('2.1.900', dependencies={'common': ['exit 7']}))
+        binary = release_binary(claude_dir)
+        identity = setup_environment.release_file_identity(binary)
+        runner = write_child_runner(tmp_path, monkeypatch)
+        monkeypatch.setenv(SKIP_INSTALL_VARIABLE, '1')
+        capfd.readouterr()
+
+        assert run_main(['--profile', 'all', '--yes', '--no-admin'], argv0=str(runner)) == 1
+
+        printed = _text(capfd.readouterr())
+        assert 'Failed to install dependency: exit 7' in printed
+        assert '* own: failed (exit code 1); retry with --profile own --skip-install\n' in printed
+        assert 'after clearing' not in printed
+        assert setup_environment.release_file_identity(binary) == identity
+
     def test_source_refresh_names_the_clearing_and_the_runs_after_it_install_the_release(
         self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
         stub_releases: StubReleases, configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

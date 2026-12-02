@@ -81,6 +81,11 @@ def _args(
         return setup_environment.resolve_args(namespace)
 
 
+def _probe_release_file(binary: Path) -> str | None:
+    """Stand in for probe_profile_release(): a release file that is there runs."""
+    return '2.1.900' if binary.is_file() else None
+
+
 def _manifest(
     directory: Path,
     name: str | None,
@@ -1004,47 +1009,114 @@ class TestRefreshAllProfiles:
         assert '* a: failed (exit code 1); retry with --profile a' in out
         assert '* b: ok' in out
 
-    @pytest.mark.parametrize(
-        ('variable', 'clearing'),
-        [
-            (
-                '1',
-                (
-                    ', after clearing CLAUDE_CODE_TOOLBOX_SKIP_INSTALL (unset CLAUDE_CODE_TOOLBOX_SKIP_INSTALL, '
-                    'or Remove-Item Env:CLAUDE_CODE_TOOLBOX_SKIP_INSTALL in PowerShell)'
-                ),
-            ),
-            (None, ''),
-        ],
-        ids=['variable', 'flag'],
-    )
-    def test_skip_install_variable_reaches_the_children_and_the_retry_names_its_clearing(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], variable: str | None, clearing: str,
-    ) -> None:
-        """A retry is the profile's full run, which the variable would skip in this shell."""
-        self._profiles(tmp_path)
+    def _release_profiles(self, home: Path, *, file_runs: bool) -> None:
+        """Install the machine-binary base, the profile own with a release of its own, and dep, which links own's content.
+
+        The release file own's and dep's manifests record is there only when
+        file_runs is set.
+        """
+        claude_dir = home / '.claude'
+        binary = setup_environment.profile_release_binary(claude_dir / 'own')
+        record = {
+            'version': '2.1.900', 'requested': '2.1.900', 'path': str(binary), 'owner': 'own', 'identity': 'id',
+        }
+        _manifest(claude_dir, None, [], origin=None)
+        _manifest(claude_dir / 'own', 'own', ['own'], claude_code_binary=record)
+        _manifest(
+            claude_dir / 'dep', 'dep', ['dep'], claude_code_binary=record,
+            link={'dirs': ['skills'], 'source': 'own', 'origins': {'dirs': 'cli', 'source': 'cli'}},
+        )
+        if file_runs:
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'release')
+
+    def _report_of_failed_children(
+        self, home: Path, parent: argparse.Namespace, environment: dict[str, str], capsys: pytest.CaptureFixture[str],
+    ) -> tuple[list[dict[str, str]], list[str]]:
+        """Run --profile all with every child failing; return the children's environments and the report's lines."""
         envs: list[dict[str, str]] = []
 
         def _run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             envs.append(kwargs['env'])
             return subprocess.CompletedProcess(argv, 1)
 
-        environment = {} if variable is None else {'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL': variable}
         with (
-            patch.object(setup_environment, 'get_real_user_home', return_value=tmp_path),
+            patch.object(setup_environment, 'get_real_user_home', return_value=home),
             patch.object(setup_environment, 'installed_profiles', _REAL_INSTALLED_PROFILES),
             patch.object(setup_environment.subprocess, 'run', side_effect=_run),
+            patch.object(setup_environment, 'probe_profile_release', _probe_release_file),
             patch.dict(os.environ, environment),
         ):
-            code = setup_environment.refresh_all_profiles(
-                _args(profile='all', yes=True, skip_install=True, remove_leftovers=True),
-            )
-
-        assert code == 1
-        assert [env.get('CLAUDE_CODE_TOOLBOX_SKIP_INSTALL') for env in envs] == [variable] * 3
+            assert setup_environment.refresh_all_profiles(parent) == 1
         out = capsys.readouterr().out
-        for name in ('base', 'a', 'b'):
-            assert f'* {name}: failed (exit code 1); retry with --profile {name} --remove-leftovers{clearing}\n' in out
+        return envs, out[out.index('Profiles refreshed:'):].splitlines()[1:4]
+
+    @pytest.mark.parametrize(
+        ('environment', 'clearing'),
+        [
+            (
+                {'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL': '1'},
+                (
+                    ', after clearing CLAUDE_CODE_TOOLBOX_SKIP_INSTALL (unset CLAUDE_CODE_TOOLBOX_SKIP_INSTALL, '
+                    'or Remove-Item Env:CLAUDE_CODE_TOOLBOX_SKIP_INSTALL in PowerShell)'
+                ),
+            ),
+            ({}, ''),
+        ],
+        ids=['variable', 'flag'],
+    )
+    def test_a_missing_release_is_retried_by_the_run_that_installs_it(
+        self, tmp_path: Path, environment: dict[str, str], clearing: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Only the profiles whose release is missing drop --skip-install, and only they name the variable's clearing."""
+        self._release_profiles(tmp_path, file_runs=False)
+
+        envs, report = self._report_of_failed_children(
+            tmp_path, _args(profile='all', yes=True, skip_install=True, remove_leftovers=True), environment, capsys,
+        )
+
+        assert [env.get('CLAUDE_CODE_TOOLBOX_SKIP_INSTALL') for env in envs] == [
+            environment.get('CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'),
+        ] * 3
+        assert report == [
+            '   * base: failed (exit code 1); retry with --profile base --skip-install --remove-leftovers',
+            f'   * own: failed (exit code 1); retry with --profile own --remove-leftovers{clearing}',
+            (
+                '   * dep: failed (exit code 1); the Claude Code release of its source "own" is missing or does not '
+                f'run: retry with --profile own --remove-leftovers{clearing}'
+            ),
+        ]
+
+    @pytest.mark.parametrize(
+        'environment', [{'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL': '1'}, {}], ids=['variable', 'flag'],
+    )
+    def test_an_unrelated_failure_is_retried_as_the_child_ran(
+        self, tmp_path: Path, environment: dict[str, str], capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A profile whose release runs failed for another reason: its retry keeps --skip-install and clears nothing."""
+        self._release_profiles(tmp_path, file_runs=True)
+
+        _envs, report = self._report_of_failed_children(
+            tmp_path, _args(profile='all', yes=True, skip_install=True), environment, capsys,
+        )
+
+        assert report == [
+            f'   * {name}: failed (exit code 1); retry with --profile {name} --skip-install'
+            for name in ('base', 'own', 'dep')
+        ]
+        assert not any('after clearing' in line for line in report)
+
+    def test_a_run_without_skip_install_is_retried_as_it_ran(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Without --skip-install every retry is the profile's full run, which installs a missing release itself."""
+        self._release_profiles(tmp_path, file_runs=True)
+
+        _envs, report = self._report_of_failed_children(tmp_path, _args(profile='all', yes=True), {}, capsys)
+
+        assert report == [
+            f'   * {name}: failed (exit code 1); retry with --profile {name}' for name in ('base', 'own', 'dep')
+        ]
 
     @pytest.mark.parametrize(
         ('parent', 'expected_flags'),

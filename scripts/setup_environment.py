@@ -8903,6 +8903,29 @@ def release_install_remedy(
     return f'{command} without --skip-install{skip_install_clearing(skip_install_variable)}'
 
 
+def missing_release_owner(profile_dir: Path) -> str | None:
+    """Name the profile whose run installs the Claude Code release a profile runs, when that release is missing.
+
+    Args:
+        profile_dir: The profile directory, whose manifest records the
+            release the profile runs.
+
+    Returns:
+        The owner the manifest records -- the profile itself, or the source
+        of a profile that links its content -- when the file it records is
+        missing or does not run; None when the manifest records no release
+        (the profile runs the machine's binary), cannot be read, or the file
+        runs.
+    """
+    try:
+        record = profile_release_record(read_profile_manifest(profile_dir / MANIFEST_FILENAME))
+    except ValueError:
+        return None
+    if record is None or probe_profile_release(record.path) is not None:
+        return None
+    return record.owner
+
+
 def check_profile_release(
     binary: Path, *, profile_name: str, requested: str, install_remedy: str,
 ) -> ProfileReleaseRecord:
@@ -29524,8 +29547,9 @@ class SourceRefresh(NamedTuple):
             it only once the refresh ran.
         skip_install_variable: CLAUDE_CODE_TOOLBOX_SKIP_INSTALL when it turns
             --skip-install on for this run and every run of its shell
-            (skip_install_variable_in_effect()), so each retry names clearing
-            it; None otherwise.
+            (skip_install_variable_in_effect()), so a retry that installs the
+            source's missing release names clearing it
+            (source_retry_command()); None otherwise.
     """
 
     source: str
@@ -29570,21 +29594,47 @@ class SourceRefresh(NamedTuple):
         ]
 
     def retry_command(self, profile: str) -> str:
-        """Name the command that retries the source, or a dependent its run left behind, as the refresh ran it.
+        """Name the command that retries a dependent the source's run left behind.
+
+        A dependent leaves the install of Claude Code to its source's run,
+        which the refresh performed, so the retry is the dependent's own
+        run, with neither --skip-install nor a clearing.
 
         Args:
-            profile: The source's or the dependent's display name.
+            profile: The dependent's display name.
 
         Returns:
             ``--profile NAME``, with ``--remove-leftovers`` when the refresh
-            ran with it, so the retry removes the leftovers too, then the
-            clearing of CLAUDE_CODE_TOOLBOX_SKIP_INSTALL when that variable
-            turned --skip-install on, because the retry is the profile's own
-            full run, which the variable would skip in this shell.
+            ran with it, so the retry removes the leftovers too.
         """
+        return f'--profile {profile}' + (f' {REMOVE_LEFTOVERS_FLAG}' if self.remove_leftovers else '')
+
+    def source_retry_command(self) -> str:
+        """Name the command that retries the source's run.
+
+        The retry runs the source as the refresh ran it, its --skip-install
+        included, so it does no work the failed run skipped. When the
+        configuration the refresh installs gives the source a Claude Code
+        release of its own (runs_profile_release()) and the source's file is
+        missing or does not run, the retry is instead the run that installs
+        that release: without --skip-install, after clearing
+        CLAUDE_CODE_TOOLBOX_SKIP_INSTALL when that variable turned the skip
+        on, because it would skip the install again in this shell.
+
+        Returns:
+            ``--profile SOURCE``, then ``--skip-install`` for a retry as the
+            refresh ran, ``--remove-leftovers`` when the refresh ran with it,
+            and the clearing for a retry that installs the release.
+        """
+        installs_release = (
+            runs_profile_release(self.snapshot)
+            and probe_profile_release(profile_release_binary(self.directory)) is None
+        )
         return (
-            f'--profile {profile}' + (f' {REMOVE_LEFTOVERS_FLAG}' if self.remove_leftovers else '')
-            + skip_install_clearing(self.skip_install_variable)
+            f'--profile {self.source}'
+            + (' --skip-install' if self.skip_install and not installs_release else '')
+            + (f' {REMOVE_LEFTOVERS_FLAG}' if self.remove_leftovers else '')
+            + (skip_install_clearing(self.skip_install_variable) if installs_release else '')
         )
 
     def elevation_reasons(
@@ -30095,6 +30145,37 @@ def profile_leftovers_lines(
     return lines
 
 
+def failed_profile_retry(profile: InstalledProfile, *, skip_install: bool, remove_leftovers: bool) -> str:
+    """Name what retries a profile whose --profile all child failed.
+
+    The retry runs the profile as its child ran, --skip-install included,
+    so it does no work the failed run skipped. A profile whose manifest
+    records a Claude Code release whose file is now missing or does not run
+    (missing_release_owner()) is retried instead by the run that installs
+    that release: the profile's own, or the source's for a profile that
+    links its content, whose Step 24 refreshes the profile too. That run
+    goes without --skip-install, after clearing CLAUDE_CODE_TOOLBOX_SKIP_INSTALL
+    while the variable is 1, because it would skip the install again in
+    this shell.
+
+    Args:
+        profile: The failed profile, read again after its child ran.
+        skip_install: Whether the children ran with --skip-install.
+        remove_leftovers: Whether the children ran with --remove-leftovers.
+
+    Returns:
+        The retry, after the report's ``failed (exit code N); ``.
+    """
+    leftovers = f' {REMOVE_LEFTOVERS_FLAG}' if remove_leftovers else ''
+    owner = missing_release_owner(profile.directory)
+    if owner is None:
+        return f'retry with --profile {profile.name}' + (' --skip-install' if skip_install else '') + leftovers
+    install = f'retry with --profile {owner}{leftovers}{skip_install_clearing(skip_install_variable_in_effect())}'
+    if owner == profile.name:
+        return install
+    return f'the Claude Code release of its source "{owner}" is missing or does not run: {install}'
+
+
 def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = False) -> int:
     """Re-run every installed profile, the base first, each in its own child run.
 
@@ -30115,8 +30196,7 @@ def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = F
     recorded pins and their copies of the update controls to their own
     runs. The report at the end names each
     profile with its result and the --profile command that retries a
-    failed one (followed by the clearing of CLAUDE_CODE_TOOLBOX_SKIP_INSTALL
-    while that variable is 1, because the retry is the profile's full run),
+    failed one (failed_profile_retry()),
     and, except after a dry run, what the profile's manifest
     records about its leftovers (profile_leftovers_lines()); a parent
     relaunched through UAC then holds its window under the success or
@@ -30243,19 +30323,15 @@ def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = F
     print()
     print(f'{Colors.YELLOW}Profiles refreshed:{Colors.NC}')
     failed = 0
-    # A retry is the profile's own full run: it drops the parent's
-    # --skip-install, and names clearing the variable that would turn the
-    # skip on again in this shell
-    retry_flags = (
-        (f' {REMOVE_LEFTOVERS_FLAG}' if args.remove_leftovers else '')
-        + skip_install_clearing(skip_install_variable_in_effect())
-    )
     for profile, code in results:
         if code == 0:
             print(f'   * {profile.name}: ok')
         else:
             failed += 1
-            print(f'   * {profile.name}: failed (exit code {code}); retry with --profile {profile.name}{retry_flags}')
+            retry = failed_profile_retry(
+                profile, skip_install=bool(args.skip_install), remove_leftovers=bool(args.remove_leftovers),
+            )
+            print(f'   * {profile.name}: failed (exit code {code}); {retry}')
         # A dry run's children write nothing, so their manifests say
         # nothing about this run
         if not args.dry_run:
@@ -31512,7 +31588,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                     f'profile "{profile_name}" was not installed.',
                 )
                 info(
-                    f'Retry the source with {source_refresh.retry_command(source_refresh.source)}, '
+                    f'Retry the source with {source_refresh.source_retry_command()}, '
                     'then run this command again.',
                 )
                 sys.exit(1)
@@ -32444,7 +32520,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                     f'The run of profile "{source_refresh.source}" that refreshed the source of this profile ended '
                     f'with exit code {source_refresh_code}.',
                 )
-                error(f'Review its output above, then retry it with {source_refresh.retry_command(source_refresh.source)}.')
+                error(f'Review its output above, then retry it with {source_refresh.source_retry_command()}.')
                 print()
             if dependent_failures or source_refresh_failures:
                 assert source_refresh is not None or not source_refresh_failures

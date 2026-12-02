@@ -1909,7 +1909,7 @@ class TestStaleSourceRefresh:
         assert '=== Source profile team-1 ===' in output
         assert 'child failed' in output
         assert 'The refresh of profile "team-1" failed (exit code 3); profile "team-2" was not installed.' in output
-        assert f'Retry the source with --profile team-1{suffix}, then run this command again.' in output
+        assert f'Retry the source with --profile team-1 --skip-install{suffix}, then run this command again.' in output
         assert 'Step 1:' not in output
         assert home_state(claude_dir / 'team-2') == dependent_before
         assert _theme(claude_dir / 'team-2') == 'dark'
@@ -2532,7 +2532,7 @@ class TestStaleSourceRefresh:
         assert (
             'The run of profile "team-1" that refreshed the source of this profile ended with exit code 1.'
         ) in dependent_tail
-        assert f'Review its output above, then retry it with --profile team-1{suffix}.' in dependent_tail
+        assert f'Review its output above, then retry it with --profile team-1 --skip-install{suffix}.' in dependent_tail
         assert 'The following dependent profiles failed to refresh:' not in dependent_tail
 
 
