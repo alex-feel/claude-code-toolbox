@@ -305,7 +305,7 @@ class TestMainTargetMode:
             call.install_claude_into_directory(RELEASE, tmp_path),
         ]
 
-    def test_git_bash_off_path_is_named_for_claude_code(
+    def test_git_bash_off_path_is_recorded_in_the_toolbox_variable(
         self, tmp_path: Path, machine_steps: MagicMock, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         with patch('platform.system', return_value='Windows'), patch('install_claude.shutil.which', return_value=None):
