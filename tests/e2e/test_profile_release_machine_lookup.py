@@ -5,8 +5,11 @@ directory first on PATH, so a claude the session starts -- a hook, the Bash
 tool, a script -- is that release. A setup run or an installer run started in
 such a session for the machine's binary looks past that directory: the setup
 registers the MCP servers of a profile that runs the machine's binary with
-the next claude on PATH, and the installer installs the machine's binary
-instead of taking the profile's release for it. A copy of the same release
+the next claude on PATH and runs its dependency commands as a session of
+that profile starts, without the directory, the launcher's list of it and
+its record of the terminal's update controls, whose values come back; the
+installer installs the machine's binary instead of taking the profile's
+release for it. A copy of the same release
 outside every profile is accepted where it stands, which shows that the
 lookup tells the two apart by the profile's manifest, not by the file.
 
@@ -29,6 +32,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import setup_environment
 from tests.e2e.fixtures.installer_child import LOOKUP_VARIABLE
 from tests.e2e.installer_child_support import INSTALL_METHOD_VARIABLE
 from tests.e2e.installer_child_support import VERSION_VARIABLE
@@ -57,6 +61,8 @@ setup_child.main()
 '''
 # Seconds a setup child may run
 SETUP_TIMEOUT_SECONDS = 600
+# Prefix of the records of the terminal's update controls a launcher keeps
+CALLER = setup_environment.CALLER_CONTROL_PREFIX
 
 
 @pytest.fixture
@@ -127,6 +133,63 @@ class TestSetup:
         assert completed.returncode == 0, (completed.stdout + completed.stderr)[-6000:]
         adds = [run for run in read_stub_runs(record) if run.argv[:2] == ['mcp', 'add']]
         assert [run.version for run in adds] == [started], (completed.stdout + completed.stderr)[-6000:]
+
+    @pytest.mark.parametrize(
+        ('first', 'started'),
+        [('own', MACHINE_RELEASE), ('plain', PROFILE_RELEASE)],
+        ids=['profile-release-skipped', 'control-plain-copy-taken'],
+    )
+    def test_dependency_commands_run_the_claude_a_session_of_the_machine_binary_runs(
+        self, first: str, started: str, own_release: Path, plain_release: Path, stub_releases: StubReleases,
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Started from a session of a profile with its own release, Step 6 runs claude as a machine-binary session does.
+
+        The session's launcher put the release's directory first on PATH,
+        listed it, recorded the terminal's update controls and exported its
+        own; a dependency command of a profile that runs the machine's binary
+        runs without that directory, the list and the records, with the
+        terminal's controls back and an unrecorded control left as it was.
+        """
+        machine = stub_releases.write(tmp_path / 'machine' / BINARY_NAME, MACHINE_RELEASE)
+        record = tmp_path / 'stub-runs.jsonl'
+        monkeypatch.setenv(STUB_RECORD_VARIABLE, str(record))
+        cfg = write_config(tmp_path / 'configs', 'machine.yaml', {
+            'name': 'Machine Release',
+            'command-names': ['mach'],
+            'dependencies': {'common': ['claude --version']},
+        })
+        project = tmp_path / 'project'
+        project.mkdir()
+        runner = tmp_path / 'setup_runner.py'
+        runner.write_text(SETUP_RUNNER, encoding='utf-8')
+        release_dir = str(_first_on_path(first, own_release, plain_release).parent)
+        env = {
+            **os.environ,
+            'PATH': os.pathsep.join([release_dir, str(machine.parent), *path_without_claude()]),
+            setup_environment.PROFILE_RELEASE_DIRS_VARIABLE: release_dir,
+            **dict(setup_environment.PROFILE_RELEASE_CONTROLS),
+            f'{CALLER}DISABLE_AUTOUPDATER': '+0',
+            f'{CALLER}DISABLE_UPDATES': '-',
+        }
+
+        completed = subprocess.run(
+            [sys.executable, str(runner), str(cfg), '--yes', '--skip-install', '--no-admin'],
+            cwd=project, env=env, capture_output=True, encoding='utf-8', errors='replace', check=False,
+            timeout=SETUP_TIMEOUT_SECONDS,
+        )
+
+        printed = (completed.stdout + completed.stderr)[-6000:]
+        assert completed.returncode == 0, printed
+        [run] = [run for run in read_stub_runs(record) if run.argv == ['--version'] and run.cwd == str(project)]
+        assert run.version == started, printed
+        if first == 'own':
+            assert release_dir not in run.env['PATH'].split(os.pathsep)
+        assert run.env.get('DISABLE_AUTOUPDATER') == '0'
+        assert 'DISABLE_UPDATES' not in run.env
+        assert run.env.get('CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL') == '1'
+        assert not [name for name in run.env if name.startswith(CALLER)]
+        assert setup_environment.PROFILE_RELEASE_DIRS_VARIABLE not in run.env
 
 
 @pytest.mark.usefixtures('e2e_isolated_home')

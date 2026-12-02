@@ -8,10 +8,15 @@ claude command with it. The Step 6 dependency commands of a profile with its
 own release start with an environment composed for each command: the run's
 environment as it is then, the release's directory first on PATH and the
 controls set; the sudo retry of a global npm install receives the same.
+Those of a profile that runs the machine's binary start as a session of
+that profile does: without the directories whose claude a manifest records
+as a profile's own release, without their list, and with the update
+controls the terminal of an enclosing session of such a release had.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -123,6 +128,50 @@ class TestDependencyEnvironment:
         assert env['PATH'].split(os.pathsep) == [str(binary.parent), '/rebuilt']
         assert os.environ['PATH'] == '/rebuilt'
         assert not any(name in os.environ for name in CONTROLS)
+
+
+class TestMachineDependencyEnvironment:
+    """machine_dependency_environment() starts a command as a session of the machine's binary starts."""
+
+    def _release_dir(self, tmp_path: Path) -> Path:
+        """Install a profile whose manifest records its own release, and return the release's directory."""
+        binary = setup_environment.profile_release_binary(tmp_path / 'own')
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b'release')
+        (tmp_path / 'own' / 'manifest.json').write_text(
+            json.dumps({'claude_code_binary': {'path': str(binary)}}), encoding='utf-8',
+        )
+        return binary.parent
+
+    def test_a_session_of_a_profile_release_is_undone(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The release's directory, its list and the records go; each recorded control gets its terminal value."""
+        release_dir = self._release_dir(tmp_path)
+        monkeypatch.setenv('PATH', os.pathsep.join([str(release_dir), '/first', '/second']))
+        monkeypatch.setenv(setup_environment.PROFILE_RELEASE_DIRS_VARIABLE, str(release_dir))
+        for name, value in CONTROLS.items():
+            monkeypatch.setenv(name, value)
+        caller = setup_environment.CALLER_CONTROL_PREFIX
+        monkeypatch.setenv(f'{caller}DISABLE_AUTOUPDATER', '+')
+        monkeypatch.setenv(f'{caller}DISABLE_UPDATES', '-')
+        monkeypatch.setenv('CCT_UNIT_MARKER', 'kept')
+
+        env = setup_environment.machine_dependency_environment()
+
+        assert env['PATH'].split(os.pathsep) == ['/first', '/second']
+        assert env['DISABLE_AUTOUPDATER'] == ''
+        assert 'DISABLE_UPDATES' not in env
+        assert env['CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL'] == '1', 'a control without a record stays as it is'
+        assert env['CCT_UNIT_MARKER'] == 'kept'
+        assert setup_environment.PROFILE_RELEASE_DIRS_VARIABLE not in env
+        assert not [name for name in env if name.startswith(caller)]
+        assert os.environ['PATH'].split(os.pathsep)[0] == str(release_dir), 'the run keeps its own environment'
+        assert os.environ['DISABLE_UPDATES'] == '1'
+
+    def test_a_run_outside_such_a_session_starts_with_its_own_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv('PATH', os.pathsep.join(['/first', '/second']))
+        monkeypatch.setenv('DISABLE_UPDATES', '1')
+
+        assert setup_environment.machine_dependency_environment() == dict(os.environ)
 
 
 class TestInstallDependencies:

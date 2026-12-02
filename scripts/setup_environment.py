@@ -9187,6 +9187,39 @@ def dependency_environment(release: ProfileReleaseRecord) -> dict[str, str]:
     return environment
 
 
+def machine_dependency_environment() -> dict[str, str]:
+    """Return the environment one Step 6 dependency command of a profile that runs the machine's binary starts with.
+
+    Composed when the command starts, from the run's environment as it is
+    then, the way the launcher of such a profile starts a session
+    (_machine_claude_binary_block()): PATH without every directory whose
+    claude a profile's manifest records as its own release
+    (_machine_claude_search_path()), without the list of such directories
+    (PROFILE_RELEASE_DIRS_VARIABLE), and with each update control given the
+    value the outermost launcher of a profile with its own release recorded
+    for its caller (CALLER_CONTROL_PREFIX), the record dropped; a control
+    without a record stays as it is. A setup run started from a session of
+    a profile with its own release therefore runs a dependency command that
+    runs claude with the machine's binary and the terminal's controls, as a
+    session of this profile does.
+
+    Returns:
+        The environment.
+    """
+    environment = dict(os.environ)
+    search_path = _machine_claude_search_path()
+    if search_path is not None:
+        environment['PATH'] = search_path
+    environment.pop(PROFILE_RELEASE_DIRS_VARIABLE, None)
+    for name, _ in PROFILE_RELEASE_CONTROLS:
+        recorded = environment.pop(CALLER_CONTROL_PREFIX + name, None)
+        if recorded == '-':
+            environment.pop(name, None)
+        elif recorded is not None and recorded.startswith('+'):
+            environment[name] = recorded[1:]
+    return environment
+
+
 class FileValidator:
     """Validates file availability for both remote URLs and local paths.
 
@@ -31837,13 +31870,18 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # that no command installs any more is listed as a leftover, which a
         # later run given --remove-leftovers removes
         dependency_observer = dependency_entry_observer(artifact_base_dir, linked_entries)
-        # A profile that runs its own release runs every command with that
-        # release first on PATH and the update controls set, composed when
-        # the command starts
+        # Each command's environment is composed when it starts: a profile
+        # that runs its own release runs it with that release first on PATH
+        # and the update controls set, any other profile as a session of the
+        # machine's binary, without the release directories and with the
+        # controls a session of another profile's release recorded
         dependency_failures = install_dependencies(
             dependencies,
             observer=dependency_observer,
-            environment=None if release_record is None else partial(dependency_environment, release_record),
+            environment=(
+                machine_dependency_environment if release_record is None
+                else partial(dependency_environment, release_record)
+            ),
         )
         dependency_attribution = attribute_dependency_entries(
             (target_manifest or {}).get(DEPENDENCY_ENTRIES_KEY),
