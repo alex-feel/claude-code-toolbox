@@ -48,6 +48,9 @@ from tests.e2e.validators import validate_manifest
 WINDOWS = sys.platform == 'win32'
 IDE_ROW = f'IDE extension {setup_environment.IDE_EXTENSION_ID}'
 STEP_2_SKIPPED = 'Step 2: Skipping IDE extensions (this profile runs its own Claude Code release)'
+MISSING = 'Claude Code for profile "own" is missing or does not run'
+THIS_COMMAND = 'install it by running this command again without --skip-install'
+SKIP_INSTALL_VARIABLE = 'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'
 
 
 @pytest.fixture
@@ -81,6 +84,16 @@ def _spy(monkeypatch: pytest.MonkeyPatch, calls: list[str], name: str) -> None:
         return real(*args, **kwargs)
 
     monkeypatch.setattr(setup_environment, name, _recorded)
+
+
+def _assert_installed(claude_dir: Path, cfg: Path, stub_releases: StubReleases, *, version: str = '2.1.900') -> None:
+    """Assert that the profile own runs the release from cfg, recorded in a manifest of that configuration."""
+    binary = release_binary(claude_dir)
+    assert binary.read_bytes() == stub_releases.payload(version)
+    manifest = read_manifest(claude_dir / 'own')
+    assert manifest['claude_code_binary'] == expected_record(version, version, binary, 'own')
+    assert manifest['config_source'] == str(cfg)
+    assert launcher_errors(claude_dir / 'own', binary) == []
 
 
 @pytest.mark.usefixtures('e2e_isolated_home')
@@ -327,18 +340,95 @@ class TestSkipInstall:
         assert launcher_errors(profile_dir, binary) == []
         assert f'Profile "own" runs Claude Code 2.1.900 from {binary}' in output(capsys)
 
-    def test_missing_release_stops_the_run_naming_the_profile_run(
+    def test_first_install_names_this_command_which_installs_the_release(
         self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
-        installer_record: Path, configs: Path, capsys: pytest.CaptureFixture[str],
+        stub_releases: StubReleases, installer_record: Path, configs: Path, capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """Without the file the run stops at Step 1 and names the run that installs it."""
+        """A first install stops at Step 1 with no manifest, so the remedy is this command without the flag."""
+        setup_release_channel.add_release('2.1.900', stub_releases.payload('2.1.900'))
         cfg = write_config(configs, 'own.yaml', profile_config('2.1.900'))
 
         assert run_main([str(cfg), '--skip-install', *INSTALL]) == 1
 
         printed = output(capsys)
-        assert 'Claude Code for profile "own" is missing or does not run' in printed
-        assert '--profile own' in printed
+        assert f'{MISSING} ({release_binary(e2e_isolated_home["claude_dir"])}); {THIS_COMMAND}' in printed
+        assert '--profile own' not in printed
+        assert 'after clearing' not in printed
         assert setup_release_channel.requests == []
         assert installer_starts(installer_record) == []
         assert not (e2e_isolated_home['claude_dir'] / 'own' / 'launch.sh').exists()
+        assert not (e2e_isolated_home['claude_dir'] / 'own' / 'manifest.json').exists()
+
+        assert run_main([str(cfg), *INSTALL]) == 0
+
+        _assert_installed(e2e_isolated_home['claude_dir'], cfg, stub_releases)
+
+    def test_profile_installed_from_this_configuration_names_its_profile_run(
+        self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
+        stub_releases: StubReleases, configs: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A manifest that records this configuration makes --profile NAME the run that installs the release again."""
+        setup_release_channel.add_release('2.1.900', stub_releases.payload('2.1.900'))
+        cfg = write_config(configs, 'own.yaml', profile_config('2.1.900'))
+        assert run_main([str(cfg), *INSTALL]) == 0
+        binary = release_binary(e2e_isolated_home['claude_dir'])
+        binary.unlink()
+        capsys.readouterr()
+
+        assert run_main([str(cfg), '--skip-install', *INSTALL]) == 1
+
+        printed = output(capsys)
+        assert f'{MISSING} ({binary}); install it by running the setup with --profile own and without --skip-install' in (
+            printed
+        )
+        assert 'after clearing' not in printed
+
+        assert run_main(['--profile', 'own', *INSTALL]) == 0
+
+        _assert_installed(e2e_isolated_home['claude_dir'], cfg, stub_releases)
+
+    def test_configuration_switch_names_this_command_not_the_previous_configuration(
+        self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
+        stub_releases: StubReleases, configs: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """--profile NAME would re-run the configuration the manifest records, so a switch names this command."""
+        setup_release_channel.add_release('2.1.900', stub_releases.payload('2.1.900'))
+        setup_release_channel.add_release('2.1.901', stub_releases.payload('2.1.901'))
+        previous = write_config(configs, 'own.yaml', profile_config('2.1.900'))
+        assert run_main([str(previous), *INSTALL]) == 0
+        release_binary(e2e_isolated_home['claude_dir']).unlink()
+        cfg = write_config(configs, 'own-next.yaml', profile_config('2.1.901'))
+        capsys.readouterr()
+
+        assert run_main([str(cfg), '--switch-config', '--skip-install', *INSTALL]) == 1
+
+        printed = output(capsys)
+        assert THIS_COMMAND in printed
+        assert '--profile own' not in printed
+        assert 'after clearing' not in printed
+
+        assert run_main([str(cfg), '--switch-config', *INSTALL]) == 0
+
+        _assert_installed(e2e_isolated_home['claude_dir'], cfg, stub_releases, version='2.1.901')
+
+    def test_variable_that_skips_the_install_is_named_with_its_clearing(
+        self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
+        stub_releases: StubReleases, configs: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """CLAUDE_CODE_TOOLBOX_SKIP_INSTALL=1 skips the install of every later run until it is cleared."""
+        setup_release_channel.add_release('2.1.900', stub_releases.payload('2.1.900'))
+        cfg = write_config(configs, 'own.yaml', profile_config('2.1.900'))
+        monkeypatch.setenv(SKIP_INSTALL_VARIABLE, '1')
+
+        assert run_main([str(cfg), *INSTALL]) == 1
+
+        assert (
+            f'{THIS_COMMAND}, after clearing {SKIP_INSTALL_VARIABLE} (unset {SKIP_INSTALL_VARIABLE}, '
+            f'or Remove-Item Env:{SKIP_INSTALL_VARIABLE} in PowerShell)'
+        ) in output(capsys)
+
+        monkeypatch.delenv(SKIP_INSTALL_VARIABLE)
+        assert run_main([str(cfg), *INSTALL]) == 0
+
+        _assert_installed(e2e_isolated_home['claude_dir'], cfg, stub_releases)

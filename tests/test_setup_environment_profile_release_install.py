@@ -235,15 +235,59 @@ class TestCheckProfileRelease:
         binary.write_bytes(b'release')
         monkeypatch.setattr(setup_environment, 'probe_profile_release', lambda _binary: '2.1.900')
 
-        record = setup_environment.check_profile_release(binary, profile_name='own', requested='latest')
+        record = setup_environment.check_profile_release(
+            binary, profile_name='own', requested='latest', install_remedy='running this command again',
+        )
 
         assert (record.version, record.requested, record.path, record.owner) == ('2.1.900', 'latest', binary, 'own')
 
-    def test_missing_release_raises_with_the_profile_run(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def test_missing_release_raises_with_the_run_that_installs_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
         monkeypatch.setattr(setup_environment, 'probe_profile_release', lambda _binary: None)
 
-        with pytest.raises(ProfileReleaseError, match=r'missing or does not run .*--profile own and without --skip-install'):
-            setup_environment.check_profile_release(tmp_path / 'claude', profile_name='own', requested='latest')
+        with pytest.raises(ProfileReleaseError) as caught:
+            setup_environment.check_profile_release(
+                tmp_path / 'claude', profile_name='own', requested='latest',
+                install_remedy='running this command again without --skip-install',
+            )
+
+        assert str(caught.value) == (
+            f'Claude Code for profile "own" is missing or does not run ({tmp_path / "claude"}); install it by '
+            'running this command again without --skip-install'
+        )
+
+
+class TestReleaseInstallRemedy:
+    """The run a --skip-install run names to install a missing release follows how it was started."""
+
+    def test_profile_installed_from_this_configuration_is_run_by_name(self) -> None:
+        remedy = setup_environment.release_install_remedy(
+            'own', installed_from_this_configuration=True, skip_install_variable=None,
+        )
+
+        assert remedy == 'running the setup with --profile own and without --skip-install'
+
+    def test_first_install_or_switch_runs_this_command_again(self) -> None:
+        """--profile finds no manifest on a first install and re-runs the previous configuration after a switch."""
+        remedy = setup_environment.release_install_remedy(
+            'own', installed_from_this_configuration=False, skip_install_variable=None,
+        )
+
+        assert remedy == 'running this command again without --skip-install'
+        assert '--profile' not in remedy
+
+    @pytest.mark.parametrize('installed', [True, False], ids=['by-name', 'this-command'])
+    def test_variable_that_turned_skip_install_on_is_named_with_its_clearing(self, installed: bool) -> None:
+        remedy = setup_environment.release_install_remedy(
+            'own', installed_from_this_configuration=installed,
+            skip_install_variable='CLAUDE_CODE_TOOLBOX_SKIP_INSTALL',
+        )
+
+        assert remedy.endswith(
+            'without --skip-install, after clearing CLAUDE_CODE_TOOLBOX_SKIP_INSTALL (unset '
+            'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL, or Remove-Item Env:CLAUDE_CODE_TOOLBOX_SKIP_INSTALL in PowerShell)',
+        )
 
 
 class TestSourceRelease:

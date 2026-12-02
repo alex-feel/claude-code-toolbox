@@ -8838,13 +8838,50 @@ def install_profile_release(
     return release_record_of(held, requested, plan.binary, profile_name), failure
 
 
-def check_profile_release(binary: Path, *, profile_name: str, requested: str) -> ProfileReleaseRecord:
+def release_install_remedy(
+    profile_name: str, *, installed_from_this_configuration: bool, skip_install_variable: str | None,
+) -> str:
+    """Name the run that installs the release a --skip-install run of a profile that owns its release finds missing.
+
+    --profile NAME re-runs the configuration the profile's manifest records,
+    so it installs this configuration's release only for a profile already
+    installed from it. A first install has no manifest yet, because Step 1
+    stops the run before Step 20 writes one, and a configuration switch
+    would re-run the previous configuration: both install the release by
+    running the same command again.
+
+    Args:
+        profile_name: The profile's name.
+        installed_from_this_configuration: Whether the profile's manifest
+            records the configuration this run was given.
+        skip_install_variable: The environment variable that turns
+            --skip-install on for every run while it is set, or None when it
+            is not set.
+
+    Returns:
+        The remedy, after ``install it by ``.
+    """
+    command = (
+        f'running the setup with --profile {profile_name} and' if installed_from_this_configuration
+        else 'running this command again'
+    )
+    remedy = f'{command} without --skip-install'
+    if skip_install_variable is not None:
+        remedy += f', after clearing {clear_variables_text([skip_install_variable])}'
+    return remedy
+
+
+def check_profile_release(
+    binary: Path, *, profile_name: str, requested: str, install_remedy: str,
+) -> ProfileReleaseRecord:
     """Run Step 1 of a --skip-install run of a profile that owns its release: check the file it runs.
 
     Args:
         binary: The profile's release file.
         profile_name: The profile's name.
         requested: What claude-code-version asks for.
+        install_remedy: The run that installs the release, named when the
+            file is missing or does not run (release_install_remedy()).
 
     Returns:
         The record of the release the file holds.
@@ -8855,8 +8892,8 @@ def check_profile_release(binary: Path, *, profile_name: str, requested: str) ->
     version = probe_profile_release(binary)
     if version is None:
         raise ProfileReleaseError(
-            f'Claude Code for profile "{profile_name}" is missing or does not run ({binary}); install it by running '
-            f'the setup with --profile {profile_name} and without --skip-install',
+            f'Claude Code for profile "{profile_name}" is missing or does not run ({binary}); install it by '
+            f'{install_remedy}',
         )
     return release_record_of(version, requested, binary, profile_name)
 
@@ -8937,6 +8974,7 @@ def run_profile_release_step(
     binary: Path,
     plan: ProfileReleasePlan | None,
     source: 'LinkSource | None',
+    install_remedy: str,
 ) -> tuple[ProfileReleaseRecord, str | None]:
     """Run Step 1 of a profile that runs a Claude Code release of its own.
 
@@ -8955,6 +8993,9 @@ def run_profile_release_step(
             None under --skip-install and for a profile that links content.
         source: The source of a profile that links its content, or None for
             a profile that owns its release.
+        install_remedy: The run that installs the release a --skip-install
+            run of a profile that owns its release finds missing
+            (release_install_remedy()).
 
     Returns:
         The record of the release the profile runs, and the failure the run
@@ -8976,7 +9017,9 @@ def run_profile_release_step(
         record = release_record_of(recorded.version, recorded.requested, recorded.path, recorded.owner)
     elif plan is None:
         print(f'{Colors.CYAN}Step 1: Skipping Claude Code installation (skip-install mode){Colors.NC}')
-        record = check_profile_release(binary, profile_name=profile_name, requested=requested)
+        record = check_profile_release(
+            binary, profile_name=profile_name, requested=requested, install_remedy=install_remedy,
+        )
     else:
         print(f'{Colors.CYAN}Step 1: Installing the Claude Code release of this profile...{Colors.NC}')
         return install_profile_release(plan, profile_name=profile_name, requested=requested)
@@ -31479,12 +31522,23 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         release_record: ProfileReleaseRecord | None = None
         release_failure: str | None = None
         if profile_mode:
+            skip_install_variable = next(twin.variable for twin in ENV_TWINS if twin.dest == 'skip_install')
             release_record, release_failure = run_profile_release_step(
                 profile_name=profile_name,
                 requested=claude_code_version_normalized or LATEST_RELEASE_REQUEST,
                 binary=profile_release_binary(artifact_base_dir),
                 plan=profile_release,
                 source=dependent_of,
+                install_remedy=release_install_remedy(
+                    profile_name,
+                    installed_from_this_configuration=(
+                        target_manifest is not None
+                        and manifest_config_identity(target_manifest) == this_identity
+                    ),
+                    skip_install_variable=(
+                        skip_install_variable if os.environ.get(skip_install_variable) == '1' else None
+                    ),
+                ),
             )
         elif not skip_claude_install and claude_install_decision is not None:
             if claude_install_decision.kept:
