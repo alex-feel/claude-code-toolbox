@@ -46,14 +46,14 @@ class TestLaunchShTemplate:
     def test_windows_guard_precedes_every_claude_start(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt: str | None, mode: str,
     ) -> None:
-        """The guard appears once, and every exec claude line comes after it."""
+        """The guard appears once, and every line that execs claude comes after it."""
         content = _launch_sh(tmp_path / 'slash-cmd', 'Windows', prompt, mode, monkeypatch)
 
         assert content.count(WINDOWS_SLASH_ARGUMENTS_GUARD) == 1
         guard_end = content.index(WINDOWS_SLASH_ARGUMENTS_GUARD) + len(WINDOWS_SLASH_ARGUMENTS_GUARD)
-        starts = [line for line in content[:guard_end].splitlines() if line.strip().startswith('exec claude')]
+        starts = [line for line in content[:guard_end].splitlines() if line.strip().startswith('exec ')]
         assert starts == []
-        assert 'exec claude' in content[guard_end:]
+        assert 'exec "$CLAUDE_BIN" ' in content[guard_end:]
 
     @pytest.mark.parametrize('system', ['Linux', 'Darwin'])
     @pytest.mark.parametrize(('prompt', 'mode'), LAUNCHER_VARIANTS)

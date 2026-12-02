@@ -50,6 +50,7 @@ from datetime import UTC
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from pathlib import PurePosixPath
 from pathlib import PureWindowsPath
@@ -141,6 +142,7 @@ KNOWN_CONFIG_KEYS: frozenset[str] = frozenset({
     'command-names',
     'base-url',
     'claude-code-version',
+    'claude-code-binary',
     'install-nodejs',
     'link-dirs',
     'link-from',
@@ -501,12 +503,15 @@ STATUS_LINE_YAML_KEYS: frozenset[str] = frozenset({
 })
 
 
-# Platform-specific imports with proper type checking support
-if sys.platform == 'win32':
+# winreg exists only on Windows; type checkers on the other platforms read its
+# stub, so they still understand the winreg calls of the Windows branches
+if sys.platform == 'win32' or TYPE_CHECKING:
     import winreg
-elif TYPE_CHECKING:
-    # This allows type checkers on non-Windows platforms to understand winreg types
-    import winreg  # noqa: F401
+
+# ctypes is imported where a call needs it, since an interpreter built
+# without libffi lacks it; type checkers read it for the annotations
+if TYPE_CHECKING:
+    import ctypes
 
 
 # Helper function to detect if we're running in pytest
@@ -741,10 +746,16 @@ ENV_TWINS: tuple[EnvTwin, ...] = (
     EnvTwin('CLAUDE_CODE_TOOLBOX_REMOVE_LEFTOVERS', 'remove_leftovers', 'switch'),
 )
 
-# Twins a child run started by --profile all keeps: the repository credential
-# names nothing in the child's own arguments, while every other twin would
-# change what the child installs
+# Twins every child run keeps: the repository credential names nothing in the
+# child's own arguments, while every other twin would change what the child
+# installs (a child that runs with --skip-install also keeps that switch's
+# twin, which can change nothing there; see child_run_environment())
 CHILD_RUN_INHERITED_TWINS: frozenset[str] = frozenset({'CLAUDE_CODE_TOOLBOX_ENV_AUTH'})
+
+# The twin of --skip-install: it turns the skip on for every run started from
+# a shell that holds it at 1, so a command the setup names for the user names
+# clearing it (skip_install_clearing())
+SKIP_INSTALL_VARIABLE: str = next(twin.variable for twin in ENV_TWINS if twin.dest == 'skip_install')
 
 # Variables the elevated process needs that no argument stands in for: the
 # repository credentials and the Claude Code version the installer pins.
@@ -953,6 +964,13 @@ def _contains_shell_control_chars(command: str) -> bool:
     return any(char in command for char in ';&|<>$`\n')
 
 
+# Why Step 1 needs administrator rights on Windows: the install of the
+# machine's binary, or, for a profile that runs its own release, the install
+# of a missing Git for Windows
+CLAUDE_CODE_INSTALL_ELEVATION_REASON = 'Installing Claude Code (includes Node.js and Git)'
+GIT_FOR_WINDOWS_ELEVATION_REASON = 'Installing Git for Windows (needed by Claude Code)'
+
+
 def admin_elevation_reasons(
     config: dict[str, Any],
     args: argparse.Namespace,
@@ -963,12 +981,18 @@ def admin_elevation_reasons(
 ) -> list[str]:
     """List the operations of this run that need administrator rights on Windows.
 
+    Installing the machine's Claude Code binary needs them. A configuration
+    with claude-code-binary: profile installs a release into the profile's
+    own bin directory instead, which needs them only for Git for Windows,
+    and only while Git Bash is missing.
+
     Args:
         config: Configuration dictionary.
         args: Command line arguments.
-        skip_install: Whether Step 1 skips the Claude Code install; None
+        skip_install: Whether Step 1 starts no Claude Code installer; None
             reads ``args.skip_install``. A run that leaves the install to
-            its link source passes True without the flag being given.
+            its link source, or runs its source's own release, passes True
+            without the flag being given.
         scheduled_update: The run's decision about the profile's daily update
             job, when known; the job runs with the highest privileges, so
             registering, re-registering or removing it needs an elevated
@@ -987,8 +1011,11 @@ def admin_elevation_reasons(
 
     reasons: list[str] = []
     if not (args.skip_install if skip_install is None else skip_install):
-        # Installing Node.js and Git typically requires admin on Windows
-        reasons.append('Installing Claude Code (includes Node.js and Git)')
+        if not runs_profile_release(config):
+            # Installing Node.js and Git typically requires admin on Windows
+            reasons.append(CLAUDE_CODE_INSTALL_ELEVATION_REASON)
+        elif find_bash_windows() is None:
+            reasons.append(GIT_FOR_WINDOWS_ELEVATION_REASON)
 
     node_reason = node_upgrade.elevation_reason() if node_upgrade is not None else None
     if node_reason is not None:
@@ -1243,6 +1270,17 @@ class InstallationPlan:
     keep_installed_claude: bool = False
     claude_install_reason: str | None = None
     claude_install_warning: str | None = None
+    # Whether the run is in profile mode (claude-code-binary: profile): a
+    # profile that runs a Claude Code release of its own, or one that links
+    # its content from such a source and runs the source's release, both of
+    # which leave the machine binary alone; the release a profile that owns
+    # its release holds once Step 1
+    # has run (None for every other run and under --skip-install); and the
+    # summary row of a profile that links its content and runs its source's
+    # release (None for every other run)
+    runs_own_release: bool = False
+    profile_release: 'ProfileReleasePlan | None' = None
+    source_release_line: str | None = None
     os_env_variables: dict[str, Any] | None = None
     user_settings: dict[str, Any] | None = None
     global_config: dict[str, Any] | None = None
@@ -1313,6 +1351,10 @@ class InstallationPlan:
     # Destinations outside ~/.claude that a profile of another configuration
     # recorded from a different source
     destination_warnings: list[str] = field(default_factory=lambda: list[str]())
+
+    # The projects links of this profile whose ends can run different
+    # Claude Code releases, one line each (shared_history_warnings())
+    shared_history_warnings: list[str] = field(default_factory=lambda: list[str]())
 
     # Base config-home paths an isolated run rewrote into its profile
     # directory, each marked [re-rooted] in the summary
@@ -1465,7 +1507,7 @@ def header(environment_name: str = 'Development') -> None:
     print()
 
 
-def _prefer_windows_executable(cmd: str, resolved: str | None) -> str | None:
+def _prefer_windows_executable(cmd: str, resolved: str | None, search_path: str | None = None) -> str | None:
     """Prefer a launchable Windows wrapper over an extensionless shim.
 
     ``shutil.which()`` can resolve a command to the extensionless Unix shell
@@ -1482,6 +1524,8 @@ def _prefer_windows_executable(cmd: str, resolved: str | None) -> str | None:
     Args:
         cmd: The command name originally passed to ``shutil.which()``.
         resolved: The path ``shutil.which(cmd)`` returned (possibly ``None``).
+        search_path: The PATH ``resolved`` was searched on, or None for the
+            process PATH; the wrapper is searched on the same one.
 
     Returns:
         A launchable executable path when one is found, otherwise ``resolved``.
@@ -1493,10 +1537,70 @@ def _prefer_windows_executable(cmd: str, resolved: str | None) -> str | None:
     # extension explicitly: appending a PATHEXT extension makes shutil.which()
     # return the direct wrapper match on every Python version.
     for suffix in executable_suffixes:
-        wrapper = shutil.which(cmd + suffix)
+        wrapper = shutil.which(cmd + suffix) if search_path is None else shutil.which(cmd + suffix, path=search_path)
         if wrapper:
             return wrapper
     return resolved
+
+
+def _is_profile_release_file(candidate: str) -> bool:
+    """Tell whether a claude file is the Claude Code release of a toolbox profile.
+
+    A profile that runs its own release keeps it at <profile>/bin/claude[.exe],
+    and the manifest in the profile directory records that file in its
+    claude_code_binary field. The launcher of such a profile puts the file's
+    directory first on PATH, so every claude a session of the profile looks up
+    by name is that release; a lookup of the machine's binary must never take
+    it.
+
+    Args:
+        candidate: A file a PATH directory holds under a claude name.
+
+    Returns:
+        True when the manifest in the directory above the file's directory
+        records this very file as its profile's release; False otherwise,
+        also when that manifest is missing or cannot be read.
+    """
+    if not os.path.isfile(candidate):
+        return False
+    manifest_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(candidate))), 'manifest.json')
+    try:
+        with open(manifest_path, encoding='utf-8') as manifest_file:
+            manifest = json.load(manifest_file)
+    except (OSError, ValueError):
+        return False
+    record = manifest.get('claude_code_binary') if isinstance(manifest, dict) else None
+    recorded = record.get('path') if isinstance(record, dict) else None
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    try:
+        return os.path.samefile(recorded, candidate)
+    except OSError:
+        return False
+
+
+def _machine_claude_search_path() -> str | None:
+    """Return the PATH a lookup of the machine's claude searches.
+
+    Every PATH directory whose claude is a profile's own release
+    (_is_profile_release_file()) is left out, so a setup or installer run
+    started from a session of such a profile finds the machine's binary, or
+    none, and never the profile's release.
+
+    Returns:
+        PATH without those directories, or None when PATH holds none of them
+        and is searched as it is.
+    """
+    path = os.environ.get('PATH')
+    if not path:
+        return None
+    names = ('claude.exe', 'claude') if sys.platform == 'win32' else ('claude',)
+    directories = path.split(os.pathsep)
+    kept = [
+        directory for directory in directories
+        if not (directory and any(_is_profile_release_file(os.path.join(directory, name)) for name in names))
+    ]
+    return os.pathsep.join(kept) if len(kept) < len(directories) else None
 
 
 def run_command(cmd: list[str], capture_output: bool = True, **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -1555,6 +1659,7 @@ def _run_with_sudo_fallback(
     capture_output: bool = True,
     timeout: int = 30,
     tty_timeout: int = 60,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run a command with sudo, using a three-tier fallback strategy.
 
@@ -1571,6 +1676,8 @@ def _run_with_sudo_fallback(
         timeout: Timeout in seconds for Tier 1 and Tier 2 attempts.
         tty_timeout: Timeout for Tier 3 (/dev/tty) attempt. Longer because
                      the user may need time to type their password.
+        env: The environment sudo starts with, or None for this process's;
+             what sudo hands the command is decided by its own policy.
 
     Returns:
         CompletedProcess if sudo was attempted (check returncode for success),
@@ -1588,6 +1695,7 @@ def _run_with_sudo_fallback(
                     encoding='utf-8',
                     errors='replace',
                     timeout=timeout,
+                    env=env,
                 )
             except subprocess.TimeoutExpired:
                 warning(f'Sudo command timed out after {timeout} seconds')
@@ -1611,6 +1719,7 @@ def _run_with_sudo_fallback(
                         encoding='utf-8',
                         errors='replace',
                         timeout=timeout,
+                        env=env,
                     )
                 except subprocess.TimeoutExpired:
                     warning(f'Sudo command timed out after {timeout} seconds')
@@ -1632,6 +1741,7 @@ def _run_with_sudo_fallback(
                         encoding='utf-8',
                         errors='replace',
                         timeout=tty_timeout,
+                        env=env,
                     )
             except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
                 pass
@@ -1645,7 +1755,8 @@ def find_command(cmd: str, fallback_paths: list[str] | None = None) -> str | Non
 
     For the 'claude' command, checks the native installer target path first
     to ensure the native binary is preferred over npm even when PATH ordering
-    would resolve to the npm binary first.
+    would resolve to the npm binary first, and never returns a profile's own
+    release (_machine_claude_search_path()).
 
     Args:
         cmd: Command name to find (e.g., 'claude', 'node')
@@ -1668,15 +1779,18 @@ def find_command(cmd: str, fallback_paths: list[str] | None = None) -> str | Non
         except (OSError, ValueError, TypeError):
             pass  # Path inaccessible or invalid
 
-    # Primary: Use standard PATH search with retry for PATH synchronization
+    # Primary: Use standard PATH search with retry for PATH synchronization.
+    # A lookup of claude leaves out every directory holding a profile's own
+    # release, which a session of that profile puts first on PATH
+    search_path = _machine_claude_search_path() if cmd == 'claude' else None
     for attempt in range(2):
-        cmd_path = shutil.which(cmd)
+        cmd_path = shutil.which(cmd) if search_path is None else shutil.which(cmd, path=search_path)
         if sys.platform == 'win32':
             # shutil.which() can resolve a command to the extensionless Unix
             # shim shipped beside its Windows wrapper (e.g. 'npm' next to
             # 'npm.cmd'); subprocess.run(shell=False) cannot launch that shim
             # and raises WinError 193. Prefer the executable wrapper instead.
-            cmd_path = _prefer_windows_executable(cmd, cmd_path)
+            cmd_path = _prefer_windows_executable(cmd, cmd_path, search_path)
         if cmd_path:
             # Normalize extension case on Windows for Git Bash compatibility
             # shutil.which() uses Windows PATHEXT which has uppercase extensions (.EXE)
@@ -1780,6 +1894,167 @@ def find_command(cmd: str, fallback_paths: list[str] | None = None) -> str | Non
                 return str(Path(expanded).resolve())
 
     return None
+
+
+# Release-bucket and running-binary helpers: identical in install_claude.py
+# (Standalone Script Policy; tests/test_standalone_policy.py)
+# The release bucket: {version}/manifest.json and {version}/{platform}/{binary}
+# for every release, and the latest and stable pointers
+CLAUDE_RELEASES_BASE_URL = (
+    'https://storage.googleapis.com/claude-code-dist-'
+    '86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases'
+)
+# How the release bucket names a release (2.1.332)
+EXACT_RELEASE_VERSION_PATTERN = re.compile(r'\d+\.\d+\.\d+')
+
+
+def _get_gcs_platform_path() -> tuple[str, str] | None:
+    """Get the GCS platform path and binary name for the current platform.
+
+    Returns:
+        Tuple of (platform_path, binary_name) for GCS URL construction,
+        or None when the machine architecture has no binary in the GCS
+        release manifest. Examples: ('win32-x64', 'claude.exe'),
+        ('darwin-arm64', 'claude'), ('linux-x64-musl', 'claude') on
+        Alpine/musl systems.
+
+    Note:
+        Maps current platform to GCS bucket directory structure. Refusing
+        unrecognized architectures prevents downloading a binary that cannot
+        execute on this machine.
+    """
+    system = platform.system()
+    machine = platform.machine().lower()
+
+    if system == 'Windows':
+        if machine in ('arm64', 'aarch64'):
+            return ('win32-arm64', 'claude.exe')
+        if machine in ('amd64', 'x86_64'):
+            return ('win32-x64', 'claude.exe')
+        error(f'Unsupported Windows architecture for GCS download: {platform.machine()}')
+        return None
+    if system == 'Darwin':
+        # macOS: arm64 for Apple Silicon, x64 for Intel
+        if machine in ('arm64', 'aarch64'):
+            return ('darwin-arm64', 'claude')
+        if machine in ('amd64', 'x86_64'):
+            return ('darwin-x64', 'claude')
+        error(f'Unsupported macOS architecture for GCS download: {platform.machine()}')
+        return None
+    # Linux: select architecture explicitly and use the musl variant on Alpine
+    if machine in ('amd64', 'x86_64'):
+        arch = 'x64'
+    elif machine in ('arm64', 'aarch64'):
+        arch = 'arm64'
+    else:
+        error(f'Unsupported Linux architecture for GCS download: {platform.machine()}')
+        return None
+    musl_suffix = '-musl' if Path('/etc/alpine-release').exists() else ''
+    return (f'linux-{arch}{musl_suffix}', 'claude')
+
+
+def _cleanup_old_file_before_rename(old_path: Path) -> bool:
+    """Remove existing .old file to make room for new rename.
+
+    Handles the multiple installer runs scenario where .old file may already
+    exist from a previous installation. If the .old file is not in use, it
+    is deleted to allow the rename operation to proceed.
+
+    Args:
+        old_path: Path to the .old file to remove (e.g., claude.exe.old).
+
+    Returns:
+        True if .old file is gone (deleted or did not exist).
+        False if .old file exists and is locked (cannot delete).
+
+    Note:
+        Windows only. On non-Windows platforms, returns True immediately.
+    """
+    if sys.platform == 'win32':
+        if not old_path.exists():
+            return True
+
+        try:
+            old_path.unlink()
+            info('Removed previous backup file')
+            return True
+        except PermissionError:
+            # .old file is ALSO running (rare edge case: user running both versions)
+            warning(f'{old_path.name} is also in use, will use alternative backup name')
+            return False
+        except Exception as e:
+            warning(f'Could not remove {old_path.name}: {e}')
+            return False
+    else:
+        # Non-Windows platforms
+        return True
+
+
+def _get_unique_old_path(target_path: Path) -> Path:
+    """Generate unique .old path when standard .old is locked.
+
+    When the standard .old file cannot be used (because it is also locked
+    by a running process), generates unique suffixes: .old.1, .old.2, etc.
+
+    For each candidate path, attempts to delete if it exists (in case it
+    is an orphaned file from a previous failed installation).
+
+    Args:
+        target_path: Path to the target executable (e.g., claude.exe).
+
+    Returns:
+        Path object for the next available .old suffix.
+        Example: claude.exe.old.2 if .old and .old.1 are locked.
+
+    Note:
+        Limits to 10 iterations to prevent runaway in pathological cases.
+        Windows only - relies on PermissionError for lock detection.
+    """
+    base = target_path.with_suffix('.exe.old')
+    counter = 1
+
+    while counter <= 10:
+        candidate = Path(f'{base}.{counter}')
+        if not candidate.exists():
+            return candidate
+
+        # Try to delete existing candidate (may be orphaned from previous run)
+        try:
+            candidate.unlink()
+            return candidate
+        except PermissionError:
+            # This one is also locked - try next
+            counter += 1
+
+    # Excessive .old files - something is wrong, but return anyway
+    warning('Too many locked backup files exist. Consider restarting your system.')
+    return Path(f'{base}.{counter}')
+
+
+def _rename_running_file_aside(target_path: Path) -> Path:
+    """Move a running executable out of its name so a new file can take the name.
+
+    Windows refuses to replace or delete an executable a process runs from but
+    lets it be renamed, and the process keeps running from the renamed file.
+    The file moves to ``<name>.old`` beside it, deleting an earlier .old file
+    first when nothing runs from that one any more; when one still runs, the
+    file moves to the first of ``<name>.old.1``, ``<name>.old.2`` and so on
+    that nothing holds. A failed rename leaves the file under its name and
+    its OSError reaches the caller.
+
+    Args:
+        target_path: The executable to move aside (e.g., claude.exe).
+
+    Returns:
+        The path the file now has.
+    """
+    old_path = target_path.with_suffix('.exe.old')
+    if not _cleanup_old_file_before_rename(old_path):
+        # The .old file is in use as well: use a numbered name
+        old_path = _get_unique_old_path(target_path)
+        info(f'Using unique backup path: {old_path.name}')
+    target_path.rename(old_path)
+    return old_path
 
 
 def find_bash_windows() -> str | None:
@@ -4494,6 +4769,8 @@ def execute_deselection_cleanup(
     skills_dir: Path,
     hooks_dir: Path,
     is_isolated: bool,
+    claude: 'ClaudeExecutable | None',
+    config_dir: Path | None,
     linked_entries: frozenset[str] = frozenset(),
 ) -> None:
     """Remove previously installed artifacts of deselected components.
@@ -4528,6 +4805,11 @@ def execute_deselection_cleanup(
             The isolated config.json is rebuilt atomically each run, so
             hook reconciliation applies only to the shared settings.json
             of non-isolated runs.
+        claude: The Claude Code the MCP removals start
+            (setup_claude_executable()), or None when no machine binary was
+            found.
+        config_dir: The isolated profile directory the MCP removals work
+            on, or None for the base profile.
         linked_entries: The profile entries that are links to another
             profile; nothing inside them is removed.
     """
@@ -4614,7 +4896,6 @@ def execute_deselection_cleanup(
                 except OSError as e:
                     warning(f'Cannot remove skill directory {skill_dir}: {e}')
 
-    claude_cmd = find_command('claude') if deselected['mcp-servers'] else None
     for server in deselected['mcp-servers']:
         if not isinstance(server, dict):
             continue
@@ -4631,12 +4912,13 @@ def execute_deselection_cleanup(
                 # The profile mcp.json is rebuilt from the filtered list
                 # every run, so a deselected profile server is already gone
                 continue
-            if not claude_cmd:
+            if claude is None:
                 warning(f"Cannot remove MCP server '{name}': claude command not found")
                 break
             result = run_command(
-                [claude_cmd, 'mcp', 'remove', name, '--scope', scope],
+                [claude.path, 'mcp', 'remove', name, '--scope', scope],
                 capture_output=True,
+                env=claude.environment(config_dir),
             )
             if result.returncode == 0:
                 success(f'Removed deselected MCP server: {name} (scope: {scope})')
@@ -5123,16 +5405,34 @@ IDE_AUTO_INSTALL_KEY = 'autoInstallIdeExtension'
 IDE_AUTO_INSTALL_DISABLED_VALUE = False
 IDE_SKIP_AUTO_INSTALL_KEY = 'CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL'
 IDE_SKIP_AUTO_INSTALL_VALUE = '1'
-# The environment controls that hold the one Claude Code binary this
-# machine has: the two auto-update controls and the IDE extension control.
-# They are machine-wide from any run, so an isolated run writes them to the
-# OS environment while every other os-env-variables entry of that run goes
-# to the profile's env loader files only. Every place that handles the
-# three together reads this tuple.
+# The environment controls that hold the machine's Claude Code binary at a
+# pinned version: the two auto-update controls and the IDE extension
+# control. They are machine-wide from any run, so an isolated run writes
+# them to the OS environment while every other os-env-variables entry of
+# that run goes to the profile's env loader files only. Every place that
+# handles the three together reads this tuple.
 MACHINE_WIDE_ENV_CONTROLS: tuple[str, ...] = (
     *(key for key, _ in AUTO_UPDATE_ENV_CONTROLS),
     IDE_SKIP_AUTO_INSTALL_KEY,
 )
+# The same three controls, each with the value that switches it on, holding
+# the release of a profile that runs its own: its config.json carries them,
+# its launcher exports them to every start, and the setup's own claude
+# commands and Step 6 dependency commands of such a profile get them the
+# same way. Such a run never injects them into the OS environment; a value
+# its configuration declares in os-env-variables still reaches the OS
+# environment through Step 7, as from any isolated run.
+PROFILE_RELEASE_CONTROLS: tuple[tuple[str, str], ...] = (
+    *AUTO_UPDATE_ENV_CONTROLS,
+    (IDE_SKIP_AUTO_INSTALL_KEY, IDE_SKIP_AUTO_INSTALL_VALUE),
+)
+# The installMethod a profile that runs its own release records in its
+# .claude.json: Claude Code classifies a binary at the profile's release
+# path as a native installation.
+PROFILE_RELEASE_INSTALL_METHOD = 'native'
+# The variable that turns plugin auto-update back on where the update
+# controls switched it off, for the marketplaces whose auto-update is on.
+PLUGIN_AUTO_UPDATE_KEY = 'FORCE_AUTOUPDATE_PLUGINS'
 # The .claude.json controls a version pin sets to false; the Step 16 sweep
 # removes a false value the YAML does not declare.
 MACHINE_WIDE_JSON_CONTROLS: tuple[str, ...] = (AUTO_UPDATE_KEY, IDE_AUTO_INSTALL_KEY)
@@ -5220,13 +5520,19 @@ class _ProfilePinScan(NamedTuple):
 def _read_profile_pin(manifest_path: Path) -> _ProfilePin | None:
     """Classify one profile manifest for the machine-wide pin question.
 
+    A profile whose manifest records a release of its own
+    (claude_code_binary) runs that release, so it holds no pin of the
+    machine's binary; a claude_code_binary record of another shape leaves
+    unknown which binary the profile runs.
+
     Args:
         manifest_path: Path to a profile's manifest.json.
 
     Returns:
         The profile's pin state, _UNDETERMINED_PIN when the file exists but
-        cannot be read or parsed as a JSON object, or None when no manifest
-        exists at the path (no profile is recorded there).
+        cannot be read or parsed as a JSON object or its claude_code_binary
+        record has another shape, or None when no manifest exists at the
+        path (no profile is recorded there).
     """
     try:
         raw = manifest_path.read_text(encoding='utf-8')
@@ -5241,10 +5547,15 @@ def _read_profile_pin(manifest_path: Path) -> _ProfilePin | None:
         return _UNDETERMINED_PIN
     if not isinstance(content, dict):
         return _UNDETERMINED_PIN
+    manifest = cast(dict[str, Any], content)
+    try:
+        own_release = profile_release_record(manifest) is not None
+    except ValueError:
+        return _UNDETERMINED_PIN
 
-    name_raw = content.get('name')
+    name_raw = manifest.get('name')
     name = name_raw.strip() or None if isinstance(name_raw, str) else None
-    pin = content.get(MANIFEST_VERSION_PIN_KEY)
+    pin = None if own_release else manifest.get(MANIFEST_VERSION_PIN_KEY)
     version = pin.strip() or None if isinstance(pin, str) else None
     return _ProfilePin(
         name=name,
@@ -5259,10 +5570,12 @@ def _other_profile_pins(
 ) -> _ProfilePinScan:
     """Read which installed profiles OTHER than this run's pin a Claude Code version.
 
-    One machine has one Claude Code binary, so the controls that hold it at
-    a pinned version (DISABLE_AUTOUPDATER, DISABLE_UPDATES, autoUpdates, and
-    their IDE extension counterparts) are machine-global. A run may
-    therefore remove them only when no installed profile still needs them.
+    The machine's Claude Code binary serves every profile that runs no
+    release of its own, so the controls that hold it at a pinned version
+    (DISABLE_AUTOUPDATER, DISABLE_UPDATES, autoUpdates, and their IDE
+    extension counterparts) are machine-global. A run may therefore remove
+    them only when no installed profile still needs them; a profile that
+    runs its own release (_read_profile_pin()) pins nothing here.
 
     Every toolbox-managed profile records its own pin in a manifest: the
     base profile in ~/.claude/manifest.json, each isolated profile in
@@ -5270,11 +5583,15 @@ def _other_profile_pins(
     'name' field matches primary_command_name (None identifies the base
     profile), so a profile relocated by a user-set CLAUDE_CONFIG_DIR is
     recognized as its own rather than counted as another profile. A manifest
-    this run rewrites to its own configuration before it reads the pins
-    again -- the stale source a dependent run refreshes first, and the
-    dependents that refresh covers (SourceRefresh.covered_profiles()) -- is
-    skipped like the run's own, because the pin it records is the one this
-    run is replacing.
+    the same invocation rewrites to this run's configuration -- the stale
+    source a dependent run refreshes first, the dependents that refresh
+    covers (SourceRefresh.covered_profiles()), this profile's own content
+    dependents, which its Step 24 refreshes, the dependent whose run
+    started the refresh of its stale source, which installs itself once
+    that source's run returns, and the other profiles a --pending-profile
+    value names, which the same command reinstalls from the same
+    configuration -- is skipped like the run's own, because the pin it
+    records is the one this run is replacing.
 
     An absent manifest records no profile and counts as unpinned, as does a
     manifest that carries no pin. A manifest or profile directory that
@@ -5286,8 +5603,7 @@ def _other_profile_pins(
         primary_command_name: This run's primary command name, or None when
             the run configures the base profile.
         pending: Display names ('base' for the base profile) of the profiles
-            this run's pipeline rewrites to its configuration's pin before
-            the controls are decided again.
+            the same invocation rewrites to this run's configuration.
 
     Returns:
         The registry scan result.
@@ -5367,9 +5683,25 @@ def _installed_claude_version() -> str | None:
     claude_path = find_command('claude')
     if claude_path is None:
         return None
+    return _claude_version_of(claude_path)
+
+
+def _claude_version_of(executable: str) -> str | None:
+    """Report the release a Claude Code executable prints for --version.
+
+    The run writes nothing. An executable that cannot start on this machine
+    (corrupt file or architecture mismatch), times out after 30 seconds,
+    exits with a failure code, or prints no version reports None.
+
+    Args:
+        executable: The executable to run.
+
+    Returns:
+        The release (``X.Y.Z``), or None.
+    """
     try:
         result = subprocess.run(
-            [claude_path, '--version'],
+            [executable, '--version'],
             capture_output=True,
             encoding='utf-8',
             errors='replace',
@@ -5379,12 +5711,12 @@ def _installed_claude_version() -> str | None:
         return None
     if result.returncode != 0:
         return None
-    match = re.search(r'(\d+\.\d+\.\d+)', result.stdout or '')
-    return match.group(1) if match else None
+    match = EXACT_RELEASE_VERSION_PATTERN.search(result.stdout or '')
+    return match.group(0) if match else None
 
 
 class _ClaudeInstallDecision(NamedTuple):
-    """What Step 1 installs for this run on the machine's one Claude Code binary.
+    """What Step 1 installs for this run on the machine's Claude Code binary.
 
     Attributes:
         version: Version Step 1 hands the installer, None for the latest
@@ -5412,11 +5744,12 @@ def _decide_claude_install(
     *,
     installed_version: str | None,
 ) -> _ClaudeInstallDecision:
-    """Decide what Step 1 installs on the one Claude Code binary this machine has.
+    """Decide what Step 1 installs on the machine's Claude Code binary.
 
-    A pinned run installs its own pin, and an unpinned run on a machine
-    where no other profile pins a version installs or upgrades to the
-    latest release. An unpinned run while another installed profile pins
+    Every profile that runs neither a release of its own nor its source's
+    runs that one binary. A pinned run installs its own pin, and an
+    unpinned run on a machine where no other profile pins a version
+    installs or upgrades to the latest release. An unpinned run while another installed profile pins
     a version (or a profile manifest could not be read) must not move the
     binary off that pin: a working installation is kept by requesting its
     own version, so the installer changes nothing about the version while
@@ -5531,7 +5864,8 @@ def apply_auto_update_settings(
     does not keep, whoever set them.
     When another installed profile pins a version, the machine-global
     controls stay in force and no removal is scheduled, because that
-    profile shares the one Claude Code binary this machine has.
+    profile runs the machine's binary too. A profile that runs its own
+    release goes through apply_profile_release_settings() instead.
 
     Operates on in-memory dicts ONLY -- has no knowledge of command-names,
     file paths, or environment isolation. The existing write routing
@@ -5675,20 +6009,22 @@ def _remove_auto_update_controls(
     dict[str, Any] | None,
     dict[str, str | None] | None,
 ]:
-    """Handle auto-update controls when nothing on the machine pins a version.
+    """Schedule the OS-level deletion of the auto-update controls while nothing pins the machine's binary.
 
-    Called only when neither this run nor any other installed profile pins
-    a Claude Code version. Nothing has been auto-injected into the
-    in-memory dicts, so every control key present comes from the user's
-    YAML and is PRESERVED (the removal counterpart of WARN-but-Respect on
-    the write side). On-disk controls the YAML does not keep are removed
-    by the Step 16 stale-controls sweep instead, whoever set them.
-
-    The OS-level variables have no filesystem sweep, so for each
-    AUTO_UPDATE_ENV_CONTROLS key the user does not declare in
-    os-env-variables, a deletion entry (None) is scheduled here and
+    For each AUTO_UPDATE_ENV_CONTROLS key the configuration does not
+    declare in os-env-variables, a deletion entry (None) is scheduled, and
     set_all_os_env_variables() removes the OS-level variable, whoever set
-    it. Deleting an absent variable is a safe no-op on all platforms.
+    it; deleting an absent variable is a safe no-op on all platforms.
+    Nothing in global_config or user_settings changes.
+
+    Two callers run it while no other installed profile pins the machine's
+    binary to a version. apply_auto_update_settings() runs it for a run
+    that pins none either and injects nothing, so every control left in
+    the in-memory dicts is the configuration's own and stays (the removal
+    counterpart of WARN-but-Respect). apply_profile_release_settings()
+    runs it after its own injection, because the release a profile runs
+    pins nothing on the machine. The on-disk counterpart, the Step 16
+    stale-controls sweep, runs only for a run of the machine's binary.
 
     Returns:
         Tuple of (global_config, user_settings, os_env_variables) with the
@@ -5822,6 +6158,7 @@ def find_stale_controls_in_other_profiles(
     profile_dir: Path | None,
     machine_pinned: bool,
     user_declared_keys: frozenset[str],
+    refreshed: Iterable[str] = (),
 ) -> list[StaleControlCopy]:
     """List the stale update controls other installed profiles hold.
 
@@ -5832,16 +6169,28 @@ def find_stale_controls_in_other_profiles(
     a key the current YAML declares is not stale -- so the report lists
     exactly what the sweeps would have removed had the file belonged to the
     running profile. Nothing is edited; re-running the owning profile's
-    install removes the copies.
+    install removes the copies. A profile whose manifest records a release
+    of its own (_records_own_release()) holds its controls for that release,
+    so its files are never listed, and neither are those of a profile the
+    same command refreshes with this run's configuration, whose own run
+    settles them.
 
     Args:
         home_dir: User home directory.
         profile_dir: The running profile's directory, or None for the base
             profile.
-        machine_pinned: Whether any installed profile pins a Claude Code
-            version -- this run's own pin or another profile's.
+        machine_pinned: Whether any installed profile pins a version of the
+            machine's Claude Code binary -- this run's own pin or another
+            profile's.
         user_declared_keys: Control keys the sweeps keep, as returned by
             _collect_user_declared_control_keys().
+        refreshed: Display names of the profiles the same command
+            reinstalls with this run's configuration in runs of their own,
+            which settle their files: this run's content dependents, the
+            dependent a --for-dependent value names and the profiles the
+            --pending-profile values name, and before consent the stale
+            source a dependent run refreshes first with the other dependents
+            that source's run refreshes. Compared case-insensitively.
 
     Returns:
         One entry per file holding at least one stale control, base profile
@@ -5849,6 +6198,7 @@ def find_stale_controls_in_other_profiles(
     """
     if machine_pinned:
         return []
+    refreshed_folded = {name.casefold() for name in refreshed}
 
     env_keys, json_keys = _stale_control_keys(user_declared_keys)
     claude_dir = home_dir / '.claude'
@@ -5867,7 +6217,11 @@ def find_stale_controls_in_other_profiles(
 
     found: list[StaleControlCopy] = []
     for name, directory in profiles:
-        if _normalize_config_dir_key(str(directory)) == own_dir_key:
+        if (
+            _normalize_config_dir_key(str(directory)) == own_dir_key
+            or name.casefold() in refreshed_folded
+            or _records_own_release(directory)
+        ):
             continue
         settings_path, claude_json_path = _profile_control_files(
             home_dir, None if name == 'base' else directory,
@@ -5879,6 +6233,27 @@ def find_stale_controls_in_other_profiles(
         if json_present:
             found.append(StaleControlCopy(name, claude_json_path, json_present))
     return found
+
+
+def _records_own_release(profile_dir: Path) -> bool:
+    """Report whether a profile's manifest records that the profile runs a Claude Code release of its own.
+
+    A record of another shape cannot say which binary the profile runs, so
+    it counts as one: the profile's controls may hold its own release and
+    are not called stale. The pin scan reads such a manifest as one it
+    cannot read, which already keeps every run from sweeping or listing.
+
+    Args:
+        profile_dir: The profile's directory (~/.claude for the base profile).
+
+    Returns:
+        True for a manifest with a claude_code_binary record of any shape.
+    """
+    manifest = _read_json_object(profile_dir / MANIFEST_FILENAME)
+    try:
+        return profile_release_record(manifest) is not None
+    except ValueError:
+        return True
 
 
 def _stale_control_copy_line(copy: StaleControlCopy) -> str:
@@ -6052,6 +6427,8 @@ def _run_stale_controls_cleanup(
     machine_pinned: bool,
     user_declared_keys: frozenset[str],
     profile_dir: Path | None,
+    *,
+    refreshed: Iterable[str] = (),
 ) -> list[StaleControlCopy]:
     """Execute Step 16: cleanup stale auto-update and IDE extension controls.
 
@@ -6060,18 +6437,22 @@ def _run_stale_controls_cleanup(
     profiles still hold.
 
     Args:
-        machine_pinned: Whether any installed profile pins a Claude Code
-            version -- this run's own pin or another profile's.
+        machine_pinned: Whether any installed profile pins a version of the
+            machine's Claude Code binary -- this run's own pin or another
+            profile's.
         user_declared_keys: Control keys both sweeps keep, computed before
             injection by _collect_user_declared_control_keys().
         profile_dir: The running profile's directory, or None for the base
             profile.
+        refreshed: The profiles the same command reinstalls with this
+            run's configuration in runs of their own (its content
+            dependents, and the profiles --for-dependent and
+            --pending-profile name), which the listing leaves out.
 
     Returns:
         The stale controls found in other profiles, for the final summary.
     """
-    print()
-    print(f'{Colors.CYAN}Step 16: Cleaning stale auto-update and IDE extension controls...{Colors.NC}')
+    _print_stale_controls_heading()
     home = get_real_user_home()
     cleanup_stale_auto_update_controls(
         home_dir=home,
@@ -6085,11 +6466,96 @@ def _run_stale_controls_cleanup(
         user_declared_keys=user_declared_keys,
         profile_dir=profile_dir,
     )
-    stale_elsewhere = find_stale_controls_in_other_profiles(
+    return _report_stale_controls_elsewhere(
         home,
+        machine_pinned=machine_pinned,
+        user_declared_keys=user_declared_keys,
+        profile_dir=profile_dir,
+        refreshed=refreshed,
+    )
+
+
+def _keep_profile_release_controls(
+    machine_pinned: bool,
+    user_declared_keys: frozenset[str],
+    profile_dir: Path | None,
+    *,
+    runs: str,
+    refreshed: Iterable[str] = (),
+) -> list[StaleControlCopy]:
+    """Execute Step 16 for a run in profile mode: its own release, or its source's.
+
+    The controls apply_profile_release_settings() put into global-config
+    and user-settings.env hold the release this profile runs: Step 15 has
+    written them into the profile's .claude.json, and Step 18 builds them
+    into its config.json. So none of the profile's files is swept, its
+    settings.json included. The stale controls other installed profiles
+    still hold are reported, without editing, as an unpinned run of the
+    machine's binary reports them.
+
+    Args:
+        machine_pinned: Whether a profile of the machine's binary pins a
+            version (the release of this run pins none).
+        user_declared_keys: Control keys the configuration declares, computed
+            before injection by _collect_user_declared_control_keys().
+        profile_dir: The running profile's directory.
+        runs: The release the profile runs, as claude_code_run_text()
+            names it.
+        refreshed: The profiles the same command reinstalls with this
+            run's configuration in runs of their own (its content
+            dependents, and the profiles --for-dependent and
+            --pending-profile name), which the listing leaves out.
+
+    Returns:
+        The stale controls found in other profiles, for the final summary.
+    """
+    _print_stale_controls_heading()
+    info(f'This profile runs {runs}, so its own files keep their update controls')
+    return _report_stale_controls_elsewhere(
+        get_real_user_home(),
+        machine_pinned=machine_pinned,
+        user_declared_keys=user_declared_keys,
+        profile_dir=profile_dir,
+        refreshed=refreshed,
+    )
+
+
+def _print_stale_controls_heading() -> None:
+    """Print the heading of Step 16."""
+    print()
+    print(f'{Colors.CYAN}Step 16: Cleaning stale auto-update and IDE extension controls...{Colors.NC}')
+
+
+def _report_stale_controls_elsewhere(
+    home_dir: Path,
+    *,
+    machine_pinned: bool,
+    user_declared_keys: frozenset[str],
+    profile_dir: Path | None,
+    refreshed: Iterable[str],
+) -> list[StaleControlCopy]:
+    """Warn about the stale controls other installed profiles hold, editing none.
+
+    Args:
+        home_dir: User home directory.
+        machine_pinned: Whether any installed profile pins a version of the
+            machine's Claude Code binary.
+        user_declared_keys: Control keys the configuration declares.
+        profile_dir: The running profile's directory, or None for the base
+            profile.
+        refreshed: The profiles the same command reinstalls with this
+            run's configuration in runs of their own, which the listing
+            leaves out.
+
+    Returns:
+        The copies find_stale_controls_in_other_profiles() finds.
+    """
+    stale_elsewhere = find_stale_controls_in_other_profiles(
+        home_dir,
         profile_dir=profile_dir,
         machine_pinned=machine_pinned,
         user_declared_keys=user_declared_keys,
+        refreshed=refreshed,
     )
     if stale_elsewhere:
         warning('Stale update controls remain in other profiles (not edited by this run):')
@@ -6120,8 +6586,9 @@ def apply_ide_extension_settings(
     the machine pins a version, removes the controls the YAML does not
     keep, whoever set them. When
     another installed profile pins a version, the machine-global controls
-    stay in force and no removal is scheduled, because that profile shares
-    the one Claude Code installation this machine has.
+    stay in force and no removal is scheduled, because that profile runs
+    the machine's binary too. A profile that runs its own release goes
+    through apply_profile_release_settings() instead.
 
     Operates on in-memory dicts ONLY -- has no knowledge of command-names,
     file paths, or environment isolation. The existing write routing
@@ -6249,20 +6716,22 @@ def _remove_ide_extension_controls(
     dict[str, Any] | None,
     dict[str, str | None] | None,
 ]:
-    """Handle IDE extension controls when nothing on the machine pins a version.
+    """Schedule the OS-level deletion of the IDE extension control while nothing pins the machine's binary.
 
-    Called only when neither this run nor any other installed profile pins
-    a Claude Code version. Nothing has been auto-injected into the
-    in-memory dicts, so every control key present comes from the user's
-    YAML and is PRESERVED (the removal counterpart of WARN-but-Respect on
-    the write side). On-disk controls the YAML does not keep are removed
-    by the Step 16 stale-controls sweep instead, whoever set them.
+    When the configuration does not declare CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL
+    in os-env-variables, a deletion entry (None) is scheduled, and
+    set_all_os_env_variables() removes the OS-level variable, whoever set
+    it; deleting an absent variable is a safe no-op on all platforms.
+    Nothing in global_config or user_settings changes.
 
-    The OS-level variable has no filesystem sweep, so when the user does
-    not declare CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL in os-env-variables, a
-    deletion entry (None) is scheduled here and set_all_os_env_variables()
-    removes the OS-level variable, whoever set it. Deleting an absent
-    variable is a safe no-op on all platforms.
+    Two callers run it while no other installed profile pins the machine's
+    binary to a version. apply_ide_extension_settings() runs it for a run
+    that pins none either and injects nothing, so every control left in
+    the in-memory dicts is the configuration's own and stays (the removal
+    counterpart of WARN-but-Respect). apply_profile_release_settings()
+    runs it after its own injection, because the release a profile runs
+    pins nothing on the machine. The on-disk counterpart, the Step 16
+    stale-controls sweep, runs only for a run of the machine's binary.
 
     Returns:
         Tuple of (global_config, user_settings, os_env_variables) with the
@@ -6274,6 +6743,158 @@ def _remove_ide_extension_controls(
         os_env_variables[IDE_SKIP_AUTO_INSTALL_KEY] = None
 
     return global_config, user_settings, os_env_variables
+
+
+def apply_profile_release_settings(
+    global_config: dict[str, Any] | None,
+    user_settings: dict[str, Any] | None,
+    os_env_variables: dict[str, str | None] | None,
+    *,
+    other_profile_pinned: bool,
+    runs: str,
+) -> tuple[
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    dict[str, str | None] | None,
+    list[str],
+    list[str],
+]:
+    """Hold the Claude Code release of a profile that runs its own with the profile's own files.
+
+    A run in profile mode (claude-code-binary: profile, a profile that links
+    its content from such a source included) runs a release no profile of
+    the machine's binary shares, so the controls that keep it from updating
+    itself and from installing the IDE extension belong to the profile
+    alone, whether claude-code-version names a release or latest:
+    global-config (the profile's .claude.json) gets autoUpdates and
+    autoInstallIdeExtension false and installMethod native
+    (PROFILE_RELEASE_INSTALL_METHOD), and user-settings.env (its
+    config.json) gets every PROFILE_RELEASE_CONTROLS entry, which the
+    profile's launcher also exports to every start. Toward the machine the
+    run is an unpinned run of the machine's binary: it sets no value in
+    os-env-variables, and while no other installed profile pins a version
+    it schedules there the OS-level deletions of the three controls that
+    _remove_auto_update_controls() and _remove_ide_extension_controls()
+    schedule, each kept from a variable the configuration declares in
+    os-env-variables.
+
+    Injection is gated on key membership (WARN-but-Respect): a value the
+    configuration declares is kept, silently when it matches the intent (an
+    environment value _env_control_enabled() reads as on, or the global-config
+    value the run would inject), with a warning otherwise. A null
+    environment control leaves config.json without the entry while the
+    launcher's export of it stands, which its warning says. A
+    DISABLE_UPDATES or DISABLE_AUTOUPDATER value that switches the control
+    off never reaches here: profile_release_refusals() refuses it before
+    any write.
+
+    Operates on in-memory dicts only; the write routing of an isolated run
+    puts global-config into the profile's .claude.json and user-settings
+    into its config.json.
+
+    Args:
+        global_config: Global config dict (may be None).
+        user_settings: User settings dict (may be None).
+        os_env_variables: OS-level environment variables dict (may be None).
+        other_profile_pinned: Whether another installed profile pins a
+            Claude Code version of the machine's binary, as reported by
+            _ProfilePinScan.other_profile_pinned.
+        runs: The release the profile runs, as claude_code_run_text()
+            names it, for the warnings.
+
+    Returns:
+        Tuple of (global_config, user_settings, os_env_variables,
+        warnings, auto_injected_items); the last item names the launcher's
+        export of the environment controls.
+    """
+    warnings_list: list[str] = []
+    auto_injected: list[str] = []
+    intent = f'this profile runs {runs}, held with'
+
+    if global_config is None:
+        global_config = {}
+    for key, value, shown in (
+        (AUTO_UPDATE_KEY, AUTO_UPDATE_DISABLED_VALUE, 'false'),
+        (IDE_AUTO_INSTALL_KEY, IDE_AUTO_INSTALL_DISABLED_VALUE, 'false'),
+        (INSTALL_METHOD_KEY, PROFILE_RELEASE_INSTALL_METHOD, PROFILE_RELEASE_INSTALL_METHOD),
+    ):
+        if key not in global_config:
+            global_config[key] = value
+            auto_injected.append(f'global-config.{key}: {shown}')
+        elif global_config[key] != value:
+            warnings_list.append(
+                f'User set global-config.{key} to {global_config[key]!r} ({intent} {value!r}). '
+                'Respecting user value.',
+            )
+
+    if user_settings is None:
+        user_settings = {}
+    env_raw = user_settings.get('env')
+    if not isinstance(env_raw, dict):
+        env_raw = {}
+        user_settings['env'] = env_raw
+    env_section = cast(dict[str, Any], env_raw)
+    for key, value in PROFILE_RELEASE_CONTROLS:
+        if key not in env_section:
+            env_section[key] = value
+            auto_injected.append(f'user-settings.env.{key}: "{value}"')
+        elif env_section[key] is None:
+            warnings_list.append(
+                f'User set user-settings.env.{key} to null: config.json leaves it out, and the '
+                f"profile's launcher still exports {key}={value} to every session it starts. "
+                'Respecting user value.',
+            )
+        elif not _env_control_enabled(env_section[key]):
+            warnings_list.append(
+                f'User set user-settings.env.{key} to {env_section[key]!r} ({intent} {value!r}). '
+                'Respecting user value.',
+            )
+    auto_injected.append(
+        'launch.sh: export ' + ' '.join(f'{key}={value}' for key, value in PROFILE_RELEASE_CONTROLS),
+    )
+
+    if not other_profile_pinned:
+        global_config, user_settings, os_env_variables = _remove_auto_update_controls(
+            global_config, user_settings, os_env_variables,
+        )
+        global_config, user_settings, os_env_variables = _remove_ide_extension_controls(
+            global_config, user_settings, os_env_variables,
+        )
+
+    return global_config, user_settings, os_env_variables, warnings_list, auto_injected
+
+
+def profile_release_plugin_note(
+    user_settings: dict[str, Any] | None,
+    os_env_variables: dict[str, Any] | None,
+) -> str | None:
+    """Tell the summary of a profile that runs its own release that its plugins do not update by themselves.
+
+    The DISABLE_AUTOUPDATER and DISABLE_UPDATES the profile's launcher exports
+    also switch Claude Code's plugin auto-update off, and
+    FORCE_AUTOUPDATE_PLUGINS turns it back on for the marketplaces whose
+    auto-update is on; the profile's os-env-variables reach every session
+    through the env loader its launcher sources.
+
+    Args:
+        user_settings: The resolved user-settings section, or None.
+        os_env_variables: The resolved os-env-variables section, or None.
+
+    Returns:
+        The summary row, or None when the configuration declares
+        FORCE_AUTOUPDATE_PLUGINS itself, in user-settings.env or
+        os-env-variables, whatever its value.
+    """
+    env_section = user_settings.get('env') if isinstance(user_settings, dict) else None
+    if isinstance(env_section, dict) and PLUGIN_AUTO_UPDATE_KEY in env_section:
+        return None
+    if isinstance(os_env_variables, dict) and PLUGIN_AUTO_UPDATE_KEY in os_env_variables:
+        return None
+    return (
+        "Plugins: no automatic updates in this profile's sessions, whose launcher switches Claude Code's "
+        f'updates off; {PLUGIN_AUTO_UPDATE_KEY}: "1" in os-env-variables turns them on for the marketplaces '
+        'with auto-update enabled'
+    )
 
 
 def apply_skills_sync_settings(
@@ -7487,6 +8108,1118 @@ def _urlopen(
     else:
         response = urlopen(request, timeout=timeout, context=context)
     return cast(http.client.HTTPResponse, response)
+
+
+# claude-code-binary: which Claude Code an isolated profile runs. Without the
+# key, or with machine, the profile runs the machine's one Claude Code binary
+# (normally ~/.local/bin/claude[.exe], or an npm or winget installation); with
+# profile a full profile runs a release of its own from PROFILE_RELEASE_DIR
+# inside its directory, the release claude-code-version names (latest when
+# absent), and a profile that links its content from such a source runs that
+# source's file
+CLAUDE_CODE_BINARY_KEY = 'claude-code-binary'
+CLAUDE_CODE_BINARY_PROFILE = 'profile'
+CLAUDE_CODE_BINARY_VALUES = ('machine', CLAUDE_CODE_BINARY_PROFILE)
+PROFILE_RELEASE_DIR = 'bin'
+# The first Claude Code release that honors DISABLE_UPDATES, the control that
+# keeps a profile's own release from replacing itself through `claude update`
+# or `claude install`
+PROFILE_RELEASE_MIN_VERSION = '2.1.118'
+# Seconds one read of the release channel (a pointer or a manifest) may take
+RELEASE_CHANNEL_TIMEOUT_SECONDS = 30
+
+
+def claude_code_binary_errors(config: dict[str, Any]) -> list[str]:
+    """Validate the claude-code-binary value of a resolved configuration.
+
+    The runtime twin of the EnvironmentConfig field: machine, profile and no
+    value are accepted and anything else is refused, so a misspelled value
+    never installs as the machine binary.
+
+    Args:
+        config: The resolved configuration.
+
+    Returns:
+        The error; empty when the value is accepted.
+    """
+    value = config.get(CLAUDE_CODE_BINARY_KEY)
+    if value is None or (isinstance(value, str) and value in CLAUDE_CODE_BINARY_VALUES):
+        return []
+    return [f'claude-code-binary must be machine or profile, got {value!r}']
+
+
+def runs_profile_release(config: dict[str, Any]) -> bool:
+    """Report whether a resolved configuration gives its profile a Claude Code release of its own.
+
+    Args:
+        config: The resolved configuration.
+
+    Returns:
+        True for claude-code-binary: profile.
+    """
+    return config.get(CLAUDE_CODE_BINARY_KEY) == CLAUDE_CODE_BINARY_PROFILE
+
+
+def _release_number(version: str) -> tuple[int, ...]:
+    """Return a release X.Y.Z as integers, so releases compare in release order."""
+    return tuple(int(part) for part in version.split('.'))
+
+
+def _switched_off_update_controls(user_settings: object) -> list[str]:
+    """Name each update control user-settings.env sets to a value that switches it off.
+
+    The settings of the session's own config.json reach the process
+    environment over the launcher's exports, so such a value would let the
+    profile's release update itself. A null deletes the entry instead and
+    leaves the launcher's export in force.
+
+    Args:
+        user_settings: The configuration's user-settings, of any shape.
+
+    Returns:
+        One refusal per control switched off.
+    """
+    if not isinstance(user_settings, dict):
+        return []
+    env = cast(dict[str, Any], user_settings).get('env')
+    if not isinstance(env, dict):
+        return []
+    env_values = cast(dict[str, Any], env)
+    return [
+        (
+            f'user-settings.env.{key} is {str(env_values[key])!r}, which switches the control off, while '
+            "claude-code-binary: profile needs it on so the profile's own release never updates itself; "
+            'remove the entry, or set claude-code-binary: machine'
+        )
+        for key, _value in AUTO_UPDATE_ENV_CONTROLS
+        if env_values.get(key) is not None and not _env_control_enabled(env_values[key])
+    ]
+
+
+def profile_release_refusals(config: dict[str, Any], *, isolated: bool) -> list[str]:
+    """Name every reason the run cannot install a profile that runs its own Claude Code release.
+
+    Only the launcher of an isolated profile starts a release of its own.
+    The release channel names releases X.Y.Z, and a release older than
+    PROFILE_RELEASE_MIN_VERSION cannot keep itself from updating. The checks
+    read the resolved configuration before user-settings is validated, so
+    they accept a user-settings of any shape.
+
+    Args:
+        config: The resolved configuration.
+        isolated: Whether the run installs an isolated profile.
+
+    Returns:
+        One refusal per reason, each naming its remedy; empty outside
+        claude-code-binary: profile.
+    """
+    if not runs_profile_release(config):
+        return []
+    refusals: list[str] = []
+    if not isolated:
+        refusals.append(
+            "claude-code-binary: profile needs an isolated profile, whose launcher starts the profile's own "
+            'Claude Code release, and this run installs the base profile; add --command-names NAME (or '
+            'command-names to the configuration), or set claude-code-binary: machine',
+        )
+    requested = normalized_claude_code_version(config.get('claude-code-version'))
+    if requested is not None and not EXACT_RELEASE_VERSION_PATTERN.fullmatch(requested):
+        refusals.append(
+            f"claude-code-version '{requested}' is not a release claude-code-binary: profile can install; "
+            'use latest or an exact release X.Y.Z, such as 2.1.332',
+        )
+    elif requested is not None and _release_number(requested) < _release_number(PROFILE_RELEASE_MIN_VERSION):
+        refusals.append(
+            f'claude-code-version {requested} is older than {PROFILE_RELEASE_MIN_VERSION}, the first Claude Code '
+            "release that honors DISABLE_UPDATES, which keeps a profile's own release from updating itself; "
+            f'use {PROFILE_RELEASE_MIN_VERSION} or a later release, latest, or claude-code-binary: machine',
+        )
+    refusals.extend(_switched_off_update_controls(config.get('user-settings')))
+    return refusals
+
+
+class ReleaseChannelError(Exception):
+    """The release channel could not answer a question about a Claude Code release.
+
+    Attributes:
+        missing: Whether the channel answered that the release, or its build
+            for this platform, does not exist.
+    """
+
+    def __init__(self, reason: str, *, missing: bool = False) -> None:
+        """Initialize the error.
+
+        Args:
+            reason: What failed, for the user.
+            missing: Whether the release, or its build, does not exist.
+        """
+        super().__init__(reason)
+        self.missing = missing
+
+
+class ProfileRelease(NamedTuple):
+    """A Claude Code release as the release channel's manifest describes it for one platform.
+
+    Attributes:
+        version: The release (``X.Y.Z``).
+        size: The size of the platform's binary in bytes.
+        sha256: The sha256 checksum of the platform's binary.
+    """
+
+    version: str
+    size: int
+    sha256: str
+
+
+def release_channel_fetcher(opener: CertificateFallbackOpener) -> Callable[[str], bytes]:
+    """Return a reader of paths below the release bucket (CLAUDE_RELEASES_BASE_URL).
+
+    Every read goes through one opener, so a certificate that fails
+    verification is reported once for the run.
+
+    Args:
+        opener: The opener every read uses.
+
+    Returns:
+        A function that returns the body of a path such as ``latest`` or
+        ``2.1.332/manifest.json``, and raises ReleaseChannelError when the
+        path cannot be read (with ``missing`` set for HTTP 404).
+    """
+
+    def fetch(path: str) -> bytes:
+        url = f'{CLAUDE_RELEASES_BASE_URL}/{path}'
+        try:
+            with opener.open(url, timeout=RELEASE_CHANNEL_TIMEOUT_SECONDS) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            raise ReleaseChannelError(f'{url}: HTTP {exc.code}', missing=exc.code == 404) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise ReleaseChannelError(f'{url}: {exc}') from exc
+
+    return fetch
+
+
+def read_latest_release(fetch: Callable[[str], bytes]) -> str:
+    """Return the release the release channel's latest pointer names.
+
+    Args:
+        fetch: Reads a path below the release bucket (release_channel_fetcher()).
+
+    Returns:
+        The release (``X.Y.Z``).
+
+    Raises:
+        ReleaseChannelError: The pointer could not be read, or names no release.
+    """
+    raw = fetch('latest')
+    try:
+        text = raw.decode('ascii').strip()
+    except UnicodeDecodeError as exc:
+        raise ReleaseChannelError(f'the latest pointer is not text: {exc}') from exc
+    if not EXACT_RELEASE_VERSION_PATTERN.fullmatch(text):
+        raise ReleaseChannelError(f'the latest pointer names no release: {text!r}')
+    return text
+
+
+def read_release_manifest(version: str, platform_path: str, fetch: Callable[[str], bytes]) -> ProfileRelease:
+    """Return what the manifest of a release says about its binary for one platform.
+
+    Args:
+        version: The release (``X.Y.Z``).
+        platform_path: The manifest's platform key (_get_gcs_platform_path()).
+        fetch: Reads a path below the release bucket (release_channel_fetcher()).
+
+    Returns:
+        The release with the size and checksum of the platform's binary.
+
+    Raises:
+        ReleaseChannelError: The manifest could not be read or does not
+            describe the binary; ``missing`` is set when the release, or its
+            build for the platform, does not exist.
+    """
+    raw = fetch(f'{version}/manifest.json')
+    try:
+        manifest: object = json.loads(raw)
+    except ValueError as exc:
+        raise ReleaseChannelError(f'the manifest of Claude Code {version} is not JSON: {exc}') from exc
+    platforms = cast(dict[str, Any], manifest).get('platforms') if isinstance(manifest, dict) else None
+    if not isinstance(platforms, dict):
+        raise ReleaseChannelError(f'the manifest of Claude Code {version} lists no platforms')
+    entry: object = cast(dict[str, Any], platforms).get(platform_path)
+    if entry is None:
+        raise ReleaseChannelError(f'Claude Code {version} has no build for {platform_path}', missing=True)
+    try:
+        fields = cast(dict[str, Any], entry)
+        return ProfileRelease(version, int(fields['size']), str(fields['checksum']))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ReleaseChannelError(
+            f'the manifest of Claude Code {version} has no size and checksum for {platform_path}: {exc!r}',
+        ) from exc
+
+
+def profile_release_binary(profile_dir: Path) -> Path:
+    """Return the file a profile that runs its own Claude Code release runs it from.
+
+    Args:
+        profile_dir: The profile directory.
+
+    Returns:
+        ``<profile>/bin/claude.exe`` on Windows, ``<profile>/bin/claude`` elsewhere.
+    """
+    return profile_dir / PROFILE_RELEASE_DIR / ('claude.exe' if sys.platform == 'win32' else 'claude')
+
+
+def probe_profile_release(binary: Path) -> str | None:
+    """Report the release a profile's own binary holds, by running it with --version.
+
+    Args:
+        binary: The profile's binary (profile_release_binary()).
+
+    Returns:
+        The release, or None when the file is missing or does not run as a
+        Claude Code release.
+    """
+    return _claude_version_of(str(binary)) if binary.is_file() else None
+
+
+def format_release_size(size: int) -> str:
+    """Render a download size in decimal units, as the installation summary names it.
+
+    Args:
+        size: The size in bytes.
+
+    Returns:
+        The size with one decimal in GB, MB or kB, or in bytes below 1 kB.
+    """
+    for unit, scale in (('GB', 1_000_000_000), ('MB', 1_000_000), ('kB', 1_000)):
+        if size >= scale:
+            return f'{size / scale:.1f} {unit}'
+    return f'{size} bytes'
+
+
+class ProfileReleaseError(Exception):
+    """The run cannot settle the release a profile that runs its own release is to hold."""
+
+
+class ReleaseLink(NamedTuple):
+    """The release file of another full profile that Step 1 links instead of downloading the release.
+
+    Attributes:
+        profile: The profile whose run installed the file.
+        path: The file.
+        identity: Its release_file_identity() when its bytes were verified
+            against the release channel's manifest; Step 1 links the file
+            only while it still has that identity.
+    """
+
+    profile: str
+    path: Path
+    identity: str
+
+
+@dataclass(frozen=True)
+class ProfileReleasePlan:
+    """The Claude Code release a profile that runs its own release holds once Step 1 has run.
+
+    Attributes:
+        binary: The file the profile runs the release from.
+        version: The release the profile runs after Step 1.
+        latest: Whether the configuration asks for the latest release.
+        installed: The release the binary reported before the run; None
+            when there is none.
+        download: The channel's entry of the release Step 1 installs; None
+            when the profile already holds the release, or when the channel
+            could not be read for it (the download's size is then unknown).
+        warning: Why the profile may keep its installed release: the latest
+            release could not be read, or the release Step 1 downloads
+            could not be read from the channel; None otherwise.
+        link: The file of another full profile that holds exactly the
+            release download describes, which Step 1 links in place of the
+            download (find_release_to_link()); None when there is none.
+    """
+
+    binary: Path
+    version: str
+    latest: bool
+    installed: str | None
+    download: ProfileRelease | None
+    warning: str | None = None
+    link: ReleaseLink | None = None
+
+    @property
+    def installs(self) -> bool:
+        """Whether Step 1 installs the release: the profile does not hold it yet."""
+        return self.version != self.installed
+
+    def summary_line(self) -> str:
+        """Render the installation summary row of the release.
+
+        Returns:
+            The row, without its bullet.
+        """
+        details = ['claude-code-binary: profile']
+        if self.latest and self.warning is None:
+            details.append(f'latest resolves to {self.version}')
+        if not self.installs:
+            details.append('installed')
+        elif self.link is not None:
+            details.append(f'hard link from profile "{self.link.profile}"')
+        elif self.download is not None:
+            details.append(f'download {format_release_size(self.download.size)}')
+        else:
+            details.append('download of unknown size')
+        if self.warning is not None:
+            details.append('latest could not be read' if self.latest else 'the release channel could not be read')
+        return f'Claude Code: {self.version} for this profile only ({"; ".join(details)}) -> {self.binary}'
+
+
+def plan_profile_release(
+    requested: str | None,
+    binary: Path,
+    *,
+    profile_name: str,
+    platform_path: str,
+    fetch: Callable[[str], bytes],
+) -> ProfileReleasePlan:
+    """Settle the release a profile that runs its own Claude Code release holds after Step 1.
+
+    The release the profile already holds is probed first, and the release
+    channel is asked only what the run needs: the latest pointer for the
+    latest release, and the manifest of a release Step 1 downloads. A latest
+    release the channel cannot name, or whose manifest it cannot give with a
+    build for this machine, leaves the profile on the release it holds, with
+    a warning. An exact release the channel cannot be read for
+    (any failure but an answer that the release or its build does not
+    exist) is still downloaded by Step 1, with its size unknown and a
+    warning, when the profile holds a release that runs: Step 1 keeps that
+    release if the download fails.
+
+    Args:
+        requested: The release claude-code-version names (``X.Y.Z``), or None
+            for the latest release.
+        binary: The profile's binary (profile_release_binary()).
+        profile_name: The profile's name, for the messages.
+        platform_path: The manifest's platform key (_get_gcs_platform_path()).
+        fetch: Reads a path below the release bucket (release_channel_fetcher()).
+
+    Returns:
+        The plan.
+
+    Raises:
+        ProfileReleaseError: The latest release, or its manifest with a
+            build for this machine, cannot be read and the profile holds
+            none, the requested release is not in the
+            channel, or it cannot be read from the channel and the profile
+            holds none.
+    """
+    installed = probe_profile_release(binary)
+    if requested is None:
+        try:
+            version = read_latest_release(fetch)
+            download = None if version == installed else read_release_manifest(version, platform_path, fetch)
+        except ReleaseChannelError as exc:
+            reason = f'The latest Claude Code release could not be read ({exc})'
+            if installed is None:
+                raise ProfileReleaseError(
+                    f'{reason}: profile "{profile_name}" has no release installed to keep',
+                ) from exc
+            return ProfileReleasePlan(
+                binary, installed, latest=True, installed=installed, download=None,
+                warning=f'{reason}; profile "{profile_name}" keeps its installed release {installed}',
+            )
+        return ProfileReleasePlan(binary, version, latest=True, installed=installed, download=download)
+    if requested == installed:
+        return ProfileReleasePlan(binary, requested, latest=False, installed=installed, download=None)
+    try:
+        download = read_release_manifest(requested, platform_path, fetch)
+    except ReleaseChannelError as exc:
+        if exc.missing:
+            raise ProfileReleaseError(
+                f'Claude Code {requested} is not in the release channel ({exc}); name a published release in '
+                'claude-code-version',
+            ) from exc
+        reason = f'Claude Code {requested} could not be read from the release channel ({exc})'
+        if installed is None:
+            raise ProfileReleaseError(reason) from exc
+        return ProfileReleasePlan(
+            binary, requested, latest=False, installed=installed, download=None,
+            warning=(
+                f'{reason}; Step 1 downloads it, and profile "{profile_name}" keeps its installed release '
+                f'{installed} when the download fails'
+            ),
+        )
+    return ProfileReleasePlan(binary, requested, latest=False, installed=installed, download=download)
+
+
+# The manifest field that records the Claude Code release a profile runs, and
+# the fields of its record; null for a profile that runs the machine's binary
+PROFILE_RELEASE_RECORD_KEY = 'claude_code_binary'
+PROFILE_RELEASE_RECORD_FIELDS = ('version', 'requested', 'path', 'owner', 'identity')
+LATEST_RELEASE_REQUEST = 'latest'
+
+
+class ProfileReleaseRecord(NamedTuple):
+    """The Claude Code release a profile runs, as its manifest records it.
+
+    Attributes:
+        version: The release the file holds (``X.Y.Z``).
+        requested: What claude-code-version asks for: ``latest`` or an
+            exact release.
+        path: The release file.
+        owner: The profile whose run installs the file: the profile itself,
+            or the source of a profile that links its content.
+        identity: The file's identity (release_file_identity()) when the run
+            recorded it.
+    """
+
+    version: str
+    requested: str
+    path: Path
+    owner: str
+    identity: str
+
+    def manifest_record(self) -> dict[str, str]:
+        """Render the record the manifest's claude_code_binary field holds.
+
+        Returns:
+            The record, its path as text.
+        """
+        return {
+            'version': self.version, 'requested': self.requested, 'path': str(self.path), 'owner': self.owner,
+            'identity': self.identity,
+        }
+
+
+def profile_release_record(manifest: dict[str, Any] | None) -> ProfileReleaseRecord | None:
+    """Read the Claude Code release a profile manifest records its profile runs.
+
+    Args:
+        manifest: The profile's manifest, or None when it has none.
+
+    Returns:
+        The record, or None when the manifest records none (a profile that
+        runs the machine's binary).
+
+    Raises:
+        ValueError: The record has another shape than the one this setup
+            writes.
+    """
+    value = (manifest or {}).get(PROFILE_RELEASE_RECORD_KEY)
+    if value is None:
+        return None
+    if not isinstance(value, dict) or sorted(cast(dict[str, Any], value)) != sorted(PROFILE_RELEASE_RECORD_FIELDS):
+        raise ValueError(f'{PROFILE_RELEASE_RECORD_KEY} is not a record of {", ".join(PROFILE_RELEASE_RECORD_FIELDS)}')
+    fields = cast(dict[str, object], value)
+    texts = [fields[name] for name in PROFILE_RELEASE_RECORD_FIELDS]
+    if not all(isinstance(text, str) and text for text in texts):
+        raise ValueError(f'{PROFILE_RELEASE_RECORD_KEY} holds a field that is not text')
+    version, requested, path, owner, identity = (str(text) for text in texts)
+    if not EXACT_RELEASE_VERSION_PATTERN.fullmatch(version):
+        raise ValueError(f'{PROFILE_RELEASE_RECORD_KEY}.version names no release: {version!r}')
+    if requested != LATEST_RELEASE_REQUEST and not EXACT_RELEASE_VERSION_PATTERN.fullmatch(requested):
+        raise ValueError(f'{PROFILE_RELEASE_RECORD_KEY}.requested names no release: {requested!r}')
+    if not Path(path).is_absolute():
+        raise ValueError(f'{PROFILE_RELEASE_RECORD_KEY}.path is not absolute: {path!r}')
+    return ProfileReleaseRecord(version, requested, Path(path), owner, identity)
+
+
+def release_record_of(
+    version: str, requested: str, path: Path, owner: str, *, skip_install_variable: str | None = None,
+) -> ProfileReleaseRecord:
+    """Record the release file a profile runs, with the identity it has now.
+
+    Args:
+        version: The release the file holds.
+        requested: What claude-code-version asks for.
+        path: The release file.
+        owner: The profile whose run installs the file.
+        skip_install_variable: The environment variable that turns
+            --skip-install on for every run while it is set
+            (skip_install_variable_in_effect()), or None. The owner's run
+            the error names installs the file only once it is cleared, so
+            the error names the clearing too.
+
+    Returns:
+        The record.
+
+    Raises:
+        ProfileReleaseError: Nothing is at path.
+    """
+    identity = release_file_identity(path)
+    if identity is None:
+        raise ProfileReleaseError(
+            f'Claude Code for profile "{owner}" is missing ({path}); run the setup with --profile {owner}'
+            f'{skip_install_clearing(skip_install_variable)}',
+        )
+    return ProfileReleaseRecord(version, requested, path, owner, identity)
+
+
+def _release_stat_identity(status: os.stat_result) -> str:
+    """Digest the identity of a release file from its stat result.
+
+    Args:
+        status: The file's os.lstat() result.
+
+    Returns:
+        The digest of its device, its file ID, its size and its
+        modification time. The inode change time (st_ctime on Linux and
+        macOS) stays out: a hard link made to the file or removed from it
+        updates that time while the file stays the same. A file written
+        again or replaced gets another modification time or file ID.
+    """
+    return leftover_digest([status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns])
+
+
+def release_file_identity(path: Path) -> str | None:
+    """Read the identity of a profile's release file (_release_stat_identity()), without following a link.
+
+    Args:
+        path: The release file.
+
+    Returns:
+        The identity, or None when nothing is at the path.
+
+    Raises:
+        LeftoverReadError: When the path cannot be examined.
+    """
+    try:
+        status = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as e:
+        raise LeftoverReadError(e.strerror or str(e)) from e
+    return _release_stat_identity(status)
+
+
+def find_release_to_link(release: ProfileRelease, *, home_dir: Path, profile_name: str) -> ReleaseLink | None:
+    """Find a file of another full profile that holds exactly the release a run is to install.
+
+    The candidates are the release files the installed manifests record for
+    the profile that owns them (a profile that links its content records
+    its source's file, which is the source's candidate, not its own), in
+    installed-profile order. A candidate holds the release when its size
+    and its sha256 are the ones the release channel's manifest gives; a
+    manifest that cannot be read or a record in another shape offers no
+    candidate.
+
+    Args:
+        release: The release, as the release channel's manifest describes
+            it for this platform.
+        home_dir: The user's home directory.
+        profile_name: The profile the run installs, whose own file is no
+            candidate.
+
+    Returns:
+        The first candidate, or None.
+    """
+    for profile in installed_profiles(home_dir):
+        owner = (profile.manifest or {}).get('name')
+        if not isinstance(owner, str) or owner == profile_name:
+            continue
+        try:
+            record = profile_release_record(profile.manifest)
+        except ValueError:
+            continue
+        if record is None or record.owner != owner or record.version != release.version:
+            continue
+        try:
+            identity = release_file_identity(record.path)
+            if identity is None or not record.path.is_file() or record.path.stat().st_size != release.size:
+                continue
+            if _hash_file(record.path) != release.sha256 or release_file_identity(record.path) != identity:
+                continue
+        except (OSError, LeftoverReadError):
+            continue
+        return ReleaseLink(owner, record.path, identity)
+    return None
+
+
+def link_release_file(source: Path, target: Path) -> None:
+    """Give a profile's release file the file another profile runs, through a hard link.
+
+    The link is made under a staged name beside the target and then takes
+    the target's name, so the target is never missing while a session may
+    start from it. Windows refuses to replace a file a process runs from;
+    that file moves aside first (_rename_running_file_aside()), and the
+    installer's sweep deletes it once nothing runs from it.
+
+    Args:
+        source: The file to link.
+        target: The profile's release file.
+
+    Raises:
+        OSError: The link could not be made (another volume, or a file
+            system without hard links) or could not take the target's name.
+            No staged name is left, and the target is as it was, except on
+            Windows when a process runs from it and it had already moved
+            aside: it then stays under its .old name, which the installer's
+            sweep deletes once nothing runs from it.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = target.with_name(f'.{target.name}.{os.urandom(8).hex()}.link')
+    os.link(source, staged)
+    try:
+        _move_release_into_place(staged, target)
+    except OSError:
+        staged.unlink(missing_ok=True)
+        raise
+
+
+def _move_release_into_place(staged: Path, target: Path) -> None:
+    """Give a staged release file the name of a profile's release file.
+
+    Args:
+        staged: The staged file, beside the target.
+        target: The profile's release file; on Windows a file a process
+            runs from moves aside first (_rename_running_file_aside()).
+    """
+    if sys.platform == 'win32':
+        try:
+            os.replace(staged, target)
+        except PermissionError:
+            _rename_running_file_aside(target)
+        else:
+            return
+    os.replace(staged, target)
+
+
+def _link_planned_release(plan: ProfileReleasePlan, link: ReleaseLink) -> None:
+    """Link the release of another full profile into a profile's bin directory, or leave it to the download.
+
+    The file is linked only while it still has the identity it had when
+    its bytes were verified. Whatever keeps the link from being made, the
+    installer that runs next downloads the release.
+
+    Args:
+        plan: The release the profile is to hold.
+        link: The file to link (plan.link).
+    """
+    reason: str | None = None
+    try:
+        if release_file_identity(link.path) == link.identity:
+            link_release_file(link.path, plan.binary)
+        else:
+            reason = f'{link.path} changed since it was verified'
+    except (OSError, LeftoverReadError) as exc:
+        reason = str(exc)
+    if reason is not None:
+        info(
+            f'Claude Code {plan.version} of profile "{link.profile}" could not be linked ({reason}); '
+            'downloading it instead',
+        )
+        return
+    success(f'Linked Claude Code {plan.version} of profile "{link.profile}": {plan.binary}')
+
+
+def install_profile_release(
+    plan: ProfileReleasePlan, *, profile_name: str, requested: str,
+) -> tuple[ProfileReleaseRecord, str | None]:
+    """Run Step 1 of a profile that owns its Claude Code release.
+
+    A release another full profile already holds is linked into the
+    profile's bin directory first (plan.link). The installer then runs in
+    target mode on every run: it prepares the machine and installs the
+    planned release into the profile's bin directory, downloading it only
+    when the file does not hold it yet. When it fails while the file still
+    runs a release, the profile keeps running that release and the run goes
+    on.
+
+    Args:
+        plan: The release the profile is to hold (plan_profile_release()).
+        profile_name: The profile's name.
+        requested: What claude-code-version asks for.
+
+    Returns:
+        The record of the release the profile runs after the step, and the
+        failure the run goes on past (None when the installer succeeded).
+
+    Raises:
+        ProfileReleaseError: The installer failed and the profile holds no
+            release that runs.
+    """
+    if plan.installs and plan.link is not None:
+        _link_planned_release(plan, plan.link)
+    if install_claude(plan.version, install_dir=plan.binary.parent):
+        return release_record_of(plan.version, requested, plan.binary, profile_name), None
+    held = probe_profile_release(plan.binary)
+    if held is None:
+        raise ProfileReleaseError(f'Claude Code {plan.version} could not be installed for profile "{profile_name}"')
+    warning(f'Profile "{profile_name}" keeps running Claude Code {held}')
+    failure = (
+        f'Claude Code release {plan.version} for this profile could not be installed; '
+        f'profile "{profile_name}" keeps running {held}'
+        if held != plan.version
+        else f'The Claude Code installer failed for profile "{profile_name}", which keeps running {held}'
+    )
+    return release_record_of(held, requested, plan.binary, profile_name), failure
+
+
+def skip_install_variable_in_effect() -> str | None:
+    """Name CLAUDE_CODE_TOOLBOX_SKIP_INSTALL when it is 1 in this run's environment.
+
+    The variable turns --skip-install on for every run started from a shell
+    that holds it, the run a command the setup names for the user included.
+
+    Returns:
+        The variable's name while its value is 1, else None.
+    """
+    return SKIP_INSTALL_VARIABLE if os.environ.get(SKIP_INSTALL_VARIABLE) == '1' else None
+
+
+def skip_install_clearing(skip_install_variable: str | None) -> str:
+    """Render the clearing a command the setup names for the user needs while a variable turns --skip-install on.
+
+    Args:
+        skip_install_variable: The variable that turns --skip-install on for
+            every run while it is set (skip_install_variable_in_effect()),
+            or None.
+
+    Returns:
+        ``, after clearing VARIABLE (unset ..., or Remove-Item ... in
+        PowerShell)``, to append to the command, or an empty string for None.
+    """
+    if skip_install_variable is None:
+        return ''
+    return f', after clearing {clear_variables_text([skip_install_variable])}'
+
+
+def release_install_remedy(
+    profile_name: str, *, installed_from_this_configuration: bool, skip_install_variable: str | None,
+) -> str:
+    """Name the run that installs the release a --skip-install run of a profile that owns its release finds missing.
+
+    --profile NAME re-runs the configuration the profile's manifest records,
+    so it installs this configuration's release only for a profile already
+    installed from it. A first install has no manifest yet, because Step 1
+    stops the run before Step 20 writes one, and a configuration switch
+    would re-run the previous configuration: both install the release by
+    running the same command again.
+
+    Args:
+        profile_name: The profile's name.
+        installed_from_this_configuration: Whether the profile's manifest
+            records the configuration this run was given.
+        skip_install_variable: The environment variable that turns
+            --skip-install on for every run while it is set
+            (skip_install_variable_in_effect()), or None when it is not set.
+
+    Returns:
+        The remedy, after ``install it by ``.
+    """
+    command = (
+        f'running the setup with --profile {profile_name} and' if installed_from_this_configuration
+        else 'running this command again'
+    )
+    return f'{command} without --skip-install{skip_install_clearing(skip_install_variable)}'
+
+
+def missing_release_owner(profile_dir: Path) -> str | None:
+    """Name the profile whose run installs the Claude Code release a profile runs, when that release is missing.
+
+    Args:
+        profile_dir: The profile directory, whose manifest records the
+            release the profile runs.
+
+    Returns:
+        The owner the manifest records -- the profile itself, or the source
+        of a profile that links its content -- when the file it records is
+        missing or does not run; None when the manifest records no release
+        (the profile runs the machine's binary), cannot be read, or the file
+        runs.
+    """
+    try:
+        record = profile_release_record(read_profile_manifest(profile_dir / MANIFEST_FILENAME))
+    except ValueError:
+        return None
+    if record is None or probe_profile_release(record.path) is not None:
+        return None
+    return record.owner
+
+
+def check_profile_release(
+    binary: Path, *, profile_name: str, requested: str, install_remedy: str,
+) -> ProfileReleaseRecord:
+    """Run Step 1 of a --skip-install run of a profile that owns its release: check the file it runs.
+
+    Args:
+        binary: The profile's release file.
+        profile_name: The profile's name.
+        requested: What claude-code-version asks for.
+        install_remedy: The run that installs the release, named when the
+            file is missing or does not run (release_install_remedy()).
+
+    Returns:
+        The record of the release the file holds.
+
+    Raises:
+        ProfileReleaseError: The file is missing or does not run.
+    """
+    version = probe_profile_release(binary)
+    if version is None:
+        raise ProfileReleaseError(
+            f'Claude Code for profile "{profile_name}" is missing or does not run ({binary}); install it by '
+            f'{install_remedy}',
+        )
+    return release_record_of(version, requested, binary, profile_name)
+
+
+def source_release_record(source: 'LinkSource', *, profile_name: str) -> ProfileReleaseRecord:
+    """Return the Claude Code release a profile that links its content from source runs: the source's own.
+
+    Args:
+        source: The source profile, with its manifest.
+        profile_name: The name of the profile that links from it.
+
+    Returns:
+        The release the source's manifest records.
+
+    Raises:
+        ProfileReleaseError: The source's manifest records no release, or
+            records it in a shape this setup cannot read.
+    """
+    runs = f'Profile "{profile_name}" runs the Claude Code release of profile "{source.name}"'
+    remedy = f're-run the source first: --profile {source.name}'
+    try:
+        record = profile_release_record(source.manifest)
+    except ValueError as exc:
+        raise ProfileReleaseError(
+            f'{runs}, whose manifest records it in a form this setup cannot read ({exc}); {remedy}',
+        ) from exc
+    if record is None:
+        raise ProfileReleaseError(f'{runs}, whose manifest records no Claude Code release of its own; {remedy}')
+    return record
+
+
+def source_release_line(source_name: str, record: ProfileReleaseRecord | None, default_path: Path) -> str:
+    """Render the installation summary row of a profile that runs its source's release.
+
+    Args:
+        source_name: The source profile.
+        record: The release the source's manifest records, or None while the
+            refresh of the source this run starts is still to come.
+        default_path: The source's release file, named while its record is
+            still to come.
+
+    Returns:
+        The row, without its bullet.
+    """
+    if record is None:
+        return (
+            f'Claude Code: the release of profile "{source_name}" once its refresh has run '
+            f'(claude-code-binary: profile) -> {default_path}'
+        )
+    return (
+        f'Claude Code: {record.version}, the release of profile "{source_name}" (claude-code-binary: profile) '
+        f'-> {record.path}'
+    )
+
+
+def profile_release_status(record: ProfileReleaseRecord, *, profile_name: str, skipped: bool) -> str:
+    """Render what Step 1 did for a profile that runs a release of its own, for the completion summary.
+
+    Args:
+        record: The release the profile runs after Step 1.
+        profile_name: The profile's name.
+        skipped: Whether --skip-install kept the installer from running.
+
+    Returns:
+        The status after ``Claude Code installation: ``.
+    """
+    if record.owner != profile_name:
+        return f'Not needed (this profile runs Claude Code {record.version} of profile "{record.owner}": {record.path})'
+    if skipped:
+        return f'Skipped (this profile runs Claude Code {record.version}: {record.path})'
+    return f'Completed (Claude Code {record.version} for this profile only: {record.path})'
+
+
+def run_profile_release_step(
+    *,
+    profile_name: str,
+    requested: str,
+    binary: Path,
+    plan: ProfileReleasePlan | None,
+    source: 'LinkSource | None',
+    install_remedy: str,
+    skip_install_variable: str | None,
+) -> tuple[ProfileReleaseRecord, str | None]:
+    """Run Step 1 of a profile that runs a Claude Code release of its own.
+
+    A profile that links its content runs its source's release: the step
+    reads the source's manifest as it is now, after any refresh of the
+    source this run started, and checks that the file it records is there.
+    A profile that owns its release checks its file under --skip-install
+    and installs the planned release otherwise (install_profile_release()).
+
+    Args:
+        profile_name: The profile's name.
+        requested: What claude-code-version asks for: an exact release or
+            ``latest``.
+        binary: The profile's own release file (profile_release_binary()).
+        plan: The release a profile that owns its release is to hold, or
+            None under --skip-install and for a profile that links content.
+        source: The source of a profile that links its content, or None for
+            a profile that owns its release.
+        install_remedy: The run that installs the release a --skip-install
+            run of a profile that owns its release finds missing
+            (release_install_remedy()).
+        skip_install_variable: The environment variable that turns
+            --skip-install on for every run while it is set
+            (skip_install_variable_in_effect()), or None; a profile that
+            links its content names its clearing beside the source's run
+            when the source's file is missing.
+
+    Returns:
+        The record of the release the profile runs, and the failure the run
+        goes on past (None when there is none).
+
+    Raises:
+        ProfileReleaseError: The profile has no release to run.
+    """
+    if source is not None:
+        print(f'{Colors.CYAN}Step 1: Checking the Claude Code release of profile "{source.name}"...{Colors.NC}')
+        try:
+            manifest = read_profile_manifest(source.directory / MANIFEST_FILENAME)
+        except ValueError as exc:
+            raise ProfileReleaseError(
+                f'The manifest of profile "{source.name}" cannot be read ({exc}); re-run the source first: '
+                f'--profile {source.name}',
+            ) from exc
+        recorded = source_release_record(LinkSource(source.name, source.directory, manifest), profile_name=profile_name)
+        record = release_record_of(
+            recorded.version, recorded.requested, recorded.path, recorded.owner,
+            skip_install_variable=skip_install_variable,
+        )
+    elif plan is None:
+        print(f'{Colors.CYAN}Step 1: Skipping Claude Code installation (skip-install mode){Colors.NC}')
+        record = check_profile_release(
+            binary, profile_name=profile_name, requested=requested, install_remedy=install_remedy,
+        )
+    else:
+        print(f'{Colors.CYAN}Step 1: Installing the Claude Code release of this profile...{Colors.NC}')
+        return install_profile_release(plan, profile_name=profile_name, requested=requested)
+    info(f'Profile "{profile_name}" runs Claude Code {record.version} from {record.path}')
+    return record, None
+
+
+class ClaudeExecutable(NamedTuple):
+    """The Claude Code a setup run starts for its own claude commands.
+
+    Attributes:
+        path: The executable.
+        extra_env: The variables every claude command of the run receives on
+            top of the run's environment: the update controls for a profile
+            that runs a Claude Code release of its own or its source's (any
+            run with a release record), none for the machine's binary.
+    """
+
+    path: str
+    extra_env: Mapping[str, str]
+
+    def variables(self, config_dir: Path | None) -> dict[str, str]:
+        """Return the variables a claude command adds to the run's environment.
+
+        Args:
+            config_dir: The profile directory the command works on, set as
+                CLAUDE_CONFIG_DIR, or None for the base profile, whose
+                commands keep the run's own value.
+
+        Returns:
+            extra_env, with CLAUDE_CONFIG_DIR for a profile directory.
+        """
+        variables = dict(self.extra_env)
+        if config_dir is not None:
+            variables['CLAUDE_CONFIG_DIR'] = str(config_dir)
+        return variables
+
+    def environment(self, config_dir: Path | None) -> dict[str, str]:
+        """Return the whole environment a claude command starts with.
+
+        Args:
+            config_dir: As for variables().
+
+        Returns:
+            The run's environment as it is now, with variables() on top.
+        """
+        return {**os.environ, **self.variables(config_dir)}
+
+
+def setup_claude_executable(release: ProfileReleaseRecord | None) -> ClaudeExecutable | None:
+    """Resolve the Claude Code the setup run's own claude commands start.
+
+    A profile that runs its own release starts that file -- its source's for
+    a profile that links its content -- with the update controls its
+    launcher exports, so no setup-time command updates the release or
+    installs the IDE extension, whichever binary ~/.local/bin holds. Any
+    other run starts the machine's binary the lookup finds, as it is.
+
+    Args:
+        release: The release the profile runs (Step 1's record), or None for
+            a profile that runs the machine's binary.
+
+    Returns:
+        The executable, or None when no machine binary is found.
+    """
+    if release is not None:
+        return ClaudeExecutable(str(release.path), dict(PROFILE_RELEASE_CONTROLS))
+    found = find_command('claude')
+    return ClaudeExecutable(found, {}) if found else None
+
+
+def dependency_environment(release: ProfileReleaseRecord) -> dict[str, str]:
+    """Return the environment one Step 6 dependency command of a profile with its own release starts with.
+
+    Composed when the command starts, from the run's environment as it is
+    then -- after the registry refresh of PATH that runs between the
+    platform and the common dependencies on Windows -- with the release's
+    directory first on PATH and the update controls set, as the profile's
+    launcher sets them for its sessions: a dependency command that runs
+    claude runs the profile's release and never updates it.
+
+    Args:
+        release: The release the profile runs.
+
+    Returns:
+        The environment.
+    """
+    environment = dict(os.environ)
+    directory = str(release.path.parent)
+    inherited = environment.get('PATH')
+    environment['PATH'] = os.pathsep.join([directory, inherited]) if inherited else directory
+    environment.update(PROFILE_RELEASE_CONTROLS)
+    return environment
+
+
+def machine_dependency_environment() -> dict[str, str]:
+    """Return the environment one Step 6 dependency command of a profile that runs the machine's binary starts with.
+
+    Composed when the command starts, from the run's environment as it is
+    then, the way the launcher of such a profile starts a session
+    (_machine_claude_binary_block()): PATH without every directory whose
+    claude a profile's manifest records as its own release
+    (_machine_claude_search_path()), without the list of such directories
+    (PROFILE_RELEASE_DIRS_VARIABLE), and with each update control given the
+    value the outermost launcher of a profile with its own release recorded
+    for its caller (CALLER_CONTROL_PREFIX), the record dropped; a control
+    without a record stays as it is. A setup run started from a session of
+    a profile with its own release therefore runs a dependency command that
+    runs claude with the machine's binary and the terminal's controls, as a
+    session of this profile does.
+
+    Returns:
+        The environment.
+    """
+    environment = dict(os.environ)
+    search_path = _machine_claude_search_path()
+    if search_path is not None:
+        environment['PATH'] = search_path
+    environment.pop(PROFILE_RELEASE_DIRS_VARIABLE, None)
+    for name, _ in PROFILE_RELEASE_CONTROLS:
+        recorded = environment.pop(CALLER_CONTROL_PREFIX + name, None)
+        if recorded == '-':
+            environment.pop(name, None)
+        elif recorded is not None and recorded.startswith('+'):
+            environment[name] = recorded[1:]
+    return environment
 
 
 class FileValidator:
@@ -10017,18 +11750,22 @@ def collect_machine_wide_writes(
     mcp_servers: list[dict[str, Any]],
     files_to_download: list[dict[str, Any]],
     has_dependency_commands: bool,
+    machine_binary_users: str,
     pin_effect: str | None = None,
     scheduled_update: 'ScheduledUpdatePlan | None' = None,
     node_upgrade: 'NodeUpgradePlan | None' = None,
     leftover_destinations: Sequence[str] = (),
     leftover_mcp_servers: Sequence[str] = (),
+    installer_preparation: bool = False,
 ) -> list[str]:
     """Name every write of an isolated run that reaches beyond its profile.
 
     An isolated run keeps its files inside its profile directory, so the
-    writes that leave it are the ones every profile on the machine shares:
-    the one Claude Code binary and the installMethod the installer records
-    in the base ~/.claude.json, a version pin holding that binary, the IDE
+    writes that leave it are the ones other profiles on the machine share:
+    the machine's Claude Code binary, which every profile that runs
+    neither a release of its own nor its source's uses, and the
+    installMethod the installer records in the base ~/.claude.json, a
+    version pin holding that binary, the IDE
     extension Step 2 installs at that pin into every detected VS Code
     family IDE, the Node.js installation or upgrade of Step 5, the
     machine-wide environment controls, the command wrappers in
@@ -10039,7 +11776,10 @@ def collect_machine_wide_writes(
     Args:
         profile_dir: The isolated profile directory.
         command_names: Every command name the run registers.
-        skip_install: Whether Step 1 (and with it Step 2) is skipped.
+        skip_install: Whether Step 1 leaves the machine's Claude Code binary
+            as it is: --skip-install, a run that leaves the install to its
+            source, or a profile that runs a release of its own (Step 2
+            installs no IDE extension then).
         install_version: The Claude Code version Step 1 installs or keeps.
         keep_installed: Whether Step 1 keeps the installed version.
         pinned_version: The version this run pins, or None.
@@ -10053,6 +11793,9 @@ def collect_machine_wide_writes(
         files_to_download: The resolved files-to-download list.
         has_dependency_commands: Whether any dependency command runs on
             this platform.
+        machine_binary_users: The profiles the machine's binary serves,
+            this run's included (format_machine_binary_users()), named by
+            the binary row.
         pin_effect: The pin_effect_line() of this run's pin, naming the
             other installed profiles, or None to describe the pin alone.
         scheduled_update: The run's decision about the profile's daily
@@ -10064,17 +11807,30 @@ def collect_machine_wide_writes(
             Step 23 removes as leftovers of earlier runs (--remove-leftovers).
         leftover_mcp_servers: The project-scope MCP servers Step 23 removes
             as leftovers from the working directory's .mcp.json.
+        installer_preparation: Whether Step 1 runs the installer for a
+            profile's own release, which prepares the machine (Git for
+            Windows, the PowerShell execution policy and the user PATH on
+            Windows, the shell profile elsewhere) and leaves the machine's
+            binary as it is.
 
     Returns:
         One line per machine-wide write, in execution order.
     """
     writes: list[str] = []
+    if installer_preparation:
+        local_bin = get_real_user_home() / '.local' / 'bin'
+        prepared = (
+            f'Git for Windows, the PowerShell execution policy and {local_bin} on the user PATH'
+            if sys.platform == 'win32' else f'{local_bin} on PATH in the shell profile'
+        )
+        writes.append(f"Claude Code installer: {prepared} (the machine's Claude Code binary is left unchanged)")
     if not skip_install:
         version = install_version or 'latest'
+        served = f'(machine binary; used by {machine_binary_users})'
         if keep_installed:
-            writes.append(f'Claude Code binary: keep the installed version {version} (used by every profile)')
+            writes.append(f'Claude Code binary: keep the installed version {version} {served}')
         else:
-            writes.append(f'Claude Code binary: install or upgrade to {version} (used by every profile)')
+            writes.append(f'Claude Code binary: install or upgrade to {version} {served}')
         writes.append(
             f'{get_real_user_home() / ".claude.json"}: {INSTALL_METHOD_KEY}, recorded by the '
             'Claude Code installer when it installs, upgrades or migrates the binary',
@@ -10421,18 +12177,29 @@ def display_installation_summary(
     # Claude Code installation
     _print()
     source_work = plan.source_work
-    if plan.skip_install:
+    if plan.source_release_line is not None:
+        _print(f'  * {plan.source_release_line}')
+    elif plan.skip_install:
         _print('  * Claude Code: skip (--skip-install)')
     elif source_work is not None:
         _print(f'  * Claude Code: skip (left to source profile "{source_work.source}")')
+    elif plan.profile_release is not None:
+        _print(f'  * {plan.profile_release.summary_line()}')
+        if plan.profile_release.warning is not None:
+            _print(f'    {Colors.YELLOW}Warning: {plan.profile_release.warning}{Colors.NC}')
     elif plan.keep_installed_claude:
         _print(f'  * Claude Code: keep the installed version {plan.claude_code_version} ({plan.claude_install_reason})')
     else:
         version_str = plan.claude_code_version or 'latest'
         reason_str = f' ({plan.claude_install_reason})' if plan.claude_install_reason else ''
         _print(f'  * Claude Code: install (version: {version_str}){reason_str}')
-    if not plan.skip_install and source_work is None and plan.claude_install_warning:
+    if not plan.skip_install and source_work is None and plan.profile_release is None and plan.claude_install_warning:
         _print(f'    {Colors.YELLOW}Warning: {plan.claude_install_warning}{Colors.NC}')
+    if plan.runs_own_release:
+        _print('  * Machine Claude Code binary: left unchanged')
+        plugin_note = profile_release_plugin_note(plan.user_settings, plan.os_env_variables)
+        if plugin_note is not None:
+            _print(f'  * {plugin_note}')
     # An isolated run lists its pin among the machine-wide writes below
     if plan.pin_effect and not plan.command_names:
         _print(f'  * {plan.pin_effect}')
@@ -10562,16 +12329,17 @@ def display_installation_summary(
                 _print(f'    $ {cmd}{marker}')
 
     # The machine-wide work a run that links content leaves to its source:
-    # the source's run installs the binary, the IDE extension, Node.js and
-    # the tools once for the machine, so this run names each item and the
-    # flag that makes it do the work itself
-    if source_work is not None:
+    # the source's run installs the machine's binary, the IDE extension,
+    # Node.js and the tools once for the machine, so this run names each
+    # item it leaves and the flag that makes it do the work itself
+    source_rows = source_work_rows(source_work) if source_work is not None else []
+    if source_work is not None and source_rows:
         _print()
         _print(
             f'{Colors.CYAN}{Colors.BOLD}Left to source profile "{source_work.source}" (its run does this work for '
             f'the machine; {RUN_ALL_COMMANDS_FLAG} repeats it in this profile):{Colors.NC}',
         )
-        for row in source_work_rows(source_work):
+        for row in source_rows:
             _print(f'  {Colors.CYAN}[from source {source_work.source}]{Colors.NC} {row}')
 
     # Base config-home paths an isolated run moved into its profile (green)
@@ -10606,7 +12374,7 @@ def display_installation_summary(
     # leaves the profile directory is named before consent
     if plan.machine_wide_writes:
         _print()
-        _print(f'{Colors.YELLOW}{Colors.BOLD}Machine-wide writes (shared by every profile on this machine):{Colors.NC}')
+        _print(f"{Colors.YELLOW}{Colors.BOLD}Machine-wide writes (outside this profile's directory):{Colors.NC}")
         for item in plan.machine_wide_writes:
             _print(f'  {Colors.YELLOW}[machine-wide]{Colors.NC} {item}')
 
@@ -10647,6 +12415,7 @@ def display_installation_summary(
     # Attention section (red)
     has_attention = (
         plan.sensitive_paths or plan.unknown_keys or plan.account_key_warnings or plan.destination_warnings
+        or plan.shared_history_warnings
     )
     if has_attention:
         _print()
@@ -10655,6 +12424,8 @@ def display_installation_summary(
             _print(f'  {Colors.RED}[!] {account_warning}{Colors.NC}')
         for destination_warning in plan.destination_warnings:
             _print(f'  {Colors.RED}[!] {destination_warning}{Colors.NC}')
+        for history_warning in plan.shared_history_warnings:
+            _print(f'  {Colors.RED}[!] {history_warning}{Colors.NC}')
         for path in plan.sensitive_paths:
             _print(f'  {Colors.RED}[!] Sensitive path: {path}{Colors.NC}')
         for key in plan.unknown_keys:
@@ -11591,7 +13362,8 @@ def partition_os_env_variables(
     A base run writes every entry to the OS environment, so everything is
     OS-level and nothing goes to a loader. An isolated run writes only the
     MACHINE_WIDE_ENV_CONTROLS entries to the OS environment -- they hold the
-    one Claude Code binary every profile uses -- and every other entry to its
+    machine's Claude Code binary, which every profile that runs neither a
+    release of its own nor its source's runs -- and every other entry to its
     own env loader files, so a profile's variables reach that profile's
     sessions and nothing else on the machine. A machine-wide control never
     enters a loader file: an unset line there would strip the control from
@@ -13330,6 +15102,7 @@ def install_dependencies(
     dependencies: dict[str, list[str]] | None,
     *,
     observer: 'DependencyEntryObserver | None' = None,
+    environment: Callable[[], Mapping[str, str]] | None = None,
 ) -> list[str]:
     """Install dependencies from configuration.
 
@@ -13337,6 +15110,9 @@ def install_dependencies(
         dependencies: The dependencies section, keyed by platform and common.
         observer: Watches the profile's content directories around each
             command, or None to run the commands unwatched.
+        environment: Composes the environment of one command when it
+            starts, the sudo retry of a global npm install included, or None
+            for commands that inherit the run's environment.
 
     Returns:
         List of dependency commands that failed to install.
@@ -13387,24 +15163,27 @@ def install_dependencies(
         """Execute a single dependency command. Returns True on success."""
         info(f'Running: {dep}')
         parts = dep.split()
+        env = environment() if environment is not None else None
 
         if system == 'Windows':
             if parts[0] in ['winget', 'npm', 'pip', 'pipx']:
-                result = run_command(parts, capture_output=False)
+                result = run_command(parts, capture_output=False, env=env)
             elif parts[0] == 'uv' and len(parts) >= 3 and parts[1] == 'tool' and parts[2] == 'install':
                 parts_with_force = parts[:3] + ['--force'] + parts[3:]
-                result = run_command(parts_with_force, capture_output=False)
+                result = run_command(parts_with_force, capture_output=False, env=env)
             else:
                 # Windows dependencies are PowerShell commands (user-provided in YAML)
                 # Expand tildes before execution (PowerShell doesn't expand ~ natively)
                 expanded_dep = expand_tildes_in_command(dep)
-                result = run_command(['powershell', '-NoProfile', '-Command', expanded_dep], capture_output=False)
+                result = run_command(
+                    ['powershell', '-NoProfile', '-Command', expanded_dep], capture_output=False, env=env,
+                )
         else:
             if parts[0] == 'uv' and len(parts) >= 3 and parts[1] == 'tool' and parts[2] == 'install':
                 dep_with_force = dep.replace('uv tool install', 'uv tool install --force')
                 # Apply tilde expansion consistently (same as other commands)
                 expanded_dep = expand_tildes_in_command(dep_with_force)
-                result = run_command(['bash', '-c', expanded_dep], capture_output=False)
+                result = run_command(['bash', '-c', expanded_dep], capture_output=False, env=env)
             else:
                 expanded_dep = expand_tildes_in_command(dep)
                 # Sudo escalation is limited to plain global npm installs into a
@@ -13423,13 +15202,14 @@ def install_dependencies(
                 sudo_eligible = sudo_argv is not None and needs_sudo_for_npm()
                 if sudo_eligible:
                     info('The npm global prefix is not writable by the current user; sudo may be requested')
-                result = run_command(['bash', '-c', expanded_dep], capture_output=False)
+                result = run_command(['bash', '-c', expanded_dep], capture_output=False, env=env)
                 if result.returncode != 0 and sudo_eligible and sudo_argv is not None:
                     warning(f'Retrying with sudo: {expanded_dep}')
                     sudo_result = _run_with_sudo_fallback(
                         sudo_argv,
                         capture_output=False,
                         timeout=600,
+                        env=env,
                     )
                     if sudo_result is not None:
                         result = sudo_result
@@ -14462,115 +16242,143 @@ def process_skills(
     return all(results)
 
 
-# Every exception raised inside install_claude() is caught by its own
-# catch-all handler and reported as a False return, so the docstring carries
-# no Raises section; DOC501 cannot see the catch-all.
-def install_claude(version: str | None = None, *, keep_installed: bool = False) -> bool:
-    """Install Claude Code if needed.
+def installer_command() -> list[str] | None:
+    """Return the command that runs the installer shipped beside this file.
+
+    The PyPI wheel ships install_claude.py beside this file, and every
+    bootstrap wrapper stages the two scripts together. The installer runs
+    under the interpreter already running the setup, on every platform,
+    because it needs only the standard library. It is never launched through
+    ``uv run``: under uvx it lives inside uv's cache, and uv refuses to run a
+    script whose directory is inside the cache.
+
+    Returns:
+        ``[sys.executable, <install_claude.py>]``, or None when no installer
+        sits beside this file.
+    """
+    local_installer = Path(__file__).resolve().parent / 'install_claude.py'
+    return [sys.executable, str(local_installer)] if local_installer.is_file() else None
+
+
+# The variables the installer reads: the directory target mode installs one
+# release into, the release, and how the machine's binary is installed
+INSTALL_DIR_VARIABLE = 'CLAUDE_CODE_TOOLBOX_INSTALL_DIR'
+INSTALL_VERSION_VARIABLE = 'CLAUDE_CODE_TOOLBOX_VERSION'
+INSTALL_METHOD_VARIABLE = 'CLAUDE_CODE_TOOLBOX_INSTALL_METHOD'
+
+
+def installer_environment(version: str | None, *, install_dir: Path | None = None) -> dict[str, str]:
+    """Compose the environment of the installer Step 1 starts.
+
+    The installer reads its request from the environment. A profile's own
+    release names the directory and the release, and leaves the install
+    method out, because that method decides how the machine's binary is
+    installed and target mode refuses npm. A run of the machine's binary
+    leaves the directory out, so a value left in the shell never redirects
+    the machine install, names its version when it has one, and otherwise
+    passes an inherited version on. The setup process's own environment
+    stays as it is.
+
+    Args:
+        version: The release to install, or None for the release the
+            installer decides on.
+        install_dir: The directory of a profile's own release, or None for
+            the machine's binary.
+
+    Returns:
+        The environment for the installer process.
+    """
+    env = dict(os.environ)
+    if install_dir is None:
+        env.pop(INSTALL_DIR_VARIABLE, None)
+    else:
+        env[INSTALL_DIR_VARIABLE] = str(install_dir)
+        env.pop(INSTALL_METHOD_VARIABLE, None)
+    if version:
+        env[INSTALL_VERSION_VARIABLE] = version
+    return env
+
+
+def _run_installer(env: dict[str, str]) -> int:
+    """Run the installer beside this file, or else the platform's bootstrap script, with env.
+
+    Args:
+        env: The installer's environment (installer_environment()).
+
+    Returns:
+        The installer's exit code.
+    """
+    local_installer = installer_command()
+    if local_installer is not None:
+        info('Using local installer script')
+        return run_command(local_installer, capture_output=False, env=env).returncode
+    system = platform.system()
+    if system == 'Windows':
+        installer_url = 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1'
+        with tempfile.NamedTemporaryFile(suffix='.ps1', delete=False, mode='w') as tmp:
+            tmp.write(CertificateFallbackOpener().open(installer_url).read().decode('utf-8'))
+            temp_installer = tmp.name
+        try:
+            return run_command(
+                ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', temp_installer],
+                capture_output=False,
+                env=env,
+            ).returncode
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_installer)
+    platform_dir, script = ('macos', 'install-claude-macos.sh') if system == 'Darwin' else ('linux', 'install-claude-linux.sh')
+    installer_url = f'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/{platform_dir}/{script}'
+    return run_command(['bash', '-c', f'curl -fsSL {installer_url} | bash'], capture_output=False, env=env).returncode
+
+
+def install_claude(version: str | None = None, *, keep_installed: bool = False, install_dir: Path | None = None) -> bool:
+    """Run the Claude Code installer: for the machine's binary, or for one profile's own release.
 
     When install_claude.py sits beside this file (the PyPI wheel ships both
     scripts and every bootstrap wrapper stages them together), it runs under
     the interpreter already executing this setup, on every platform: the
     installer needs only the standard library. Without a sibling copy, the
-    platform bootstrap script is downloaded and executed.
+    platform bootstrap script is downloaded and executed. Either way the
+    installer gets the environment installer_environment() composes, and
+    this process's own environment stays as it was.
 
     Args:
         version: Specific Claude Code version to install (e.g., "1.0.128").
-                If None, installs the latest version.
+                If None, the installer installs the release an inherited
+                CLAUDE_CODE_TOOLBOX_VERSION names, else the latest one.
         keep_installed: Whether version is the version already installed,
                 so the installer runs to keep it rather than to change it.
+        install_dir: The directory a profile's own release is installed
+                into (the installer's target mode, which needs version),
+                or None for the machine's binary.
 
     Returns:
         True if installation succeeded, False otherwise.
-    """  # noqa: DOC501
-    if version:
-        if keep_installed:
-            info(f'Running the installer to keep Claude Code version {version}...')
-        else:
-            info(f'Installing Claude Code version {version}...')
-        # Set environment variable for the installer scripts to use
-        os.environ['CLAUDE_CODE_TOOLBOX_VERSION'] = version
+    """
+    if install_dir is not None:
+        info(f'Installing Claude Code {version} into {install_dir}...')
+    elif version and keep_installed:
+        info(f'Running the installer to keep Claude Code version {version}...')
+    elif version:
+        info(f'Installing Claude Code version {version}...')
     else:
         info('Installing Claude Code (latest version)...')
 
-    system = platform.system()
-    temp_installer: str | None = None
-
     try:
-        # The sibling installer runs under this process's own interpreter.
-        # It is never launched through `uv run`: under uvx the sibling lives
-        # inside uv's cache, and uv refuses to run a script whose directory
-        # is inside the cache.
-        local_installer = Path(__file__).resolve().parent / 'install_claude.py'
-        if local_installer.is_file():
-            info('Using local installer script')
-            result = run_command([sys.executable, str(local_installer)], capture_output=False)
-            if result.returncode == 0:
-                success('Claude Code installation complete')
-                return True
-            raise Exception(f'Installation failed with exit code: {result.returncode}')
-
-        # Download the appropriate installer script
-        if system == 'Windows':
-            installer_url = 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1'
-            with tempfile.NamedTemporaryFile(suffix='.ps1', delete=False, mode='w') as tmp:
-                content = CertificateFallbackOpener().open(installer_url).read().decode('utf-8')
-                tmp.write(content)
-                temp_installer = tmp.name
-
-            # Run PowerShell installer
-            result = run_command(
-                [
-                    'powershell',
-                    '-NoProfile',
-                    '-ExecutionPolicy',
-                    'Bypass',
-                    '-File',
-                    temp_installer,
-                ],
-                capture_output=False,
-            )
-
-        elif system == 'Darwin':  # macOS
-            installer_url = (
-                'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/macos/install-claude-macos.sh'
-            )
-            result = run_command(
-                [
-                    'bash',
-                    '-c',
-                    f'curl -fsSL {installer_url} | bash',
-                ],
-                capture_output=False,
-            )
-
-        else:  # Linux
-            installer_url = (
-                'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh'
-            )
-            result = run_command(
-                [
-                    'bash',
-                    '-c',
-                    f'curl -fsSL {installer_url} | bash',
-                ],
-                capture_output=False,
-            )
-
-        # Clean up temp file on Windows
-        if system == 'Windows' and temp_installer:
-            with contextlib.suppress(Exception):
-                os.unlink(temp_installer)
-
-        if result.returncode == 0:
-            success('Claude Code installation complete')
-            return True
-        raise Exception(f'Installation failed with exit code: {result.returncode}')
-
-    except Exception as e:
+        returncode = _run_installer(installer_environment(version, install_dir=install_dir))
+    except (OSError, http.client.HTTPException, ValueError) as e:
         error(f'Failed to install Claude Code: {e}')
-        info('You can retry manually or use --skip-install if Claude Code is already installed')
+        if install_dir is None:
+            info('You can retry manually or use --skip-install if Claude Code is already installed')
         return False
+    if returncode != 0:
+        error(f'Failed to install Claude Code: the installer exited with code {returncode}')
+        if install_dir is None:
+            info('You can retry manually or use --skip-install if Claude Code is already installed')
+        return False
+    success('Claude Code installation complete')
+    return True
 
 
 def verify_nodejs_available() -> str | None:
@@ -15169,7 +16977,7 @@ def _plan_mcp_server_action(
 
 
 def _remove_mcp_server_from_cli_scopes(
-    claude_cmd: str | Path,
+    claude: ClaudeExecutable,
     name: str,
     scopes: list[str],
     nodejs_dir: str | None,
@@ -15183,7 +16991,7 @@ def _remove_mcp_server_from_cli_scopes(
     for a scope that lacks the server, which is expected, not an error.
 
     Args:
-        claude_cmd: Resolved Claude CLI command.
+        claude: The Claude Code the run starts (setup_claude_executable()).
         name: MCP server name.
         scopes: CLI scopes to remove from (subset of MCP_CLI_SCOPES).
         nodejs_dir: Verified Node.js directory path, or None if not verified.
@@ -15198,11 +17006,9 @@ def _remove_mcp_server_from_cli_scopes(
         # Windows: Use bash execution for consistency with the add operation
         # (same PATH, shell, and MSYS settings), preventing "not found"
         # errors due to asymmetric execution
-        env = _prepare_windows_bash_env(claude_cmd, nodejs_dir)
+        env = _prepare_windows_bash_env(claude.path, nodejs_dir)
 
-        remove_extra_env: dict[str, str] = {'PATH': env.unix_explicit_path}
-        if artifact_base_dir is not None:
-            remove_extra_env['CLAUDE_CONFIG_DIR'] = str(artifact_base_dir)
+        remove_extra_env = {**claude.variables(artifact_base_dir), 'PATH': env.unix_explicit_path}
 
         for remove_scope in scopes:
             bash_cmd = (
@@ -15214,13 +17020,9 @@ def _remove_mcp_server_from_cli_scopes(
             )
     else:
         # Unix: Direct subprocess execution
-        remove_env: dict[str, str] | None = None
-        if artifact_base_dir is not None:
-            remove_env = {**os.environ, 'CLAUDE_CONFIG_DIR': str(artifact_base_dir)}
-
         for remove_scope in scopes:
-            remove_cmd = [str(claude_cmd), 'mcp', 'remove', '--scope', remove_scope, name]
-            run_command(remove_cmd, capture_output=True, env=remove_env)
+            remove_cmd = [claude.path, 'mcp', 'remove', '--scope', remove_scope, name]
+            run_command(remove_cmd, capture_output=True, env=claude.environment(artifact_base_dir))
 
 
 def configure_mcp_server(
@@ -15228,6 +17030,8 @@ def configure_mcp_server(
     nodejs_dir: str | None = None,
     artifact_base_dir: Path | None = None,
     remove_scopes: list[str] | None = None,
+    *,
+    claude: ClaudeExecutable | None,
 ) -> bool:
     """Configure a single MCP server.
 
@@ -15238,6 +17042,8 @@ def configure_mcp_server(
         remove_scopes: CLI scopes to remove the name from before adding.
             None removes from every CLI scope; an empty list skips removal
             entirely (the caller has verified no scope holds the name).
+        claude: The Claude Code the run starts (setup_claude_executable()),
+            or None when no machine binary was found.
 
     Returns:
         True when the server ends up configured (or removal-only for
@@ -15256,12 +17062,8 @@ def configure_mcp_server(
 
     info(f'Configuring MCP server: {name}')
     system = platform.system()
-    claude_cmd = None
 
-    # Use robust command discovery with built-in retry and fallback paths
-    claude_cmd = find_command('claude')
-
-    if not claude_cmd:
+    if claude is None:
         error('Claude command not accessible after installation!')
         error('This may indicate a PATH synchronization issue between installation and configuration steps.')
         error('Try running the command again or opening a new terminal session.')
@@ -15276,7 +17078,7 @@ def configure_mcp_server(
         # None (direct calls) removes from every CLI scope
         scopes_to_remove = list(MCP_CLI_SCOPES) if remove_scopes is None else list(remove_scopes)
         _remove_mcp_server_from_cli_scopes(
-            claude_cmd, str(name), scopes_to_remove, nodejs_dir, artifact_base_dir,
+            claude, str(name), scopes_to_remove, nodejs_dir, artifact_base_dir,
         )
 
         # Profile-scoped servers are configured via create_mcp_config_file(), not claude mcp add
@@ -15284,8 +17086,10 @@ def configure_mcp_server(
             info(f'MCP server {name} has scope: profile (will be configured via --strict-mcp-config)')
             return True
 
+        claude_cmd = claude.path
+
         # Build the base command
-        base_cmd = [str(claude_cmd), 'mcp', 'add']
+        base_cmd = [claude_cmd, 'mcp', 'add']
 
         if scope:
             base_cmd.extend(['--scope', scope])
@@ -15326,9 +17130,7 @@ def configure_mcp_server(
 
                 bash_cmd_preview = bash_cmd[:300] + '...' if len(bash_cmd) > 300 else bash_cmd
                 debug_log(f'First attempt bash_cmd: {bash_cmd_preview}')
-                http_win_extra_env: dict[str, str] = {'PATH': env.unix_explicit_path}
-                if artifact_base_dir is not None:
-                    http_win_extra_env['CLAUDE_CONFIG_DIR'] = str(artifact_base_dir)
+                http_win_extra_env = {**claude.variables(artifact_base_dir), 'PATH': env.unix_explicit_path}
                 result = run_bash_command(
                     bash_cmd, capture_output=True, login_shell=True,
                     extra_env=http_win_extra_env,
@@ -15351,9 +17153,7 @@ def configure_mcp_server(
                 current_path = os.environ.get('PATH', '')
                 parent_str = str(parent_dir)
                 extra_path = f'{parent_str}:{current_path}' if parent_str not in current_path else current_path
-                http_unix_extra_env: dict[str, str] = {'PATH': extra_path}
-                if artifact_base_dir is not None:
-                    http_unix_extra_env['CLAUDE_CONFIG_DIR'] = str(artifact_base_dir)
+                http_unix_extra_env = {**claude.variables(artifact_base_dir), 'PATH': extra_path}
                 result = run_bash_command(
                     bash_cmd, capture_output=True, login_shell=True,
                     extra_env=http_unix_extra_env,
@@ -15423,9 +17223,7 @@ def configure_mcp_server(
                 debug_log(f'STDIO bash_cmd: {bash_cmd_preview}')
 
                 info(f'Configuring stdio MCP server {name}...')
-                stdio_win_extra_env: dict[str, str] = {'PATH': env.unix_explicit_path}
-                if artifact_base_dir is not None:
-                    stdio_win_extra_env['CLAUDE_CONFIG_DIR'] = str(artifact_base_dir)
+                stdio_win_extra_env = {**claude.variables(artifact_base_dir), 'PATH': env.unix_explicit_path}
                 result = run_bash_command(
                     bash_cmd, capture_output=True, login_shell=True,
                     extra_env=stdio_win_extra_env,
@@ -15438,10 +17236,7 @@ def configure_mcp_server(
                 # into base_cmd via build_platform_aware_command)
                 info(f'Configuring stdio MCP server {name}...')
 
-                stdio_unix_env: dict[str, str] | None = None
-                if artifact_base_dir is not None:
-                    stdio_unix_env = {**os.environ, 'CLAUDE_CONFIG_DIR': str(artifact_base_dir)}
-                result = run_command(base_cmd, capture_output=True, env=stdio_unix_env)
+                result = run_command(base_cmd, capture_output=True, env=claude.environment(artifact_base_dir))
         else:
             error(f'MCP server {name} missing url or command')
             return False
@@ -15507,6 +17302,8 @@ def configure_all_mcp_servers(
     nodejs_dir: str | None = None,
     artifact_base_dir: Path | None = None,
     command_names: list[str] | None = None,
+    *,
+    claude: ClaudeExecutable | None,
 ) -> tuple[bool, list[dict[str, Any]], dict[str, int]]:
     """Configure all MCP servers from configuration.
 
@@ -15531,6 +17328,9 @@ def configure_all_mcp_servers(
             environment.
         command_names: Command names the isolated environment registers, or
             None for a non-isolated run. Drives the strict-mode warning.
+        claude: The Claude Code every claude mcp command starts
+            (setup_claude_executable()), or None when no machine binary was
+            found.
 
     Returns:
         Tuple of (success: bool, profile_servers: list, stats: dict)
@@ -15604,10 +17404,9 @@ def configure_all_mcp_servers(
                 server_copy['scope'] = 'profile'
                 plan = _plan_mcp_server_action(server_copy, 'profile', artifact_base_dir)
                 if plan.remove_scopes:
-                    claude_cmd = find_command('claude')
-                    if claude_cmd:
+                    if claude is not None:
                         _remove_mcp_server_from_cli_scopes(
-                            claude_cmd, server_name, plan.remove_scopes,
+                            claude, server_name, plan.remove_scopes,
                             nodejs_dir, artifact_base_dir,
                         )
                     else:
@@ -15631,10 +17430,9 @@ def configure_all_mcp_servers(
                     # duplicate the target-scope entry; remove only those,
                     # leaving the matching entry and its stored OAuth tokens
                     # untouched
-                    claude_cmd = find_command('claude')
-                    if claude_cmd:
+                    if claude is not None:
                         _remove_mcp_server_from_cli_scopes(
-                            claude_cmd, server_name, plan.remove_scopes,
+                            claude, server_name, plan.remove_scopes,
                             nodejs_dir, artifact_base_dir,
                         )
                     else:
@@ -15650,6 +17448,7 @@ def configure_all_mcp_servers(
                 server_copy, nodejs_dir=nodejs_dir,
                 artifact_base_dir=artifact_base_dir,
                 remove_scopes=plan.remove_scopes,
+                claude=claude,
             )
 
     # Create profile MCP config file if there are profile-scoped servers
@@ -15839,8 +17638,18 @@ RUN_ALL_COMMANDS_FLAG = '--run-all-commands'
 # The hidden argument a dependent run adds, beside --child-run, to the
 # refresh of its stale source: the named dependent installs itself once the
 # source's run returns, so the source's Step 24 refreshes every other
-# dependent and leaves that one out
+# dependent and leaves that one out, and the source's run neither reads its
+# pin nor lists its copies of the update controls
 FOR_DEPENDENT_FLAG = '--for-dependent'
+
+# The hidden, repeatable argument a run that starts dependents' child runs --
+# a source's Step 24, also when a dependent started that run, and --profile
+# all -- adds, beside --child-run, to each dependent it starts: one per other
+# profile the same command reinstalls from that source's configuration (the
+# dependent that started the source's run and the other dependents), whose
+# manifests may still record the configuration the command replaces, so the
+# child neither reads their pins nor lists their copies of the update controls
+PENDING_PROFILE_FLAG = '--pending-profile'
 
 # The second --command-names entry that drops every alias of a profile:
 # NAME,none installs the profile NAME under that one command
@@ -18461,6 +20270,42 @@ def order_profiles_source_first(profiles: list[InstalledProfile]) -> list[Instal
     return [p for p in profiles if not _links_content(p)] + [p for p in profiles if _links_content(p)]
 
 
+def pending_profile_arguments(names: Iterable[str]) -> list[str]:
+    """Render the arguments that name to a child run the other profiles the same command reinstalls.
+
+    Args:
+        names: Display names of the other profiles the command reinstalls
+            from the configuration the child takes.
+
+    Returns:
+        One ``--pending-profile NAME`` pair per name, in order.
+    """
+    return [part for name in names for part in (PENDING_PROFILE_FLAG, name)]
+
+
+def fellow_dependents(profiles: Sequence[InstalledProfile], profile: InstalledProfile) -> list[str]:
+    """Name the other profiles among ``profiles`` that link content from the source ``profile`` links from.
+
+    Args:
+        profiles: The installed profiles one command reinstalls.
+        profile: One of them.
+
+    Returns:
+        Their display names in the order of ``profiles``; empty when
+        ``profile`` links no content or its manifest cannot be read. A
+        projects-only link shares no configuration and names nobody.
+    """
+    source = content_link_source(profile.manifest)
+    if source is None:
+        return []
+    return [
+        other.name for other in profiles
+        if other is not profile
+        and (other_source := content_link_source(other.manifest)) is not None
+        and other_source.casefold() == source.casefold()
+    ]
+
+
 class DependentResult(NamedTuple):
     """The outcome of one dependent profile's refresh.
 
@@ -18494,21 +20339,30 @@ def refresh_dependents(
     source_commands: frozenset[str] = frozenset(),
     run_all_commands: bool = False,
     remove_leftovers: bool = False,
+    pending_profile: str | None = None,
 ) -> list[DependentResult]:
     """Re-run every profile that links content from this one, each in its own child run.
 
     A child runs ``--profile <dependent> --yes --child-run --skip-install
     --no-admin`` through the same program this run started from (the script,
     or the packaged entry point), with every argument twin except the
-    repository credential and CLAUDE_CONFIG_DIR removed from its environment,
-    so a variable set for the source cannot change what a dependent installs.
+    repository credential and CLAUDE_CODE_TOOLBOX_SKIP_INSTALL, and
+    CLAUDE_CONFIG_DIR, removed from its environment
+    (child_run_environment()), so a variable set for the source cannot change
+    what a dependent installs.
     ``--child-run`` because this run's summary reports on every installed
-    profile, so the child lists none as unrefreshed; ``--skip-install``
-    because the source just installed the one binary; ``--no-admin`` so no
-    child relaunches through UAC and exits 0 unobserved; ``--run-all-commands``
-    and ``--remove-leftovers`` when this run was given them, because the
-    child's environment lost their twins. Every dependent runs whatever the
-    others returned.
+    profile, so the child lists none as unrefreshed; after it one
+    ``--pending-profile NAME`` per other profile the command reinstalls from
+    this source's configuration -- the dependent whose run started this one
+    to refresh its stale source, then every other dependent in
+    ``dependents`` -- so the child leaves their recorded pins and their
+    copies of the update controls to their own runs; ``--skip-install``
+    because the source just installed the Claude Code its dependents run,
+    the machine's binary or the source's own release; ``--no-admin`` so no
+    child relaunches through UAC and exits 0 unobserved;
+    ``--run-all-commands`` and ``--remove-leftovers`` when this run was
+    given them, because the child's environment lost their twins. Every
+    dependent runs whatever the others returned.
 
     Args:
         dependents: The profiles to refresh, from content_dependents().
@@ -18519,19 +20373,26 @@ def refresh_dependents(
         run_all_commands: Whether this run was given --run-all-commands.
         remove_leftovers: Whether this run was given --remove-leftovers,
             so each dependent removes its own leftovers in its Step 23.
+        pending_profile: The dependent that installs itself once this run
+            returns (the --for-dependent value), or None.
 
     Returns:
         One result per dependent, in order.
     """
     launch = [sys.executable, *_elevation_launch_args(__name__, sys.argv[0])]
-    child_flags = ['--yes', CHILD_RUN_FLAG, '--skip-install', '--no-admin']
+    run_flags = ['--skip-install', '--no-admin']
     if run_all_commands:
-        child_flags.append(RUN_ALL_COMMANDS_FLAG)
+        run_flags.append(RUN_ALL_COMMANDS_FLAG)
     if remove_leftovers:
-        child_flags.append(REMOVE_LEFTOVERS_FLAG)
-    env = child_run_environment()
+        run_flags.append(REMOVE_LEFTOVERS_FLAG)
+    env = child_run_environment(skip_install=True)
     results: list[DependentResult] = []
-    for profile in dependents:
+    for index, profile in enumerate(dependents):
+        pending = [
+            *([pending_profile] if pending_profile is not None else []),
+            *(other.name for position, other in enumerate(dependents) if position != index),
+        ]
+        child_flags = ['--yes', CHILD_RUN_FLAG, *pending_profile_arguments(pending), *run_flags]
         print()
         print(f'{Colors.CYAN}=== Dependent profile {profile.name} ==={Colors.NC}')
         try:
@@ -19057,6 +20918,42 @@ def _destinations_recorded_elsewhere(home_dir: Path, profile_dir: Path) -> dict[
     return recorded
 
 
+def _release_files_recorded_elsewhere(home_dir: Path, profile_dir: Path) -> dict[str, list[str]]:
+    """Map each Claude Code release file another installed profile runs to the profiles that record it.
+
+    A profile that links content from the one whose release file this is
+    records that file as the release it runs, until its next run.
+
+    Args:
+        home_dir: User home directory.
+        profile_dir: The directory of the profile whose leftovers are read,
+            whose own manifest is left out.
+
+    Returns:
+        The comparison key of each release file (_destination_key()) to the
+        display names of the profiles whose manifests record it.
+
+    Raises:
+        LeftoverReadError: When another installed profile's manifest cannot
+            be read, or records its release in a form this setup cannot
+            read: whether it runs the file is then unknown.
+    """
+    own_key = _normalize_config_dir_key(str(profile_dir))
+    recorded: dict[str, list[str]] = {}
+    for profile in installed_profiles(home_dir):
+        if _normalize_config_dir_key(str(profile.directory)) == own_key:
+            continue
+        if profile.manifest is None:
+            raise LeftoverReadError(f'the manifest of profile {profile.name} cannot be read')
+        try:
+            record = profile_release_record(profile.manifest)
+        except ValueError as e:
+            raise LeftoverReadError(f'the manifest of profile {profile.name} cannot be read: {e}') from e
+        if record is not None:
+            recorded.setdefault(_destination_key(str(record.path)), []).append(profile.name)
+    return recorded
+
+
 def _under_directory_link(profile_dir: Path, relative: str) -> bool:
     """Report whether a profile-relative path is reached through a directory link.
 
@@ -19082,7 +20979,8 @@ def _under_directory_link(profile_dir: Path, relative: str) -> bool:
 # group Steps 14 and 18 wrote into settings.json, each with the sha256 of
 # its JSON, and the sha256 of the value of every OS environment variable
 # Step 7 set; every run records, per CLI scope, the sha256 of the entry each
-# MCP server it registered holds. A re-run compares those records, and the
+# MCP server it registered holds, and the identity of the Claude Code release
+# file a profile runs as its own. A re-run compares those records, and the
 # leftovers the previous run carried, with what the configuration installs
 # now: whatever it no
 # longer installs is a leftover of an earlier run. The installation summary,
@@ -19110,6 +21008,12 @@ LEFTOVER_MCP_SERVER = 'mcp-server'
 # created or recreated, and the manifest field that records them per command
 LEFTOVER_DEPENDENCY_ENTRY = 'dependency-entry'
 DEPENDENCY_ENTRIES_KEY = 'dependency_entries'
+# The Claude Code release file a profile ran as its own (claude-code-binary:
+# profile) and no longer runs, and why one stays: a running process executes
+# it, or the running processes cannot be listed
+LEFTOVER_CLAUDE_CODE_BINARY = 'claude-code-binary'
+LEFTOVER_IN_USE = 'in use by a running session'
+LEFTOVER_PROCESSES_UNREADABLE = 'the running processes cannot be listed'
 # The kinds whose leftover lies at a path of its own
 LEFTOVER_PATH_KINDS = frozenset({LEFTOVER_FILE, LEFTOVER_DESTINATION})
 SETTINGS_FILE_NAME = 'settings.json'
@@ -19287,17 +21191,20 @@ class LeftoverItem:
             LEFTOVER_HOOK_GROUP (a matcher group of a hook event),
             LEFTOVER_OS_ENV for an OS environment variable of the base
             profile, LEFTOVER_MCP_SERVER for an MCP server registered at one
-            CLI scope, and LEFTOVER_DEPENDENCY_ENTRY for a top-level entry
-            of a content directory that a dependency command installed.
+            CLI scope, LEFTOVER_DEPENDENCY_ENTRY for a top-level entry of a
+            content directory that a dependency command installed, and
+            LEFTOVER_CLAUDE_CODE_BINARY for the Claude Code release file the
+            profile ran as its own.
         path: The profile-relative POSIX path of a file or a dependency
-            entry, the absolute path of a destination, the keys of a
-            settings item joined with dots, the name of a variable or a
-            server.
+            entry, the absolute path of a destination or a release file, the
+            keys of a settings item joined with dots, the name of a variable
+            or a server.
         sha256: The digest of the bytes the run wrote, or of the JSON of a
             settings item, a variable's value or a server's entry
-            (leftover_digest()), or a dependency entry's identity
-            (entry_identity()); None when the run cannot vouch for what
-            sits there.
+            (leftover_digest()), a dependency entry's identity
+            (entry_identity()), or a release file's identity
+            (release_file_identity()); None when the run cannot vouch for
+            what sits there.
         keys: The keys from the top of settings.json to a settings item; a
             hook group's are 'hooks' and its event.
         matcher: The digest of a hook group's matcher.
@@ -19309,6 +21216,8 @@ class LeftoverItem:
         hook_helper: Whether a profile file was installed as a hooks.helpers
             module, which the hook scripts beside it import and no settings
             file wires.
+        version: The release a release file holds; empty for every other
+            item.
     """
 
     kind: str
@@ -19320,6 +21229,7 @@ class LeftoverItem:
     scope: str = ''
     command: str = ''
     hook_helper: bool = False
+    version: str = ''
 
     @classmethod
     def setting(
@@ -19349,6 +21259,11 @@ class LeftoverItem:
         """Build the item of a content directory entry a dependency command installed."""
         return cls(LEFTOVER_DEPENDENCY_ENTRY, path, identity, command=command)
 
+    @classmethod
+    def claude_code_release(cls, path: str, version: str, identity: str) -> 'LeftoverItem':
+        """Build the item of the Claude Code release file a profile ran as its own."""
+        return cls(LEFTOVER_CLAUDE_CODE_BINARY, path, identity, version=version)
+
     def is_setting(self) -> bool:
         """Report whether the item lives in the base settings.json."""
         return self.kind in LEFTOVER_SETTINGS_KINDS
@@ -19369,11 +21284,12 @@ class LeftoverItem:
             the case never removes the variable the run just set where
             names are case-insensitive (Windows); a server is one item per
             name and scope; a dependency entry is one item per path, as a
-            file is.
+            file is, and a release file one item per path, as a destination
+            is.
         """
         if self.kind in (LEFTOVER_FILE, LEFTOVER_DEPENDENCY_ENTRY):
             return self.kind, _file_key(self.path)
-        if self.kind == LEFTOVER_DESTINATION:
+        if self.kind in (LEFTOVER_DESTINATION, LEFTOVER_CLAUDE_CODE_BINARY):
             return self.kind, _destination_key(self.path)
         if self.kind == LEFTOVER_OS_ENV:
             return self.kind, self.path.casefold()
@@ -19392,7 +21308,8 @@ class LeftoverItem:
                 dependency entry is joined onto.
 
         Returns:
-            The path of a file, a dependency entry or a destination.
+            The path of a file, a dependency entry, a destination or a
+            release file.
 
         Raises:
             ValueError: For an item at no path of its own: a settings item,
@@ -19400,7 +21317,7 @@ class LeftoverItem:
         """
         if self.kind in (LEFTOVER_FILE, LEFTOVER_DEPENDENCY_ENTRY):
             return profile_dir.joinpath(*PurePosixPath(self.path).parts)
-        if self.kind == LEFTOVER_DESTINATION:
+        if self.kind in (LEFTOVER_DESTINATION, LEFTOVER_CLAUDE_CODE_BINARY):
             return Path(self.path)
         raise ValueError(f'{self.label()} lies at no path of its own')
 
@@ -19424,6 +21341,8 @@ class LeftoverItem:
             return f'MCP server: {self.path} (scope: {self.scope})'
         if self.kind == LEFTOVER_DEPENDENCY_ENTRY:
             return f'dependency entry: {self.path}'
+        if self.kind == LEFTOVER_CLAUDE_CODE_BINARY:
+            return f'Claude Code release {self.version}: {self.path}'
         return f'{SETTINGS_FILE_NAME}: {self._settings_part("")}'
 
     def display(self, profile_dir: Path, shown: str = '') -> str:
@@ -19454,6 +21373,8 @@ class LeftoverItem:
             return {'kind': self.kind, 'name': self.path, 'scope': self.scope, 'sha256': self.sha256}
         if self.kind == LEFTOVER_DEPENDENCY_ENTRY:
             return {'kind': self.kind, 'path': self.path, 'command': self.command, 'identity': self.sha256}
+        if self.kind == LEFTOVER_CLAUDE_CODE_BINARY:
+            return {'kind': self.kind, 'path': self.path, 'version': self.version, 'identity': self.sha256}
         if not self.is_setting():
             path_record: dict[str, Any] = {'kind': self.kind, 'path': self.path, 'sha256': self.sha256}
             if self.hook_helper:
@@ -19484,14 +21405,18 @@ class LeftoverItem:
             that is not one, a server without a name, with whitespace in
             it, or at a scope that is no CLI scope, or a dependency entry
             that is not one entry of a content directory, or lacks its
-            command or its identity; a hook_helper mark that is not a
-            boolean, or that marks anything but a file.
+            command or its identity; a release file that is no absolute
+            ``.../bin/claude[.exe]``, or lacks its release or its identity;
+            a hook_helper mark that is not a boolean, or that marks anything
+            but a file.
         """
         if not isinstance(record, dict):
             return None
         record_dict = cast(dict[str, Any], record)
         if record_dict.get('kind') == LEFTOVER_DEPENDENCY_ENTRY:
             return cls._dependency_entry_from_record(record_dict)
+        if record_dict.get('kind') == LEFTOVER_CLAUDE_CODE_BINARY:
+            return cls._release_from_record(record_dict)
         kind, path, digest = record_dict.get('kind'), record_dict.get('path'), record_dict.get('sha256')
         if 'sha256' not in record_dict or not (digest is None or isinstance(digest, str)):
             return None
@@ -19541,6 +21466,21 @@ class LeftoverItem:
             return None
         return cls.dependency_entry(str(path), command, identity)
 
+    @classmethod
+    def _release_from_record(cls, record: dict[str, Any]) -> 'LeftoverItem | None':
+        """Read a release file from its record, or None for any other shape (see from_record())."""
+        path, version, identity = record.get('path'), record.get('version'), record.get('identity')
+        if not isinstance(path, str) or not os.path.isabs(path):
+            return None
+        location = Path(path)
+        if location.name not in ('claude', 'claude.exe') or location.parent.name != PROFILE_RELEASE_DIR:
+            return None
+        if not isinstance(version, str) or not EXACT_RELEASE_VERSION_PATTERN.fullmatch(version):
+            return None
+        if not isinstance(identity, str) or not identity:
+            return None
+        return cls.claude_code_release(path, version, identity)
+
 
 def _is_dependency_entry_path(path: object) -> bool:
     """Report whether a recorded path names one top-level entry of a content directory.
@@ -19570,8 +21510,9 @@ class LeftoverEntry(NamedTuple):
             LEFTOVER_PARTIAL (a hook group changed since written that still
             holds some of the hooks the setup wrote), LEFTOVER_HELD (a
             destination another profile records, a hook helper kept while a
-            hook file beside it is wired, or a dependency entry whose
-            command failed), LEFTOVER_REFERENCED (a hook file a settings
+            hook file beside it is wired, a dependency entry whose command
+            failed, or a release file another profile still runs or a
+            running process executes), LEFTOVER_REFERENCED (a hook file a settings
             file still wires), LEFTOVER_UNREADABLE, LEFTOVER_CHANGED (other
             bytes or another value, or no longer a regular file),
             LEFTOVER_GONE, or LEFTOVER_LINKED (reached through a directory
@@ -19622,6 +21563,10 @@ class PlannedRecords:
             dependency entry that holds one of the files, or is one, counts
             as installed too, and so does a profile file that lies inside
             one of these entries, or is one: the command installed it.
+        release_files: The Claude Code release file the profile runs as its
+            own (claude-code-binary: profile, linking no content); empty
+            for a profile that runs the machine binary or its source's
+            release.
     """
 
     files: frozenset[str] = frozenset()
@@ -19633,6 +21578,7 @@ class PlannedRecords:
     os_env: frozenset[str] = frozenset()
     mcp_servers: frozenset[str] = frozenset()
     dependency_entries: frozenset[str] = frozenset()
+    release_files: frozenset[str] = frozenset()
     _keys: frozenset[tuple[str, str]] = field(init=False, repr=False, compare=False)
     _installed_entries: frozenset[str] = field(init=False, repr=False, compare=False)
 
@@ -19642,6 +21588,7 @@ class PlannedRecords:
             (LEFTOVER_DEPENDENCY_ENTRY, _content_entry_key(path)) for path in [*self.files, *self.dependency_entries]
         )
         keys.update(LeftoverItem(LEFTOVER_DESTINATION, path, None).key() for path in self.destinations)
+        keys.update(LeftoverItem(LEFTOVER_CLAUDE_CODE_BINARY, path, None).key() for path in self.release_files)
         keys.update(item.key() for item in self.settings)
         keys.update(LeftoverItem.os_env(name, None).key() for name in self.os_env)
         keys.update(
@@ -19684,6 +21631,7 @@ def planned_records(
     claude_dir: Path,
     reroot: ConfigHomeReroot | None = None,
     base: bool = False,
+    release_binary: Path | None = None,
 ) -> PlannedRecords:
     """Collect the files, destinations, base settings, OS environment variables and MCP servers a configuration installs.
 
@@ -19699,6 +21647,9 @@ def planned_records(
             Steps 14 and 18 write; an isolated profile's config.json is
             rebuilt each run and leaves nothing behind, and only its hooks
             and status line are planned, for the hook files.
+        release_binary: The Claude Code release file the run gives the
+            profile as its own (profile_release_binary()), or None for a run
+            whose profile runs the machine binary or its source's release.
 
     Returns:
         The planned records.
@@ -19718,6 +21669,7 @@ def planned_records(
         rebuilt_settings=None if base else _planned_profile_settings(config, profile_dir / LEFTOVER_HOOKS_DIR),
         os_env=_declared_os_env_names(config),
         mcp_servers=_declared_mcp_server_names(config),
+        release_files=frozenset({str(release_binary)}) if release_binary is not None else frozenset(),
     )
 
 
@@ -20324,6 +22276,210 @@ def _live_mcp_registrations(name: str, config_dir: Path | None) -> dict[str, Any
     return entries
 
 
+# Seconds the listing of the running processes may take
+PROCESS_LISTING_TIMEOUT_SECONDS = 60
+# Lists the file each running process executes, one per line, each in the
+# hexadecimal digits of its UTF-8 bytes, so no console code page alters a
+# path; a process whose file the user may not read reports none
+_WINDOWS_PROCESS_LISTING = (
+    'Get-CimInstance -ClassName Win32_Process | Where-Object { $_.ExecutablePath } | ForEach-Object { '
+    "[BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($_.ExecutablePath)) -replace '-', '' }"
+)
+
+
+def _windows_process_executables() -> list[str] | None:
+    """List the file each running process executes, as Win32_Process.ExecutablePath names it.
+
+    Returns:
+        The paths, or None when PowerShell cannot be started, fails or
+        does not finish in time.
+    """
+    try:
+        completed = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-Command', _WINDOWS_PROCESS_LISTING],
+            capture_output=True, timeout=PROCESS_LISTING_TIMEOUT_SECONDS, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        return [
+            bytes.fromhex(line.strip()).decode('utf-8')
+            for line in completed.stdout.decode('ascii').splitlines() if line.strip()
+        ]
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _linux_process_executables() -> list[str] | None:
+    """List the file each running process executes, as its /proc/<pid>/exe link names it.
+
+    Returns:
+        The paths; a replaced or deleted file ends in ' (deleted)'. A
+        process that exits during the listing, a kernel thread and a process
+        of another user name none. None when /proc cannot be listed.
+    """
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        return None
+    executables: list[str] = []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            executables.append(os.readlink(f'/proc/{entry}/exe'))
+        except OSError:
+            continue  # the process names no file this user may read, or exited meanwhile
+    return executables
+
+
+# The macOS system library that holds sysctl() and proc_listallpids()
+MACOS_LIBSYSTEM = '/usr/lib/libSystem.B.dylib'
+# sysctl names from macOS <sys/sysctl.h>: the kernel's limit on the size of
+# a process's argument area, and that area itself, which opens with argc and
+# the path the process was started from
+MACOS_CTL_KERN = 1
+MACOS_KERN_ARGMAX = 8
+MACOS_KERN_PROCARGS2 = 49
+
+
+def _macos_libsystem() -> 'ctypes.CDLL | None':
+    """Load the macOS system library with the signatures of the calls _macos_process_executables() makes.
+
+    Returns:
+        The library, or None when it cannot be loaded.
+    """
+    import ctypes
+
+    try:
+        libsystem = ctypes.CDLL(MACOS_LIBSYSTEM)
+    except OSError:
+        return None
+    libsystem.sysctl.argtypes = [
+        ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t,
+    ]
+    libsystem.sysctl.restype = ctypes.c_int
+    libsystem.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libsystem.proc_listallpids.restype = ctypes.c_int
+    return libsystem
+
+
+def _macos_process_ids(libsystem: 'ctypes.CDLL') -> list[int] | None:
+    """List the ids of the running processes through proc_listallpids().
+
+    Args:
+        libsystem: The library _macos_libsystem() loads.
+
+    Returns:
+        The process ids, or None when the kernel lists none. A first call
+        without a buffer gives the count to allocate; a listing that fills
+        its whole buffer is taken again with twice the room, so processes
+        started meanwhile are listed too.
+    """
+    import ctypes
+
+    capacity = libsystem.proc_listallpids(None, 0)
+    while capacity > 0:
+        pids = (ctypes.c_int * capacity)()
+        listed = libsystem.proc_listallpids(pids, ctypes.sizeof(pids))
+        if listed <= 0:
+            return None
+        if listed < capacity:
+            return list(pids[:listed])
+        capacity *= 2
+    return None
+
+
+def _macos_process_executables() -> list[str] | None:
+    """List the path each running process was started from, as macOS recorded it when the process started.
+
+    The KERN_PROCARGS2 sysctl returns a process's argument area: argc,
+    then the path given to exec(), saved before the kernel resolved it, then
+    the arguments and the environment. That path names the file through the
+    name the process was started from, so of two hard links of one file only
+    the one a process started through names its file, as /proc/<pid>/exe
+    does on Linux; the path sits before the arguments, so a process that
+    rewrites its arguments to change its name leaves it as exec() received
+    it. It stays the same after the file it names is replaced or removed,
+    so a process started from a release file replaced since still counts
+    as running that file's path.
+
+    Returns:
+        The paths; a process of another user, one that exited during the
+        listing and one started through a relative path, which names its
+        file only from the directory it started in, name none. None when
+        the system library cannot be loaded, the size of the argument area
+        cannot be read or the processes cannot be listed.
+    """
+    import ctypes
+
+    libsystem = _macos_libsystem()
+    if libsystem is None:
+        return None
+    argmax = ctypes.c_int(0)
+    size = ctypes.c_size_t(ctypes.sizeof(argmax))
+    name = (ctypes.c_int * 2)(MACOS_CTL_KERN, MACOS_KERN_ARGMAX)
+    if libsystem.sysctl(name, 2, ctypes.pointer(argmax), ctypes.pointer(size), None, 0) != 0 or argmax.value <= 0:
+        return None
+    pids = _macos_process_ids(libsystem)
+    if pids is None:
+        return None
+    area = ctypes.create_string_buffer(argmax.value)
+    argc_size = ctypes.sizeof(ctypes.c_int)
+    executables: list[str] = []
+    for pid in pids:
+        size = ctypes.c_size_t(argmax.value)
+        name = (ctypes.c_int * 3)(MACOS_CTL_KERN, MACOS_KERN_PROCARGS2, pid)
+        if libsystem.sysctl(name, 3, area, ctypes.pointer(size), None, 0) != 0:
+            continue  # a process of another user, or one that exited meanwhile
+        started = os.fsdecode(memoryview(area)[argc_size:size.value].tobytes().split(b'\0', 1)[0])
+        if PurePosixPath(started).is_absolute():
+            executables.append(started)
+    return executables
+
+
+def _executable_key(path: str) -> str:
+    """Key a file a process executes for comparison: its real path, letter case folded on Windows."""
+    resolved = os.path.realpath(path)
+    return resolved.casefold() if sys.platform == 'win32' else resolved
+
+
+def executable_in_use(path: Path) -> bool | None:
+    """Report whether a running process executes a file.
+
+    Linux names the file each process runs at /proc/<pid>/exe, Windows in
+    Win32_Process.ExecutablePath, macOS in the path each process was
+    started from (_macos_process_executables()); each path is compared with
+    the file's by its real spelling (on Windows the long spelling, letter
+    case folded). Each names the file through the name a process started
+    from, so a hard link of a running file that no process started through
+    is not in use.
+
+    Args:
+        path: The file.
+
+    Returns:
+        True when a running process executes the file, False when none
+        does, and None when the running processes cannot be listed or the
+        platform offers no listing.
+    """
+    if sys.platform == 'darwin':
+        executables = _macos_process_executables()
+    elif sys.platform == 'win32':
+        executables = _windows_process_executables()
+    elif sys.platform.startswith('linux'):
+        executables = _linux_process_executables()
+    else:
+        return None
+    if executables is None:
+        return None
+    target = _executable_key(str(path))
+    return any(_executable_key(executable) == target for executable in executables)
+
+
 @dataclass(frozen=True)
 class LiveLeftoverState:
     """The readers that tell what an earlier run's records find on disk now.
@@ -20357,6 +22513,14 @@ class LiveLeftoverState:
             as _live_mcp_registrations() does.
         identity: Reads the identity of a dependency entry, as
             entry_identity() does.
+        release_identity: Reads the identity of a release file, as
+            release_file_identity() does.
+        release_holders: Names the other installed profiles whose manifests
+            record a release file, raising LeftoverReadError when a
+            manifest cannot be read (see _release_files_recorded_elsewhere()).
+        executable_in_use: Reports whether a running process executes a
+            file, or None when the running processes cannot be listed, as
+            executable_in_use() does.
     """
 
     file_digest: Callable[[Path], str | None]
@@ -20373,6 +22537,9 @@ class LiveLeftoverState:
     os_env: Callable[[str], tuple[str, ...]] = field(default=lambda _name: ())
     mcp: Callable[[str], Mapping[str, Any]] = field(default=lambda _name: {})
     identity: Callable[[Path], str | None] = field(default=lambda _path: None)
+    release_identity: Callable[[Path], str | None] = field(default=lambda _path: None)
+    release_holders: Callable[[str], list[str]] = field(default=lambda _path: [])
+    executable_in_use: Callable[[Path], bool | None] = field(default=lambda _path: False)
 
     def wiring(self, relative: str) -> str | None:
         """Say where a hook file is still wired, reading the settings files through the view this state holds."""
@@ -20405,11 +22572,15 @@ class LiveLeftoverState:
                 CLI keeps in the profile's own .claude.json.
 
         Returns:
-            The readers; the holders of a destination, the wiring of a hook
-            file, a variable and a server are read as they are at each call.
+            The readers; the holders of a destination or a release file, the
+            wiring of a hook file, a variable, a server and the running
+            processes are read as they are at each call.
         """
         def _holders(dest: str) -> list[str]:
             return _destinations_recorded_elsewhere(home_dir, profile_dir).get(_normalize_config_dir_key(dest), [])
+
+        def _release_holders(path: str) -> list[str]:
+            return _release_files_recorded_elsewhere(home_dir, profile_dir).get(_destination_key(path), [])
 
         def _references(relative: str, view: Mapping[Path, dict[str, Any]]) -> str | None:
             return _hook_file_references(
@@ -20433,6 +22604,9 @@ class LiveLeftoverState:
             os_env=read_os_env_variable,
             mcp=lambda name: _live_mcp_registrations(name, profile_dir if isolated else None),
             identity=entry_identity,
+            release_identity=release_file_identity,
+            release_holders=_release_holders,
+            executable_in_use=executable_in_use,
         )
 
 
@@ -20932,6 +23106,24 @@ def _hook_wiring_sources(
     return sources
 
 
+def _until_dependents_refreshed(count: int) -> str:
+    """Say how long a leftover a dependent profile still uses stays, and what removes it then.
+
+    A profile that links content from the one whose leftover this is keeps
+    using the leftover until its next run rebuilds what it records, and the
+    source's Step 23 runs before its Step 24 refreshes the dependents, so a
+    later run with the flag is the one that removes it.
+
+    Args:
+        count: How many dependent profiles still use the leftover.
+
+    Returns:
+        The clause that follows the dependents' names.
+    """
+    waits = 'that profile is' if count == 1 else 'those profiles are'
+    return f'until {waits} refreshed; a later run with {REMOVE_LEFTOVERS_FLAG} removes it'
+
+
 def _hook_file_references(
     relative: str,
     *,
@@ -20978,8 +23170,8 @@ def _hook_file_references(
         if source.dependent is None:
             return f'still wired in {source.settings_file} {where}'
         return (
-            f'still wired in profile {source.dependent} ({source.settings_file} {where}) until that profile is '
-            f'refreshed; a later run with {REMOVE_LEFTOVERS_FLAG} removes it'
+            f'still wired in profile {source.dependent} ({source.settings_file} {where}) '
+            f'{_until_dependents_refreshed(1)}'
         )
     return None
 
@@ -21461,9 +23653,10 @@ def _recorded_leftover_candidates(manifest: dict[str, Any], claude_dir: Path) ->
 
     Returns:
         The items of files_written, machine_wide_destinations,
-        settings_written, os_env_written, mcp_servers and the leftovers
-        field's items, each read only in its current shape; a machine-wide
-        binary control, in the settings env object or in the OS
+        settings_written, os_env_written, mcp_servers, the release file
+        claude_code_binary records (_release_record_items()) and the
+        leftovers field's items, each read only in its current shape; a
+        machine-wide binary control, in the settings env object or in the OS
         environment, is never one.
     """
     records: list[object] = [
@@ -21483,6 +23676,7 @@ def _recorded_leftover_candidates(manifest: dict[str, Any], claude_dir: Path) ->
     records.extend(cast(list[object], manifest.get(SETTINGS_WRITTEN_KEY) or []))
     records.extend(_os_env_record_items(manifest))
     records.extend(_mcp_server_record_items(manifest))
+    records.extend(_release_record_items(manifest))
     leftovers = manifest.get(LEFTOVERS_MANIFEST_KEY)
     if isinstance(leftovers, dict):
         records.extend(cast(list[object], cast(dict[str, Any], leftovers).get('items') or []))
@@ -21524,6 +23718,29 @@ def _mcp_server_record_items(manifest: dict[str, Any]) -> list[object]:
                 for scope, digest in cast(dict[str, Any], digests).items()
             )
     return items
+
+
+def _release_record_items(manifest: dict[str, Any]) -> list[object]:
+    """Read the Claude Code release file a manifest's profile ran as its own, as a leftover record.
+
+    Args:
+        manifest: The profile's manifest.
+
+    Returns:
+        The record of the file claude_code_binary names when the profile
+        itself installed it (its owner); none for the source's file a profile
+        that links content runs, and none for a record of another shape.
+    """
+    try:
+        record = profile_release_record(manifest)
+    except ValueError:
+        return []
+    if record is None or record.owner != manifest.get('name'):
+        return []
+    return [{
+        'kind': LEFTOVER_CLAUDE_CODE_BINARY, 'path': str(record.path), 'version': record.version,
+        'identity': record.identity,
+    }]
 
 
 def _machine_leftover_entry(item: LeftoverItem, live: LiveLeftoverState) -> LeftoverEntry:
@@ -21579,6 +23796,66 @@ def _dependency_leftover_entry(item: LeftoverItem, profile_dir: Path, live: Live
     return LeftoverEntry(item, LEFTOVER_REMOVABLE if identity == item.sha256 else LEFTOVER_CHANGED)
 
 
+def _release_files_moved_aside(path: Path) -> list[Path]:
+    """List the copies of a release file a replace moved aside beside it.
+
+    Windows lets a running executable be renamed but not replaced, so a
+    replace moves it to ``<name>.old`` or ``<name>.old.<n>`` (see
+    _rename_running_file_aside()), where it stays while a process runs it.
+
+    Args:
+        path: The release file.
+
+    Returns:
+        The copies, in name order; none when the directory cannot be read.
+    """
+    pattern = re.compile(re.escape(path.name) + r'\.old(\.\d+)?', re.IGNORECASE)
+    try:
+        names = sorted(os.listdir(path.parent))
+    except OSError:
+        return []
+    return [path.parent / name for name in names if pattern.fullmatch(name)]
+
+
+def _release_leftover_entry(item: LeftoverItem, live: LiveLeftoverState) -> LeftoverEntry:
+    """Find what a Claude Code release file the profile no longer runs is now.
+
+    Args:
+        item: The release file.
+        live: The live readers.
+
+    Returns:
+        Gone when nothing is at the path; changed for another identity (a
+        file written or replaced since); held while another installed
+        profile's manifest records the file as the release it runs, or while
+        a running process executes the file or a copy a replace moved aside
+        from it; unreadable when the path, another manifest or the running
+        processes cannot be read; removable otherwise.
+    """
+    path = Path(item.path)
+    try:
+        identity = live.release_identity(path)
+        if identity is None:
+            return LeftoverEntry(item, LEFTOVER_GONE)
+        if identity != item.sha256:
+            return LeftoverEntry(item, LEFTOVER_CHANGED)
+        holders = live.release_holders(item.path)
+    except LeftoverReadError as e:
+        return LeftoverEntry(item, LEFTOVER_UNREADABLE, str(e))
+    if holders:
+        profiles = 'profile' if len(holders) == 1 else 'profiles'
+        return LeftoverEntry(
+            item, LEFTOVER_HELD,
+            f'still run by {profiles} {", ".join(holders)} {_until_dependents_refreshed(len(holders))}',
+        )
+    in_use = [live.executable_in_use(candidate) for candidate in (path, *_release_files_moved_aside(path))]
+    if True in in_use:
+        return LeftoverEntry(item, LEFTOVER_HELD, LEFTOVER_IN_USE)
+    if None in in_use:
+        return LeftoverEntry(item, LEFTOVER_UNREADABLE, LEFTOVER_PROCESSES_UNREADABLE)
+    return LeftoverEntry(item, LEFTOVER_REMOVABLE)
+
+
 def _leftover_entry(
     item: LeftoverItem,
     profile_dir: Path,
@@ -21597,7 +23874,8 @@ def _leftover_entry(
 
     Returns:
         The entry: for a dependency entry what
-        _dependency_leftover_entry() finds; for a variable or a server what
+        _dependency_leftover_entry() finds; for a release file what
+        _release_leftover_entry() finds; for a variable or a server what
         _machine_leftover_entry() finds; for a settings item what
         settings_item_state() finds, unreadable when settings.json cannot be
         read; for a file or a
@@ -21615,6 +23893,8 @@ def _leftover_entry(
         return settings_item_state(item, content, written=written or PlannedRecords())
     if item.kind == LEFTOVER_DEPENDENCY_ENTRY:
         return _dependency_leftover_entry(item, profile_dir, live)
+    if item.kind == LEFTOVER_CLAUDE_CODE_BINARY:
+        return _release_leftover_entry(item, live)
     if not item.has_path():
         return _machine_leftover_entry(item, live)
     if item.kind == LEFTOVER_FILE and live.under_link(item.path):
@@ -21689,9 +23969,10 @@ def _hold_with_wired_hook_files(
 
 
 def _leftover_order(entry: LeftoverEntry) -> tuple[int, str]:
-    """Order leftovers for the summary: files, destinations, settings.json items, variables, servers, dependency entries."""
+    """Order leftovers: files, destinations, settings.json items, variables, servers, dependency entries, releases."""
     kinds = {
         LEFTOVER_FILE: 0, LEFTOVER_DESTINATION: 1, LEFTOVER_OS_ENV: 3, LEFTOVER_MCP_SERVER: 4, LEFTOVER_DEPENDENCY_ENTRY: 5,
+        LEFTOVER_CLAUDE_CODE_BINARY: 6,
     }
     return kinds.get(entry.item.kind, 2), entry.item.key()[1]
 
@@ -21917,8 +24198,26 @@ def _remove_dependency_entry(path: Path) -> None:
         path.unlink()
 
 
+def _remove_release_file(path: Path) -> None:
+    """Remove a Claude Code release file a profile no longer runs, with what it leaves beside it.
+
+    The copies a replace moved aside go first and the file itself last, so a
+    copy that cannot be removed stops the removal while the file is still
+    there to be found by the next run. Then the bin directory goes when the
+    removal left it empty; a directory holding anything else stays.
+
+    Args:
+        path: The release file.
+    """
+    for moved in _release_files_moved_aside(path):
+        moved.unlink()
+    path.unlink()
+    if not any(path.parent.iterdir()):
+        path.parent.rmdir()
+
+
 def _remove_leftover(entry: LeftoverEntry, profile_dir: Path) -> str | None:
-    """Remove one leftover file, destination or dependency entry.
+    """Remove one leftover file, destination, dependency entry or release file.
 
     Args:
         entry: The leftover, found removable an instant before.
@@ -21931,6 +24230,8 @@ def _remove_leftover(entry: LeftoverEntry, profile_dir: Path) -> str | None:
     try:
         if entry.item.kind == LEFTOVER_DEPENDENCY_ENTRY:
             _remove_dependency_entry(path)
+        elif entry.item.kind == LEFTOVER_CLAUDE_CODE_BINARY:
+            _remove_release_file(path)
         else:
             path.unlink()
     except OSError as e:
@@ -22045,6 +24346,7 @@ def remove_mcp_leftovers(
     live: LiveLeftoverState,
     *,
     config_dir: Path | None,
+    claude: ClaudeExecutable | None,
 ) -> list[LeftoverOutcome]:
     """Remove MCP server leftovers through the claude command, one CLI scope each.
 
@@ -22060,6 +24362,9 @@ def remove_mcp_leftovers(
         config_dir: The isolated profile directory whose .claude.json holds
             the profile's registrations (the command runs with it as
             CLAUDE_CONFIG_DIR), or None for the base profile.
+        claude: The Claude Code the removals start
+            (setup_claude_executable()), or None when no machine binary was
+            found.
 
     Returns:
         One outcome per entry, in order: removed; failed when the scope
@@ -22067,7 +24372,6 @@ def remove_mcp_leftovers(
         claude command is found; kept when it cannot be read before;
         dropped as changed or gone.
     """
-    claude_cmd = find_command('claude') if entries else None
     outcomes: list[LeftoverOutcome] = []
     for entry in entries:
         fresh = _machine_leftover_entry(entry.item, live)
@@ -22075,11 +24379,11 @@ def remove_mcp_leftovers(
         if decided is not None:
             outcomes.append(decided)
             continue
-        if claude_cmd is None:
+        if claude is None:
             outcomes.append(_removal_outcome(fresh, LEFTOVER_NO_CLAUDE_COMMAND))
             continue
         name, scope = fresh.item.path, fresh.item.scope
-        _remove_mcp_server_from_cli_scopes(claude_cmd, name, [scope], None, config_dir)
+        _remove_mcp_server_from_cli_scopes(claude, name, [scope], None, config_dir)
         try:
             failure = LEFTOVER_SERVER_STILL_REGISTERED if live.mcp(name).get(scope) is not None else None
         except LeftoverReadError as e:
@@ -22094,7 +24398,7 @@ def _leftover_step_outcome(
     written: PlannedRecords,
     profile_dir: Path,
 ) -> LeftoverOutcome:
-    """Decide and carry out what Step 23 does with one leftover file or destination, as found an instant before.
+    """Decide and carry out what Step 23 does with one leftover at a path, as found an instant before.
 
     Args:
         entry: The leftover with the state Step 23 found.
@@ -22186,6 +24490,7 @@ def run_leftovers_step(
     claude_dir: Path,
     manifest_path: Path,
     run_at: str,
+    claude: ClaudeExecutable | None,
     failed_commands: frozenset[str] = frozenset(),
 ) -> LeftoverRemoval | None:
     """Remove the leftovers of earlier runs in Step 23 and record the outcome in the manifest.
@@ -22199,9 +24504,10 @@ def run_leftovers_step(
     settings.json as their removal leaves it: a hook file and the hook group
     wiring it leave together. The OS environment variables follow, with one
     call of the OS environment writer for all, then the MCP server
-    registrations, and the dependency entries an earlier run listed last; a
-    dependency entry whose command failed in this run stays, and the ones
-    Step 6 of this run listed are never removed by it.
+    registrations, the dependency entries an earlier run listed, and last
+    the Claude Code release file the profile no longer runs; a dependency
+    entry whose command failed in this run stays, and the ones Step 6 of
+    this run listed are never removed by it.
 
     Args:
         report: The leftovers the run found before consent, or None for a
@@ -22218,6 +24524,9 @@ def run_leftovers_step(
         claude_dir: The base ~/.claude directory.
         manifest_path: The manifest Step 20 wrote.
         run_at: The ISO time of the record.
+        claude: The Claude Code the MCP server removals start
+            (setup_claude_executable()), or None when no machine binary was
+            found.
         failed_commands: The Step 6 dependency commands that failed.
 
     Returns:
@@ -22261,7 +24570,7 @@ def run_leftovers_step(
         os_env_outcomes = _batch(frozenset({LEFTOVER_OS_ENV}), lambda entries: remove_os_env_leftovers(entries, live))
         mcp_outcomes = _batch(
             frozenset({LEFTOVER_MCP_SERVER}),
-            lambda entries: remove_mcp_leftovers(entries, live, config_dir=config_dir),
+            lambda entries: remove_mcp_leftovers(entries, live, config_dir=config_dir, claude=claude),
         )
         dependency_outcomes = [
             _leftover_step_outcome(
@@ -22271,8 +24580,17 @@ def run_leftovers_step(
             )
             for entry in looked_at if entry.item.kind == LEFTOVER_DEPENDENCY_ENTRY
         ]
+        release_outcomes = [
+            _leftover_step_outcome(
+                _leftover_entry(entry.item, profile_dir, live), written=written, profile_dir=profile_dir,
+            )
+            for entry in looked_at if entry.item.kind == LEFTOVER_CLAUDE_CODE_BINARY
+        ]
         removal = LeftoverRemoval(
-            outcomes=(*settings_outcomes, *path_outcomes, *os_env_outcomes, *mcp_outcomes, *dependency_outcomes),
+            outcomes=(
+                *settings_outcomes, *path_outcomes, *os_env_outcomes, *mcp_outcomes, *dependency_outcomes,
+                *release_outcomes,
+            ),
         )
     _record_manifest_leftovers(manifest_path, leftovers_manifest_record(report, run_at=run_at, removal=removal))
     return removal
@@ -22469,6 +24787,7 @@ def write_manifest(
     command_names: list[str],
     claude_code_version: str | None,
     *,
+    claude_code_binary: dict[str, str] | None = None,
     resolved_config: dict[str, Any] | None = None,
     origins: dict[str, str | None] | None = None,
     components: dict[str, str | None] | None = None,
@@ -22515,8 +24834,13 @@ def write_manifest(
         config_source_url: Resolved fetch URL, or None for local sources
         command_names: List of all command names (primary + aliases), empty
             for the base profile
-        claude_code_version: Claude Code version this profile pins, or None
-            when the profile tracks the latest release
+        claude_code_version: Claude Code version this profile pins on the
+            machine's binary, or None when the profile tracks the latest
+            release or runs a release of its own
+        claude_code_binary: The release a profile that runs its own release
+            runs (ProfileReleaseRecord.manifest_record(): the release, the
+            request, the file, the profile that installs it and the file's
+            identity), or None for a profile that runs the machine's binary
         resolved_config: The resolved, component-selected configuration this
             run installed, or None to leave resolved-config.yaml untouched
         origins: Origin per remembered key ('command_names', 'components')
@@ -22569,6 +24893,7 @@ def write_manifest(
         'name': command_name,
         'version': config_version,
         MANIFEST_VERSION_PIN_KEY: claude_code_version,
+        PROFILE_RELEASE_RECORD_KEY: claude_code_binary,
         'config_source': config_source,
         'config_source_url': config_source_url,
         'config_source_type': config_source_type,
@@ -24210,6 +26535,46 @@ class _ProfileDirSpelling(NamedTuple):
     powershell_leaf: str
 
 
+def _parts_below_home(path: Path) -> tuple[str, ...] | None:
+    """Return the components of path below the user's home, or None when it lies elsewhere.
+
+    The comparison goes component by component through os.path.normcase, so
+    letter case does not matter on Windows.
+
+    Args:
+        path: An absolute path.
+
+    Returns:
+        The components after the home directory's, or None when path is the
+        home itself or lies outside it.
+    """
+    home_parts = Path(os.path.abspath(get_real_user_home())).parts
+    parts = path.parts
+    below_home = len(parts) > len(home_parts) and [os.path.normcase(part) for part in parts[:len(home_parts)]] == [
+        os.path.normcase(part) for part in home_parts
+    ]
+    return parts[len(home_parts):] if below_home else None
+
+
+def _spell_posix_path(path: Path) -> str:
+    """Spell a file or directory inside a double-quoted bash string of a launcher.
+
+    Args:
+        path: The file or directory; a relative path names it below the
+            current working directory.
+
+    Returns:
+        ``$HOME/...`` when path lies below the user's home, so the script
+        follows the home bash resolves at run time, else the absolute path
+        (the mixed ``C:/...`` form on Windows).
+    """
+    absolute = Path(os.path.abspath(path))
+    relative = _parts_below_home(absolute)
+    if relative is None:
+        return _escape_bash_double_quoted(absolute.as_posix())
+    return '$HOME/' + '/'.join(_escape_bash_double_quoted(part) for part in relative)
+
+
 def _spell_profile_dir(profile_dir: Path) -> _ProfileDirSpelling:
     """Spell a profile directory for every shell a launcher or wrapper runs in.
 
@@ -24221,28 +26586,23 @@ def _spell_profile_dir(profile_dir: Path) -> _ProfileDirSpelling:
         The spelling of profile_dir for bash, CMD and PowerShell.
     """
     directory = Path(os.path.abspath(profile_dir))
-    home_parts = Path(os.path.abspath(get_real_user_home())).parts
-    parts = directory.parts
     leaf = _escape_powershell_double_quoted(directory.name)
-    below_home = len(parts) > len(home_parts) and [os.path.normcase(part) for part in parts[:len(home_parts)]] == [
-        os.path.normcase(part) for part in home_parts
-    ]
-    if not below_home:
+    relative = _parts_below_home(directory)
+    if relative is None:
         parent = _escape_powershell_double_quoted(str(directory.parent).replace('/', '\\'))
         return _ProfileDirSpelling(
-            posix=_escape_bash_double_quoted(directory.as_posix()),
+            posix=_spell_posix_path(directory),
             cmd=_escape_cmd_set_value(str(directory).replace('/', '\\')),
             powershell_parent=f'"{parent}"',
             powershell_leaf=leaf,
         )
-    relative = parts[len(home_parts):]
     parent_parts = relative[:-1]
     powershell_parent = '$env:USERPROFILE'
     if parent_parts:
         relative_parent = _escape_powershell_double_quoted('\\'.join(parent_parts))
         powershell_parent = f'Join-Path $env:USERPROFILE "{relative_parent}"'
     return _ProfileDirSpelling(
-        posix='$HOME/' + '/'.join(_escape_bash_double_quoted(part) for part in relative),
+        posix=_spell_posix_path(directory),
         cmd='%USERPROFILE%\\' + '\\'.join(_escape_cmd_set_value(part) for part in relative),
         powershell_parent=powershell_parent,
         powershell_leaf=leaf,
@@ -24334,9 +26694,11 @@ class FirstArgumentCommands:
     Claude Code reads its first arguments before its option parser runs and
     runs these commands only from there: behind any option their words reach
     the option parser, which turns them into a prompt or refuses them. A
-    launch.sh whose arguments form one of them starts claude with the caller's
-    arguments alone (FIRST_ARGUMENT_COMMANDS_GUARD), so such a command runs
-    without the profile's settings, MCP flags and system prompt.
+    launch.sh whose arguments form one of them starts the Claude Code that
+    CLAUDE_BIN names with the caller's arguments alone
+    (FIRST_ARGUMENT_COMMANDS_GUARD), so such a command runs without the
+    profile's settings, MCP flags and system prompt, in the environment the
+    launcher set up before the guard.
 
     Attributes:
         names: Commands dispatched when they are the first argument.
@@ -24358,8 +26720,8 @@ class FirstArgumentCommands:
 
         Returns:
             The bash block: it runs before every line that starts claude with
-            the profile's options and execs claude with nothing but "$@" when
-            the arguments form one of the commands.
+            the profile's options and execs "$CLAUDE_BIN" with nothing but
+            "$@" when the arguments form one of the commands.
         """
         second_words: dict[str, list[str]] = {}
         for first, second in self.two_word:
@@ -24397,7 +26759,7 @@ class FirstArgumentCommands:
             '  esac',
             'done',
             'if [ "$FIRST_ARGUMENT_COMMAND" = true ]; then',
-            '  exec claude "$@"',
+            '  exec "$CLAUDE_BIN" "$@"',
             'fi',
         ]
         return '\n'.join(lines) + '\n\n'
@@ -24426,12 +26788,262 @@ CLAUDE_FIRST_ARGUMENT_COMMANDS = FirstArgumentCommands(
 FIRST_ARGUMENT_COMMANDS_GUARD = CLAUDE_FIRST_ARGUMENT_COMMANDS.render_guard()
 
 
+class ProfileBinary(NamedTuple):
+    """The Claude Code release file a profile's launcher starts, and the profile that installs it.
+
+    Attributes:
+        path: The release file, ``bin/claude[.exe]`` in the directory of the
+            profile that owns it.
+        owner: The profile whose setup run installs the file: the profile
+            itself, or the source a profile that links its content runs the
+            release of. A missing file names it in the remedy.
+    """
+
+    path: Path
+    owner: str
+
+
+# Variable the launch.sh of a profile that runs its own release appends its
+# release's directory to, after putting the directory first on PATH. The
+# launch.sh of a profile that runs the machine's binary, started from such a
+# session, leaves each listed directory out of PATH again and unsets it.
+PROFILE_RELEASE_DIRS_VARIABLE = 'CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS'
+
+# Prefix of the variables in which the launch.sh of a profile that runs its
+# own release records, before it exports the update controls, the value each
+# control had for its caller: ``+<value>`` for a set control, ``-`` for an
+# unset one. A launch.sh started inside such a session keeps the record it
+# finds, so the record holds the values of the terminal that started the
+# outermost session. The launch.sh of a profile that runs the machine's
+# binary gives the controls those values back and unsets the record.
+CALLER_CONTROL_PREFIX = 'CLAUDE_CODE_TOOLBOX_CALLER_'
+
+
+def _record_caller_control_lines() -> list[str]:
+    """Render the lines that record the caller's value of each update control, unless a record exists.
+
+    Returns:
+        The lines, one if-block per control of PROFILE_RELEASE_CONTROLS.
+    """
+    lines: list[str] = []
+    for name, _ in PROFILE_RELEASE_CONTROLS:
+        record = CALLER_CONTROL_PREFIX + name
+        lines += [
+            f'if [ -z "${{{record}+x}}" ]; then',
+            f'  if [ -n "${{{name}+x}}" ]; then',
+            f'    export {record}="+${name}"',
+            '  else',
+            f'    export {record}=-',
+            '  fi',
+            'fi',
+        ]
+    return lines
+
+
+def _restore_caller_control_lines() -> list[str]:
+    """Render the lines that give each update control the value a record holds, and unset the record.
+
+    A control recorded as set gets its value back, also an empty one, a
+    control recorded as unset is unset, and a control without a record
+    stays as it is, so a value set in the OS environment outlasts a start
+    from a terminal.
+
+    Returns:
+        The lines, one case statement per control of PROFILE_RELEASE_CONTROLS.
+    """
+    lines: list[str] = []
+    for name, _ in PROFILE_RELEASE_CONTROLS:
+        record = CALLER_CONTROL_PREFIX + name
+        lines += [
+            f'case "${{{record}-}}" in',
+            f'  +*) export {name}="${{{record}#+}}" ;;',
+            f'  -) unset {name} ;;',
+            'esac',
+            f'unset {record}',
+        ]
+    return lines
+
+
+def _drop_release_dir_lines(variable: str, indent: str) -> list[str]:
+    """Render the lines that remove the first entry equal to $RELEASE_DIR from a PATH-like variable.
+
+    The list is wrapped in colons, so the first and the last entry match like
+    any other and an empty entry, which names the working directory, stays;
+    the quoted pattern matches the directory literally.
+
+    Args:
+        variable: PATH or ORIGINAL_PATH.
+        indent: The indentation of each line.
+
+    Returns:
+        The lines.
+    """
+    return [
+        f'{indent}KEPT_PATH=":${variable}:"',
+        f'{indent}KEPT_PATH=${{KEPT_PATH/":$RELEASE_DIR:"/:}}',
+        f'{indent}KEPT_PATH="${{KEPT_PATH#:}}"',
+        f'{indent}export {variable}="${{KEPT_PATH%:}}"',
+    ]
+
+
+def _machine_claude_binary_block(*, windows: bool) -> str:
+    """Render the launch.sh block of a profile that runs the machine's Claude Code binary.
+
+    The block names claude, which PATH resolves. Started from the session of
+    a profile that runs its own release, whose launcher put that release's
+    directory first on PATH and listed it in PROFILE_RELEASE_DIRS_VARIABLE,
+    it removes one PATH entry per listed directory (on Windows also one
+    ORIGINAL_PATH entry, from which a Git Bash login shell rebuilds PATH)
+    and unsets the list, so this launcher and its session's hooks and Bash
+    tool find the machine's binary, while an entry a user put on PATH as well
+    stays. On Windows the list arrives in the spelling Git Bash gave it for a
+    native process (``C:/a``, or ``C:\\a;C:\\b``), which ``cygpath -u -p``
+    turns back into PATH's spelling. It then gives the update controls the
+    values the outermost such launcher recorded for its caller and unsets
+    the record (CALLER_CONTROL_PREFIX), so the session has Claude Code's
+    updates as the terminal that started the outer session had them; a
+    control without a record, such as one a machine pin set in the OS
+    environment, stays as it is.
+
+    Args:
+        windows: Whether the block is for the Windows launch.sh, which runs
+            under Git Bash.
+
+    Returns:
+        The block, ending with a blank line.
+    """
+    listed = PROFILE_RELEASE_DIRS_VARIABLE
+    if windows:
+        read = [
+            f'  RELEASE_DIRS="$(cygpath -u -p "${listed}" 2>/dev/null ||',
+            f'    printf \'%s\' "${listed}"):"',
+        ]
+    else:
+        read = [f'  RELEASE_DIRS="${listed}:"']
+    drop = _drop_release_dir_lines('PATH', '      ')
+    if windows:
+        drop += [
+            '      if [ -n "${ORIGINAL_PATH:-}" ]; then',
+            *_drop_release_dir_lines('ORIGINAL_PATH', '        '),
+            '      fi',
+        ]
+    lines = [
+        "# Start Claude Code from PATH: the machine's binary. Started from the session of",
+        '# a profile that runs its own release, leave out of PATH each directory that',
+        f'# launcher put first on it and listed in {listed},',
+        "# so this session finds the machine's binary too; an entry you put there stays.",
+        'CLAUDE_BIN=claude',
+        f'if [ -n "${{{listed}:-}}" ]; then',
+        *read,
+        '  while [ -n "$RELEASE_DIRS" ]; do',
+        '    RELEASE_DIR="${RELEASE_DIRS%%:*}"',
+        '    RELEASE_DIRS="${RELEASE_DIRS#*:}"',
+        '    if [ -n "$RELEASE_DIR" ]; then',
+        *drop,
+        '    fi',
+        '  done',
+        f'  unset {listed}',
+        'fi',
+        '# Give the update controls back the values they had for the terminal that',
+        '# started the outermost of those sessions, which its launcher recorded.',
+        *_restore_caller_control_lines(),
+    ]
+    return '\n'.join(lines) + '\n\n'
+
+
+def _claude_binary_block(claude_binary: ProfileBinary | None, *, windows: bool) -> str:
+    """Render the launch.sh block that names the Claude Code the launcher starts.
+
+    Every launch.sh runs it right after the env loader, before every guard,
+    and runs "$CLAUDE_BIN" in the version probe, in every start and in
+    FIRST_ARGUMENT_COMMANDS_GUARD. For a profile that runs its own release the
+    block also stops the launch with the remedy when the file is missing,
+    puts the file's directory first on PATH so a claude a hook, a script or
+    the session's Bash tool starts is the same release, and exports the
+    update controls, so no start -- the commands Claude Code dispatches only
+    from the start of its command line, which run without the profile's
+    settings, included -- updates or replaces the release or installs the IDE
+    extension. On Windows the directory also goes first on ORIGINAL_PATH,
+    from which a Git Bash login shell such as the Bash tool's rebuilds PATH,
+    in the POSIX spelling cygpath gives, because the mixed ``C:/...``
+    spelling of a directory outside the home would split PATH at its colon.
+    The block appends the directory to PROFILE_RELEASE_DIRS_VARIABLE, so a
+    profile of the machine's binary started from the session leaves it out
+    of PATH again (_machine_claude_binary_block()); on Windows the list it
+    inherited through a native process is first turned back into PATH's
+    spelling. Before the exports it records the caller's value of each
+    control, unless a launcher further out already did
+    (CALLER_CONTROL_PREFIX), so that profile gives the controls those
+    values back. The exports live here and never in an env loader, which
+    people source by hand into shells where a plain claude runs.
+
+    Args:
+        claude_binary: The profile's release file, or None for a profile that
+            runs the machine's binary.
+        windows: Whether the block is for the Windows launch.sh, which runs
+            under Git Bash.
+
+    Returns:
+        The block, ending with a blank line.
+    """
+    if claude_binary is None:
+        return _machine_claude_binary_block(windows=windows)
+    binary = _spell_posix_path(claude_binary.path)
+    directory = _spell_posix_path(claude_binary.path.parent)
+    owner = _escape_bash_double_quoted(claude_binary.owner)
+    lines = [
+        "# This profile runs a Claude Code release of its own or its source's: start",
+        '# it by its path, put its directory first on PATH for every claude the session',
+        "# starts, and switch off Claude Code's updates and its IDE extension install.",
+        f'CLAUDE_BIN="{binary}"',
+        f'if [ ! {"-f" if windows else "-x"} "$CLAUDE_BIN" ]; then',
+        f'  echo "Claude Code for profile {owner} is missing; run the setup with --profile {owner}" >&2',
+        '  exit 1',
+        'fi',
+    ]
+    if windows:
+        lines += [
+            "# A login shell, such as the one the session's Bash tool starts, rebuilds PATH",
+            '# from ORIGINAL_PATH, so the directory goes first in both, spelled for PATH.',
+            f'CLAUDE_BIN_DIR="$(cygpath -u "{directory}" 2>/dev/null || echo "{directory}")"',
+            'export PATH="$CLAUDE_BIN_DIR:$PATH"',
+            'if [ -n "${ORIGINAL_PATH:-}" ]; then',
+            '  export ORIGINAL_PATH="$CLAUDE_BIN_DIR:$ORIGINAL_PATH"',
+            'fi',
+            "# List the directory, so a profile of the machine's binary started from",
+            '# this session leaves it out of PATH again.',
+            f'RELEASE_DIRS="${{{PROFILE_RELEASE_DIRS_VARIABLE}:-}}"',
+            'if [ -n "$RELEASE_DIRS" ]; then',
+            '  RELEASE_DIRS="$(cygpath -u -p "$RELEASE_DIRS" 2>/dev/null || printf \'%s\' "$RELEASE_DIRS")"',
+            'fi',
+            f'export {PROFILE_RELEASE_DIRS_VARIABLE}="${{RELEASE_DIRS:+$RELEASE_DIRS:}}$CLAUDE_BIN_DIR"',
+        ]
+    else:
+        listed = PROFILE_RELEASE_DIRS_VARIABLE
+        lines += [
+            f'export PATH="{directory}:$PATH"',
+            "# List the directory, so a profile of the machine's binary started from",
+            '# this session leaves it out of PATH again.',
+            f'RELEASE_DIRS="${{{listed}:-}}"',
+            f'export {listed}="${{RELEASE_DIRS:+$RELEASE_DIRS:}}{directory}"',
+        ]
+    lines += [
+        "# Record, unless a launcher further out did, the controls' values before the",
+        "# export, so a profile of the machine's binary started from this session",
+        '# gives them back.',
+        *_record_caller_control_lines(),
+        'export ' + ' '.join(f'{name}={value}' for name, value in PROFILE_RELEASE_CONTROLS),
+    ]
+    return '\n'.join(lines) + '\n\n'
+
+
 def create_launcher_script(
     config_base_dir: Path,
     command_name: str,
     system_prompt_file: str | None = None,
     mode: str = 'replace',
     has_profile_mcp_servers: bool = False,
+    claude_binary: ProfileBinary | None = None,
 ) -> tuple[Path, Path] | None:
     """Create launcher script for starting Claude with optional system prompt.
 
@@ -24475,6 +27087,14 @@ def create_launcher_script(
     form a command Claude Code dispatches only from the start of its command
     line (CLAUDE_FIRST_ARGUMENT_COMMANDS).
 
+    Every launch.sh names the Claude Code it starts in CLAUDE_BIN, set once
+    right after the env loader by _claude_binary_block(): claude from PATH
+    for a profile that runs the machine's binary, or the release file of a
+    profile that runs its own, together with the check that the file is
+    there, its directory first on PATH and the exported update controls.
+    The version probe, every start and FIRST_ARGUMENT_COMMANDS_GUARD run
+    "$CLAUDE_BIN".
+
     Args:
         config_base_dir: The profile directory (e.g., ~/.claude/{cmd}/, or the
             directory a user-settings.env CLAUDE_CONFIG_DIR names)
@@ -24482,6 +27102,8 @@ def create_launcher_script(
         system_prompt_file: Optional system prompt filename (if None, only settings are used)
         mode: System prompt mode ('append' or 'replace'), defaults to 'replace'
         has_profile_mcp_servers: Whether profile-scoped MCP servers exist (enables --strict-mcp-config)
+        claude_binary: The release file the profile runs and the profile that
+            installs it, or None for the machine's binary from PATH
 
     Returns:
         Tuple of (main_launcher_path, launch_script_path) if created successfully,
@@ -24494,6 +27116,7 @@ def create_launcher_script(
 
     system = platform.system()
     spelling = _spell_profile_dir(config_base_dir)
+    binary_block = _claude_binary_block(claude_binary, windows=system == 'Windows')
     profile_sh = spelling.posix
 
     # Will hold the shared POSIX launch script path (Windows only; on Unix, same as launcher_path)
@@ -24574,7 +27197,7 @@ export CLAUDE_CONFIG_DIR="{profile_sh}"
 ENV_FILE="{profile_sh}/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-# Get Windows path for settings
+{binary_block}# Get Windows path for settings
 SETTINGS_WIN="$(cygpath -m "{profile_sh}/config.json" 2>/dev/null ||
   echo "{profile_sh}/config.json")"
 
@@ -24594,7 +27217,7 @@ fi
 
 # Version detection function
 get_claude_version() {{
-  claude --version 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' | head -1
+  "$CLAUDE_BIN" --version 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' | head -1
 }}
 
 # Version comparison function (checks if version1 >= version2)
@@ -24668,35 +27291,37 @@ done
 # For v2.0.64+: bug #11641 is fixed, --system-prompt works correctly with --continue/--resume
 if version_ge "$CLAUDE_VERSION" "2.0.64"; then
   # Fixed in v2.0.64: always use --system-prompt-file (no need for workaround)
-  exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
+  exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
 elif [ "$HAS_CONTINUE" = true ]; then
   # Legacy workaround for v < 2.0.64: use --append-system-prompt for continuation
   # Continuation: use --append-system-prompt-file if available (v2.0.34+)
   if version_ge "$CLAUDE_VERSION" "2.0.34"; then
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" \
+--settings "$SETTINGS_WIN" "$@"
   else
     # For Claude < 2.0.34: check prompt size to avoid "Argument list too long"
     PROMPT_SIZE=$(get_file_size "$PROMPT_PATH")
     if [ "$PROMPT_SIZE" -lt "$SAFE_PROMPT_SIZE" ]; then
       # Small prompt: safe to use content-based flag
       PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-      exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_WIN" "$@"
+      exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" \
+--settings "$SETTINGS_WIN" "$@"
     else
       # Large prompt: skip to prevent error
       echo "Warning: System prompt too large ($PROMPT_SIZE bytes) for Claude < 2.0.34" >&2
       echo "Skipping prompt to prevent 'Argument list too long' error" >&2
       echo "Solutions: 1) Upgrade to Claude v2.0.34+, 2) Reduce prompt to <4KB" >&2
-      exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
+      exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
     fi
   fi
 else
   # New session: use --system-prompt-file (available in v2.0.14+)
   if version_ge "$CLAUDE_VERSION" "2.0.14"; then
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
   else
     # Fallback to content-based flag for very old versions
     PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_WIN" "$@"
   fi
 fi
 '''
@@ -24704,20 +27329,22 @@ fi
                     # Append mode: use --append-system-prompt-file if available
                     shared_sh_content += '''# Append mode: use --append-system-prompt-file if available (v2.0.34+)
 if version_ge "$CLAUDE_VERSION" "2.0.34"; then
-  exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
+  exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" \
+--settings "$SETTINGS_WIN" "$@"
 else
   # For Claude < 2.0.34: check prompt size to avoid "Argument list too long"
   PROMPT_SIZE=$(get_file_size "$PROMPT_PATH")
   if [ "$PROMPT_SIZE" -lt "$SAFE_PROMPT_SIZE" ]; then
     # Small prompt: safe to use content-based flag
     PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" \
+--settings "$SETTINGS_WIN" "$@"
   else
     # Large prompt: skip to prevent error
     echo "Warning: System prompt too large ($PROMPT_SIZE bytes) for Claude < 2.0.34" >&2
     echo "Skipping prompt to prevent 'Argument list too long' error" >&2
     echo "Solutions: 1) Upgrade to Claude v2.0.34+, 2) Reduce prompt to <4KB" >&2
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
   fi
 fi
 '''
@@ -24733,7 +27360,7 @@ export CLAUDE_CONFIG_DIR="{profile_sh}"
 ENV_FILE="{profile_sh}/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-# Get Windows path for settings
+{binary_block}# Get Windows path for settings
 SETTINGS_WIN="$(cygpath -m "{profile_sh}/config.json" 2>/dev/null ||
   echo "{profile_sh}/config.json")"
 
@@ -24746,7 +27373,7 @@ if [ -f "$MCP_CONFIG_PATH" ]; then
 fi
 
 {WINDOWS_WORKING_DIRECTORY_SPELLING_GUARD}{HOME_FOLDER_SETTINGS_GUARD}{WINDOWS_SLASH_ARGUMENTS_GUARD}\
-{FIRST_ARGUMENT_COMMANDS_GUARD}exec claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_WIN" "$@"
+{FIRST_ARGUMENT_COMMANDS_GUARD}exec "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_WIN" "$@"
 '''
             shared_sh.write_text(shared_sh_content, newline='\n')
             # Make it executable for bash
@@ -24770,7 +27397,7 @@ export CLAUDE_CONFIG_DIR="{profile_sh}"
 ENV_FILE="{profile_sh}/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-SETTINGS_PATH="{profile_sh}/config.json"
+{binary_block}SETTINGS_PATH="{profile_sh}/config.json"
 PROMPT_PATH="{profile_sh}/prompts/{system_prompt_file}"
 
 # MCP configuration for profile-scoped servers
@@ -24788,7 +27415,7 @@ fi
 
 # Version detection function
 get_claude_version() {{
-  claude --version 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' | head -1
+  "$CLAUDE_BIN" --version 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' | head -1
 }}
 
 # Version comparison function (checks if version1 >= version2)
@@ -24867,37 +27494,39 @@ if version_ge "$CLAUDE_VERSION" "2.0.64"; then
     echo -e "\\033[0;32mStarting Claude Code with {command_name} configuration...\\033[0m"
   fi
   # Fixed in v2.0.64: always use --system-prompt-file (no need for workaround)
-  claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
+  "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
 elif [ "$HAS_CONTINUE" = true ]; then
   echo -e "\\033[0;32mResuming Claude Code session with {command_name} configuration...\\033[0m"
   # Legacy workaround for v < 2.0.64: use --append-system-prompt for continuation
   # Continuation: use --append-system-prompt-file if available (v2.0.34+)
   if version_ge "$CLAUDE_VERSION" "2.0.34"; then
-    claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt-file "$PROMPT_PATH" \
+--settings "$SETTINGS_PATH" "$@"
   else
     # For Claude < 2.0.34: check prompt size to avoid "Argument list too long"
     PROMPT_SIZE=$(get_file_size "$PROMPT_PATH")
     if [ "$PROMPT_SIZE" -lt "$SAFE_PROMPT_SIZE" ]; then
       # Small prompt: safe to use content-based flag
       PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-      claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
+      "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt "$PROMPT_CONTENT" \
+--settings "$SETTINGS_PATH" "$@"
     else
       # Large prompt: skip to prevent error
       echo "Warning: System prompt too large ($PROMPT_SIZE bytes) for Claude < 2.0.34" >&2
       echo "Skipping prompt to prevent 'Argument list too long' error" >&2
       echo "Solutions: 1) Upgrade to Claude v2.0.34+, 2) Reduce prompt to <4KB" >&2
-      claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_PATH" "$@"
+      "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_PATH" "$@"
     fi
   fi
 else
   echo -e "\\033[0;32mStarting Claude Code with {command_name} configuration...\\033[0m"
   # New session: use --system-prompt-file (available in v2.0.14+)
   if version_ge "$CLAUDE_VERSION" "2.0.14"; then
-    claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
   else
     # Fallback to content-based flag for very old versions
     PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-    claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
   fi
 fi
 '''
@@ -24906,20 +27535,22 @@ fi
                     launcher_content += f'''# Append mode: use --append-system-prompt-file if available (v2.0.34+)
 echo -e "\\033[0;32mStarting Claude Code with {command_name} configuration...\\033[0m"
 if version_ge "$CLAUDE_VERSION" "2.0.34"; then
-  claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
+  "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt-file "$PROMPT_PATH" \
+--settings "$SETTINGS_PATH" "$@"
 else
   # For Claude < 2.0.34: check prompt size to avoid "Argument list too long"
   PROMPT_SIZE=$(get_file_size "$PROMPT_PATH")
   if [ "$PROMPT_SIZE" -lt "$SAFE_PROMPT_SIZE" ]; then
     # Small prompt: safe to use content-based flag
     PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-    claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --append-system-prompt "$PROMPT_CONTENT" \
+--settings "$SETTINGS_PATH" "$@"
   else
     # Large prompt: skip to prevent error
     echo "Warning: System prompt too large ($PROMPT_SIZE bytes) for Claude < 2.0.34" >&2
     echo "Skipping prompt to prevent 'Argument list too long' error" >&2
     echo "Solutions: 1) Upgrade to Claude v2.0.34+, 2) Reduce prompt to <4KB" >&2
-    claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_PATH" "$@"
   fi
 fi
 '''
@@ -24935,7 +27566,7 @@ export CLAUDE_CONFIG_DIR="{profile_sh}"
 ENV_FILE="{profile_sh}/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
-SETTINGS_PATH="{profile_sh}/config.json"
+{binary_block}SETTINGS_PATH="{profile_sh}/config.json"
 
 # MCP configuration for profile-scoped servers
 MCP_CONFIG_PATH="{profile_sh}/mcp.json"
@@ -24948,7 +27579,7 @@ fi
 echo -e "\\033[0;32mStarting Claude Code with {command_name} configuration...\\033[0m"
 
 # Pass any additional arguments to Claude
-claude "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_PATH" "$@"
+"$CLAUDE_BIN" "${{MCP_FLAGS[@]}}" "${{SOURCES[@]}}" --settings "$SETTINGS_PATH" "$@"
 '''
             launcher_path.write_text(launcher_content)
             launcher_path.chmod(0o755)
@@ -26150,19 +28781,76 @@ def remove_dropped_command_wrappers(previous_names: list[str], current_names: li
     return dropped
 
 
+def machine_binary_profiles(
+    profiles: Sequence[InstalledProfile], *, this_profile: str, pending: Iterable[str] = (),
+) -> list[str]:
+    """Name the other installed profiles the machine's Claude Code binary serves.
+
+    A profile whose manifest records a release, its own or the one of the
+    source it links content from, runs that release and is left out. A
+    manifest that cannot be read, or whose record has another shape, cannot
+    say so, and its profile counts as one the machine's binary serves. So do
+    the profiles the same command rewrites to this run's configuration,
+    whatever they record now.
+
+    Args:
+        profiles: The installed profiles (installed_profiles()).
+        this_profile: This run's profile, which is left out.
+        pending: Display names of the profiles the same command rewrites
+            to this run's configuration and that then run the machine's
+            binary (a stale source refreshed first and the dependents its
+            refresh covers, and for a run of the machine's binary its
+            content dependents and the profiles --for-dependent and
+            --pending-profile name), compared case-insensitively.
+
+    Returns:
+        The display names, in installed-profile order.
+    """
+    pending_folded = {name.casefold() for name in pending}
+    names: list[str] = []
+    for profile in profiles:
+        if profile.name == this_profile:
+            continue
+        if profile.name.casefold() not in pending_folded:
+            try:
+                if profile_release_record(profile.manifest) is not None:
+                    continue
+            except ValueError:
+                pass  # A record of another shape cannot place the profile on a release of its own
+        names.append(profile.name)
+    return names
+
+
+def format_machine_binary_users(this_profile: str, other_profiles: Iterable[str]) -> str:
+    """Render the profiles the machine's binary serves, for the rows of a run that runs it.
+
+    Args:
+        this_profile: This run's profile.
+        other_profiles: The other profiles the machine's binary serves
+            (machine_binary_profiles()).
+
+    Returns:
+        The names joined by commas, the base profile first and the rest in
+        sorted order.
+    """
+    names = {this_profile, *other_profiles}
+    return ', '.join(sorted(names, key=lambda name: (name != LINK_SOURCE_BASE, name)))
+
+
 def pin_effect_line(pinned_version: str, installed_version: str | None, other_profiles: list[str]) -> str:
-    """Describe what a run's version pin does to the binary other profiles use.
+    """Describe what a run's version pin does to the machine binary other profiles use.
 
     Args:
         pinned_version: The version this run pins.
         installed_version: The version installed now, or None when unknown.
-        other_profiles: Display names of the other installed profiles.
+        other_profiles: Display names of the other installed profiles the
+            machine's binary serves (machine_binary_profiles()).
 
     Returns:
         One summary line.
     """
     if not other_profiles:
-        return f'Claude Code version pin {pinned_version}: holds the binary every profile uses'
+        return f'Claude Code version pin {pinned_version}: holds the machine binary, which no other installed profile runs'
     profiles = ', '.join(other_profiles)
     if installed_version and installed_version != pinned_version:
         return (
@@ -26295,7 +28983,8 @@ def run_dependent_refresh_step(
         for_dependent: The dependent whose run started this one to refresh
             its stale source: it installs itself afterwards, so this step
             refreshes every other dependent and leaves it out, whatever
-            ``child_run`` says.
+            ``child_run`` says, and names it to each of them beside the
+            other dependents it refreshes.
         source_commands: The dependency commands this run executes on this
             platform (see refresh_dependents()).
         run_all_commands: Whether this run was given --run-all-commands,
@@ -26317,7 +29006,7 @@ def run_dependent_refresh_step(
         print(f'{Colors.CYAN}Step 24: Refreshing {len(others)} other dependent profile(s): {names} {note}...{Colors.NC}')
         return refresh_dependents(
             others, source_commands=source_commands, run_all_commands=run_all_commands,
-            remove_leftovers=remove_leftovers,
+            remove_leftovers=remove_leftovers, pending_profile=for_dependent,
         )
     if child_run:
         print(f'{Colors.CYAN}Step 24: Dependent profiles are refreshed by the run that started this one{Colors.NC}')
@@ -26333,19 +29022,29 @@ def run_dependent_refresh_step(
     )
 
 
-def child_run_environment() -> dict[str, str]:
+def child_run_environment(*, skip_install: bool) -> dict[str, str]:
     """Build the environment of a child run (of --profile all, a source's Step 24, or a dependent's source refresh).
 
     Every argument twin except the repository credential is dropped, so a
     variable set for the parent cannot change what a child installs, and
     CLAUDE_CONFIG_DIR is dropped so each child resolves its own profile.
+    CLAUDE_CODE_TOOLBOX_SKIP_INSTALL stays in the environment of a child
+    that runs with --skip-install, which turns the skip on anyway: a child
+    whose profile's release file is missing then names clearing the
+    variable in the command that installs it (release_install_remedy()),
+    because that command, run from the same shell, skips the installation
+    too while the variable is set.
+
+    Args:
+        skip_install: Whether the child runs with --skip-install.
 
     Returns:
         The child's environment.
     """
+    kept = CHILD_RUN_INHERITED_TWINS | ({SKIP_INSTALL_VARIABLE} if skip_install else set())
     env = dict(os.environ)
     for twin in ENV_TWINS:
-        if twin.variable not in CHILD_RUN_INHERITED_TWINS:
+        if twin.variable not in kept:
             env.pop(twin.variable, None)
     env.pop('CLAUDE_CONFIG_DIR', None)
     return env
@@ -26409,31 +29108,41 @@ def load_dependent_config(source: LinkSource, profile_name: str) -> tuple[dict[s
 class SourceWork(NamedTuple):
     """The machine-wide work a run that links content leaves to its source's run.
 
-    A profile that links content from a source shares the one machine with
-    it: the Claude Code binary, the IDE extension, Node.js and every tool a
-    dependency command installs exist once, and the source's run installs
-    them. The dependent's run therefore skips the install and upgrade of
-    Step 1 (the presence check stays), the IDE extension of Step 2, the
-    Node.js installation of Step 5 and, when the profile links every content
-    entry, in Step 6 every dependency command whose text after this run's
-    re-rooting equals a command the source's run executes; a command
-    rewritten into this profile still runs, and a profile that links only
-    some content entries runs every command, because a command may write
-    into a content directory it holds for real. The flag --run-all-commands
-    makes the run do all of it itself.
+    A profile that links content from a source shares the machine with it:
+    Node.js and every tool a dependency command installs exist once, and so
+    do the machine's Claude Code binary and the IDE extension, which both
+    profiles use unless their configuration gives them a release of their
+    own; the source's run installs them. The dependent's run therefore skips
+    the install and upgrade of Step 1 (the presence check stays), the IDE
+    extension of Step 2, the Node.js installation of Step 5 and, when the
+    profile links every content entry, in Step 6 every dependency command
+    whose text after this run's re-rooting equals a command the source's run
+    executes; a command rewritten into this profile still runs, and a
+    profile that links only some content entries runs every command, because
+    a command may write into a content directory it holds for real. The flag
+    --run-all-commands makes the run do all of it itself. A dependent of a
+    source with a release of its own runs the source's release file, which
+    the source's run installs into the source's own bin directory and not
+    as the machine's binary, so the dependent leaves the source no machine
+    binary and no IDE extension, and the flag installs neither.
 
     Attributes:
         source: The source profile's display name.
         commands: This run's dependency commands the source's run also
             executes, in run order; they are left out of this run. Empty
             for a profile that links only some content entries.
-        pinned_version: The Claude Code version the configuration pins, or
-            None, which decides whether Step 2 had an IDE extension to install.
+        machine_binary: Whether the run uses the machine's Claude Code
+            binary, which the source's run installs or upgrades; False for a
+            profile that runs its source's own release.
+        pinned_version: The version the configuration pins on the machine's
+            binary, or None, which decides whether Step 2 had an IDE
+            extension to install.
         install_nodejs: Whether the configuration requests Node.js.
     """
 
     source: str
     commands: tuple[str, ...]
+    machine_binary: bool
     pinned_version: str | None
     install_nodejs: bool
 
@@ -26560,16 +29269,146 @@ def source_work_rows(work: SourceWork) -> list[str]:
         work: The work left to the source.
 
     Returns:
-        One row per item: the binary install, the IDE extension of a pinned
-        run, the requested Node.js installation, then each command.
+        One row per item: the install of the machine's binary and the IDE
+        extension of a pinned run of it, the requested Node.js installation,
+        then each command; empty when the run leaves its source nothing.
     """
-    rows = ['Claude Code install or upgrade']
-    if work.pinned_version is not None:
-        rows.append(f'IDE extension {IDE_EXTENSION_ID} v{work.pinned_version}')
+    rows: list[str] = []
+    if work.machine_binary:
+        rows.append('Claude Code install or upgrade')
+        if work.pinned_version is not None:
+            rows.append(f'IDE extension {IDE_EXTENSION_ID} v{work.pinned_version}')
     if work.install_nodejs:
         rows.append('Node.js installation')
     rows.extend(work.commands)
     return rows
+
+
+# How the shared-history line names the Claude Code of a profile that runs
+# the machine's binary, and of one whose manifest records a release in a
+# shape this setup does not write
+MACHINE_BINARY_RUN = "the machine's Claude Code binary"
+UNREADABLE_RELEASE_RUN = 'a Claude Code release its manifest records in a shape this setup cannot read'
+
+
+def claude_code_run_text(profile: str, owner: str) -> str:
+    """Name the release a profile runs, for each line that names it.
+
+    Those are the shared-history line, the WARN-but-Respect warnings of
+    apply_profile_release_settings(), the Step 16 line of
+    _keep_profile_release_controls() and the Step 2 line that skips the IDE
+    extensions, so a change of wording here changes all of them.
+
+    Args:
+        profile: The profile's display name.
+        owner: The profile that installs the release the profile runs.
+
+    Returns:
+        ``its own Claude Code release``, or the release of the owner.
+    """
+    if owner.casefold() == profile.casefold():
+        return 'its own Claude Code release'
+    return f'the Claude Code release of profile "{owner}"'
+
+
+def manifest_claude_code_run(profile: str, manifest: dict[str, Any] | None) -> str | None:
+    """Name the Claude Code release a profile's manifest records the profile runs.
+
+    Args:
+        profile: The profile's display name.
+        manifest: Its manifest, or None when it has none.
+
+    Returns:
+        The release as claude_code_run_text() names it, UNREADABLE_RELEASE_RUN
+        for a record of another shape, or None for a profile that runs the
+        machine's binary.
+    """
+    try:
+        record = profile_release_record(manifest)
+    except ValueError:
+        return UNREADABLE_RELEASE_RUN
+    return claude_code_run_text(profile, record.owner) if record is not None else None
+
+
+def shared_history_line(linker: str, linker_runs: str | None, source: str, source_runs: str | None) -> str | None:
+    """Render the attention line of a projects link whose ends can run different Claude Code releases.
+
+    The link shares the sessions and auto-memory of the two profiles, so
+    /resume in each lists the sessions the other wrote. A profile that runs a
+    release of its own can run another release than the other end, and a
+    session a newer release wrote may not resume in an older one.
+
+    Args:
+        linker: The profile that links projects.
+        linker_runs: The release it runs, or None for the machine's binary.
+        source: The profile it links projects from.
+        source_runs: The release that profile runs, or None for the
+            machine's binary.
+
+    Returns:
+        The line, or None when both ends run the machine's binary.
+    """
+    if linker_runs is None and source_runs is None:
+        return None
+    return (
+        f'Shared session history: profile "{linker}" links projects from profile "{source}"; '
+        f'"{linker}" runs {linker_runs or MACHINE_BINARY_RUN}, "{source}" runs {source_runs or MACHINE_BINARY_RUN}: '
+        '/resume in either lists the sessions of both, and a session a newer Claude Code release wrote may not '
+        'resume in an older one'
+    )
+
+
+def shared_history_warnings(
+    profile_name: str,
+    release_owner: str | None,
+    *,
+    link_spec: LinkSpec,
+    link_source: LinkSource | None,
+    installed: list[InstalledProfile],
+) -> list[str]:
+    """List the attention lines of a run's projects links whose ends can run different Claude Code releases.
+
+    A profile shares its history with the profile it links projects from and
+    with every installed profile that links projects from it. A partner that
+    also links content is the content source or a content dependent of this
+    run's profile, and a content dependent runs its source's release file, so
+    the two ends always run one release and the pair gets no line. A partner
+    linking projects alone runs the release its manifest records. A profile
+    whose manifest cannot be read records no link that could be read either,
+    so it is not listed.
+
+    Args:
+        profile_name: This run's profile display name.
+        release_owner: The profile whose own release this run's profile runs
+            (itself, or its content source), or None for the machine's
+            binary.
+        link_spec: This run's links.
+        link_source: The profile this run links from, or None.
+        installed: The installed profiles (installed_profiles()).
+
+    Returns:
+        One line per link (shared_history_line()), the link this run makes
+        first.
+    """
+    this_runs = claude_code_run_text(profile_name, release_owner) if release_owner is not None else None
+    lines: list[str | None] = []
+    if link_source is not None and SESSIONS_PROFILE_DIR in link_spec.dirs and not link_spec.links_content:
+        lines.append(shared_history_line(
+            profile_name, this_runs, link_source.name, manifest_claude_code_run(link_source.name, link_source.manifest),
+        ))
+    for profile in installed:
+        record = manifest_link(profile.manifest)
+        if (
+            record is None or profile.name.casefold() == profile_name.casefold()
+            or SESSIONS_PROFILE_DIR not in [str(entry) for entry in cast(list[object], record['dirs'])]
+            or str(record.get('source') or LINK_SOURCE_BASE).casefold() != profile_name.casefold()
+            or content_link_source(profile.manifest) is not None
+        ):
+            continue
+        lines.append(shared_history_line(
+            profile.name, manifest_claude_code_run(profile.name, profile.manifest), profile_name, this_runs,
+        ))
+    return [line for line in lines if line is not None]
 
 
 def dependent_run_snapshot(profile: InstalledProfile, *, source_commands: frozenset[str] | None) -> dict[str, Any]:
@@ -26758,6 +29597,11 @@ class SourceRefresh(NamedTuple):
             snapshot whose digest is ``digest``; the commands this run leaves
             to the source are read from it, because the source's file holds
             it only once the refresh ran.
+        skip_install_variable: CLAUDE_CODE_TOOLBOX_SKIP_INSTALL when it turns
+            --skip-install on for this run and every run of its shell
+            (skip_install_variable_in_effect()), so a retry that installs the
+            source's missing release names clearing it
+            (source_retry_command()); None otherwise.
     """
 
     source: str
@@ -26769,6 +29613,7 @@ class SourceRefresh(NamedTuple):
     run_all_commands: bool
     remove_leftovers: bool
     snapshot: dict[str, Any]
+    skip_install_variable: str | None = None
 
     def covered_profiles(self) -> list[str]:
         """Name the profiles the refresh rewrites to this run's configuration: the source, then its other dependents."""
@@ -26801,16 +29646,48 @@ class SourceRefresh(NamedTuple):
         ]
 
     def retry_command(self, profile: str) -> str:
-        """Name the command that retries the source, or a dependent its run left behind, as the refresh ran it.
+        """Name the command that retries a dependent the source's run left behind.
+
+        A dependent leaves the install of Claude Code to its source's run,
+        which the refresh performed, so the retry is the dependent's own
+        run, with neither --skip-install nor a clearing.
 
         Args:
-            profile: The source's or the dependent's display name.
+            profile: The dependent's display name.
 
         Returns:
             ``--profile NAME``, with ``--remove-leftovers`` when the refresh
             ran with it, so the retry removes the leftovers too.
         """
         return f'--profile {profile}' + (f' {REMOVE_LEFTOVERS_FLAG}' if self.remove_leftovers else '')
+
+    def source_retry_command(self) -> str:
+        """Name the command that retries the source's run.
+
+        The retry runs the source as the refresh ran it, its --skip-install
+        included, so it does no work the failed run skipped. When the
+        configuration the refresh installs gives the source a Claude Code
+        release of its own (runs_profile_release()) and the source's file is
+        missing or does not run, the retry is instead the run that installs
+        that release: without --skip-install, after clearing
+        CLAUDE_CODE_TOOLBOX_SKIP_INSTALL when that variable turned the skip
+        on, because it would skip the install again in this shell.
+
+        Returns:
+            ``--profile SOURCE``, then ``--skip-install`` for a retry as the
+            refresh ran, ``--remove-leftovers`` when the refresh ran with it,
+            and the clearing for a retry that installs the release.
+        """
+        installs_release = (
+            runs_profile_release(self.snapshot)
+            and probe_profile_release(profile_release_binary(self.directory)) is None
+        )
+        return (
+            f'--profile {self.source}'
+            + (' --skip-install' if self.skip_install and not installs_release else '')
+            + (f' {REMOVE_LEFTOVERS_FLAG}' if self.remove_leftovers else '')
+            + (skip_install_clearing(self.skip_install_variable) if installs_release else '')
+        )
 
     def elevation_reasons(
         self, home_dir: Path, profile_names: Iterable[str], *, node_upgrade: 'NodeUpgradePlan | None' = None,
@@ -26819,8 +29696,9 @@ class SourceRefresh(NamedTuple):
 
         The source's run starts with ``--no-admin``, because the dependent's
         run decides elevation for both: its Claude Code install unless
-        ``--skip-install``, the Node.js upgrade of its Step 5, and every
-        command of the refreshed snapshot.
+        ``--skip-install`` (the machine's binary, or for a snapshot with
+        claude-code-binary: profile a missing Git for Windows), the Node.js
+        upgrade of its Step 5, and every command of the refreshed snapshot.
 
         Args:
             home_dir: The user's home directory.
@@ -26836,6 +29714,7 @@ class SourceRefresh(NamedTuple):
             self.snapshot, source=self.source, directory=self.directory, home_dir=home_dir,
             profile_names=profile_names,
         )
+        config[CLAUDE_CODE_BINARY_KEY] = self.snapshot.get(CLAUDE_CODE_BINARY_KEY)
         return admin_elevation_reasons(
             config, argparse.Namespace(skip_install=self.skip_install), node_upgrade=node_upgrade,
         )
@@ -26936,6 +29815,7 @@ def resolve_dependent_configuration(
         bool(args.run_all_commands),
         bool(args.remove_leftovers),
         candidate,
+        skip_install_variable_in_effect(),
     )
     warning(f'Profile "{source.name}" is stale: {refresh.reason_text()}; it is refreshed before this profile installs')
     # The snapshot the refreshed source records, shaped as a run by name
@@ -26952,8 +29832,9 @@ def refresh_source_profile(refresh: SourceRefresh, this_profile: str) -> int:
     The child runs ``--profile SOURCE --yes --child-run --for-dependent
     THIS [--skip-install] --no-admin [--run-all-commands]
     [--remove-leftovers]`` through the same program this run started from,
-    with the environment child_run_environment() builds: ``--child-run``
-    because this run reports on the profiles the refresh covers,
+    with the environment child_run_environment() builds (which keeps
+    CLAUDE_CODE_TOOLBOX_SKIP_INSTALL beside a forwarded --skip-install):
+    ``--child-run`` because this run reports on the profiles the refresh covers,
     ``--for-dependent`` so the source's Step 24 refreshes its other
     dependents and leaves this profile to install itself, the parent's
     ``--skip-install`` so the binary is installed where the parent would
@@ -26976,7 +29857,8 @@ def refresh_source_profile(refresh: SourceRefresh, this_profile: str) -> int:
     print(f'{Colors.CYAN}=== Source profile {refresh.source} ==={Colors.NC}')
     try:
         return subprocess.run(
-            [*launch, *refresh.child_arguments(this_profile)], env=child_run_environment(), check=False,
+            [*launch, *refresh.child_arguments(this_profile)],
+            env=child_run_environment(skip_install=refresh.skip_install), check=False,
         ).returncode
     except OSError as e:
         error(f'Cannot start the run of profile "{refresh.source}": {e}')
@@ -27142,11 +30024,15 @@ def refresh_all_elevation_reasons(profiles: list[InstalledProfile], args: argpar
 
     Elevation is decided once, in the parent: a child relaunched through
     UAC opens its own window and exits 0, so the parent would report it as
-    refreshed while it still runs. Without --skip-install every profile
-    installs Claude Code, which needs elevation; with it, each profile's
-    resolved-config.yaml decides, and a profile whose snapshot cannot be
-    read counts as needing it. A profile's daily update job counts only
-    when its run would register, re-register or remove it: the plan is
+    refreshed while it still runs. Without --skip-install a profile of the
+    machine's binary installs that binary, which needs elevation, and so
+    does a profile whose resolved-config.yaml cannot be read; otherwise each
+    profile's snapshot decides, where a profile with claude-code-binary:
+    profile installs its own release, which needs elevation only for a
+    missing Git for Windows (a profile that runs its source's release adds
+    nothing its source does not). A profile whose snapshot cannot be read
+    under --skip-install counts as needing it. A profile's daily update job
+    counts only when its run would register, re-register or remove it: the plan is
     decided here from the snapshot, the manifest and the job record, the
     way the child's own run decides it, so an unchanged job prompts for
     nothing. The machine has one Node.js, so it is checked once, for the
@@ -27166,13 +30052,15 @@ def refresh_all_elevation_reasons(profiles: list[InstalledProfile], args: argpar
     """
     if args.no_admin or args.dry_run or platform.system() != 'Windows' or is_admin():
         return []
-    if not args.skip_install:
+    snapshots = [(profile, read_resolved_config_snapshot(profile.directory)) for profile in profiles]
+    if not args.skip_install and any(
+        snapshot is None or not runs_profile_release(snapshot) for _profile, snapshot in snapshots
+    ):
         return admin_elevation_reasons({}, args)
     reasons: list[str] = []
     scheduler_platform = default_scheduler_platform()
     node_upgrade: NodeUpgradePlan | None = None
-    for profile in profiles:
-        snapshot = read_resolved_config_snapshot(profile.directory)
+    for profile, snapshot in snapshots:
         if snapshot is None or validate_auto_update(snapshot):
             reasons.append(
                 f'Profile "{profile.name}": {RESOLVED_CONFIG_FILENAME} is missing or unreadable, '
@@ -27309,6 +30197,37 @@ def profile_leftovers_lines(
     return lines
 
 
+def failed_profile_retry(profile: InstalledProfile, *, skip_install: bool, remove_leftovers: bool) -> str:
+    """Name what retries a profile whose --profile all child failed.
+
+    The retry runs the profile as its child ran, --skip-install included,
+    so it does no work the failed run skipped. A profile whose manifest
+    records a Claude Code release whose file is now missing or does not run
+    (missing_release_owner()) is retried instead by the run that installs
+    that release: the profile's own, or the source's for a profile that
+    links its content, whose Step 24 refreshes the profile too. That run
+    goes without --skip-install, after clearing CLAUDE_CODE_TOOLBOX_SKIP_INSTALL
+    while the variable is 1, because it would skip the install again in
+    this shell.
+
+    Args:
+        profile: The failed profile, read again after its child ran.
+        skip_install: Whether the children ran with --skip-install.
+        remove_leftovers: Whether the children ran with --remove-leftovers.
+
+    Returns:
+        The retry, after the report's ``failed (exit code N); ``.
+    """
+    leftovers = f' {REMOVE_LEFTOVERS_FLAG}' if remove_leftovers else ''
+    owner = missing_release_owner(profile.directory)
+    if owner is None:
+        return f'retry with --profile {profile.name}' + (' --skip-install' if skip_install else '') + leftovers
+    install = f'retry with --profile {owner}{leftovers}{skip_install_clearing(skip_install_variable_in_effect())}'
+    if owner == profile.name:
+        return install
+    return f'the Claude Code release of its source "{owner}" is missing or does not run: {install}'
+
+
 def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = False) -> int:
     """Re-run every installed profile, the base first, each in its own child run.
 
@@ -27322,9 +30241,15 @@ def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = F
     --no-admin (a dry run forwards the parent's --no-admin instead, so each
     child still prints what a real run would elevate for), then the
     parent's --run-all-commands and --remove-leftovers, which the child's
-    environment lost with their twins. The report at the end names each
+    environment lost with their twins. A content dependent's child also
+    gets, after --child-run, one --pending-profile NAME per other content
+    dependent of its source (fellow_dependents()): each of them takes the
+    source's configuration in this command, so the child leaves their
+    recorded pins and their copies of the update controls to their own
+    runs. The report at the end names each
     profile with its result and the --profile command that retries a
-    failed one, and, except after a dry run, what the profile's manifest
+    failed one (failed_profile_retry()),
+    and, except after a dry run, what the profile's manifest
     records about its leftovers (profile_leftovers_lines()); a parent
     relaunched through UAC then holds its window under the success or
     errors banner until Enter, because that window closes when the process
@@ -27420,23 +30345,25 @@ def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = F
             return 0
     # A child never decides elevation for itself: the parent did, so a
     # child that relaunched through UAC could only exit 0 unobserved
-    child_flags = ['--yes', CHILD_RUN_FLAG]
-    for flag, present in (
-        ('--dry-run', args.dry_run),
-        ('--skip-install', args.skip_install),
-        ('--no-admin', args.no_admin or not args.dry_run),
-        (RUN_ALL_COMMANDS_FLAG, args.run_all_commands),
-        (REMOVE_LEFTOVERS_FLAG, args.remove_leftovers),
-    ):
-        if present:
-            child_flags.append(flag)
+    run_flags = [
+        flag for flag, present in (
+            ('--dry-run', args.dry_run),
+            ('--skip-install', args.skip_install),
+            ('--no-admin', args.no_admin or not args.dry_run),
+            (RUN_ALL_COMMANDS_FLAG, args.run_all_commands),
+            (REMOVE_LEFTOVERS_FLAG, args.remove_leftovers),
+        ) if present
+    ]
     launch = [sys.executable, *_elevation_launch_args(__name__, sys.argv[0])]
-    env = child_run_environment()
+    env = child_run_environment(skip_install=bool(args.skip_install))
     # A child's leftovers record counts as this run's only when written
     # after this moment
     started_at = datetime.now(UTC)
     results: list[tuple[InstalledProfile, int]] = []
     for profile in profiles:
+        child_flags = [
+            '--yes', CHILD_RUN_FLAG, *pending_profile_arguments(fellow_dependents(profiles, profile)), *run_flags,
+        ]
         print()
         print(f'{Colors.CYAN}=== Profile {profile.name} ==={Colors.NC}')
         try:
@@ -27448,13 +30375,15 @@ def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = F
     print()
     print(f'{Colors.YELLOW}Profiles refreshed:{Colors.NC}')
     failed = 0
-    retry_flags = f' {REMOVE_LEFTOVERS_FLAG}' if args.remove_leftovers else ''
     for profile, code in results:
         if code == 0:
             print(f'   * {profile.name}: ok')
         else:
             failed += 1
-            print(f'   * {profile.name}: failed (exit code {code}); retry with --profile {profile.name}{retry_flags}')
+            retry = failed_profile_retry(
+                profile, skip_install=bool(args.skip_install), remove_leftovers=bool(args.remove_leftovers),
+            )
+            print(f'   * {profile.name}: failed (exit code {code}); {retry}')
         # A dry run's children write nothing, so their manifests say
         # nothing about this run
         if not args.dry_run:
@@ -27600,14 +30529,19 @@ def main() -> None:
     parser.add_argument(
         RUN_ALL_COMMANDS_FLAG,
         action='store_true',
-        help='In a profile that links content from another profile, install Claude Code, the IDE extension and '
-        'Node.js and run every dependency command in this run too, instead of leaving the work the source '
-        "profile's run does for the machine to that run; --profile all, a source's refresh of its dependents "
-        'and the refresh of a stale source hand it to every profile they run',
+        help='In a profile that links content from another profile, do in this run too the work the source '
+        "profile's run does for the machine: install Node.js, run every dependency command, and install Claude "
+        'Code and the IDE extension, except when the source runs a Claude Code release of its own '
+        "(claude-code-binary: profile): then this profile keeps running the source's release file and installs "
+        "neither; --profile all, a source's refresh of its dependents and the refresh of a stale source hand it "
+        'to every profile they run',
     )
     parser.add_argument(CHILD_RUN_FLAG, dest='child_run', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument(SCHEDULED_RUN_FLAG, dest='scheduled_run', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument(FOR_DEPENDENT_FLAG, dest='for_dependent', type=str, metavar='NAME', help=argparse.SUPPRESS)
+    parser.add_argument(
+        PENDING_PROFILE_FLAG, dest='pending_profiles', action='append', type=str, metavar='NAME', help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
     resolve_args(args)
 
@@ -27885,6 +30819,20 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             primary_command_name, config.get('user-settings'),
         )
 
+        # A claude-code-binary the run cannot honor is refused here, before
+        # any prompt, request or write: a value other than machine or
+        # profile, and a profile that is to run its own release on a base
+        # run, with a version the release channel does not name, a release
+        # that cannot keep itself from updating, or an update control
+        # user-settings.env switches off
+        release_refusals = claude_code_binary_errors(config) or profile_release_refusals(
+            config, isolated=bool(primary_command_name),
+        )
+        if release_refusals:
+            for err in release_refusals:
+                error(err)
+            sys.exit(1)
+
         # An isolated run keeps every path that names the base config home
         # inside its own profile. The rerooter is built as soon as the
         # target directory is known, because the leftovers below compare the
@@ -27967,6 +30915,10 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 planned=planned_records(
                     config, target_config_dir, claude_dir=home_dir / '.claude', reroot=reroot,
                     base=not primary_command_name,
+                    release_binary=(
+                        profile_release_binary(target_config_dir)
+                        if runs_profile_release(config) and dependent_of is None else None
+                    ),
                 ),
                 live=pre_consent_live,
                 claude_dir=home_dir / '.claude',
@@ -28079,9 +31031,11 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         rerooted_paths = reroot.apply(config, deselected) if reroot is not None else []
 
         # A run that links content shares the machine with its source, whose
-        # run installs the binary, the IDE extension, Node.js and the tools
-        # once for every profile: this run leaves that work to the source
-        # unless --run-all-commands asks for it. The shared dependency
+        # run installs Node.js and the tools once for the machine, and the
+        # Claude Code both profiles run: the machine's binary with its IDE
+        # extension, or the source's own release. This run leaves that work
+        # to the source unless --run-all-commands asks for it (a source's own
+        # release stays the source's even then). The shared dependency
         # commands come out of the lists here, before the elevation reasons,
         # the summary and Step 6 read them; a command rewritten into this
         # profile is this profile's own and stays. Only a profile that links
@@ -28136,6 +31090,55 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             scheduled_run=args.scheduled_run,
         )
 
+        # The release of a profile that runs its own Claude Code release,
+        # settled once before the elevation gate and the summary: a probe of
+        # the release the profile holds, then the latest pointer and the
+        # manifest of a release Step 1 downloads. A profile that links
+        # content runs its source's release, which the source's manifest
+        # records (read again after a refresh of the source this run starts
+        # first), and --skip-install downloads nothing, so neither asks the
+        # release channel
+        profile_mode = runs_profile_release(config)
+        owns_profile_release = profile_mode and dependent_of is None
+        # The profile whose release file this profile runs in profile mode
+        # (itself, or the source it links content from), and the words the
+        # controls lines of such a run name that release with
+        release_owner = dependent_of.name if dependent_of is not None else profile_name
+        runs_text = claude_code_run_text(profile_name, release_owner)
+        source_release: ProfileReleaseRecord | None = None
+        if profile_mode and dependent_of is not None and source_refresh is None:
+            try:
+                source_release = source_release_record(dependent_of, profile_name=profile_name)
+            except ProfileReleaseError as exc:
+                error(str(exc))
+                sys.exit(1)
+        profile_release: ProfileReleasePlan | None = None
+        if owns_profile_release and not args.skip_install:
+            gcs_platform = _get_gcs_platform_path()
+            if gcs_platform is None:
+                error('This machine has no Claude Code release build to install; set claude-code-binary: machine')
+                sys.exit(1)
+            try:
+                profile_release = plan_profile_release(
+                    normalized_claude_code_version(config.get('claude-code-version')),
+                    profile_release_binary(target_config_dir),
+                    profile_name=profile_name,
+                    platform_path=gcs_platform[0],
+                    fetch=release_channel_fetcher(CertificateFallbackOpener()),
+                )
+            except ProfileReleaseError as exc:
+                error(str(exc))
+                sys.exit(1)
+            # A release another full profile already holds, verified against
+            # the channel's manifest, is linked by Step 1 instead of
+            # downloaded again; without the manifest nothing can be verified
+            if profile_release.installs and profile_release.download is not None:
+                release_link = find_release_to_link(
+                    profile_release.download, home_dir=home_dir, profile_name=profile_name,
+                )
+                if release_link is not None:
+                    profile_release = replace(profile_release, link=release_link)
+
         # What Step 5 does with the one Node.js of the machine, decided once
         # before the elevation gate (an upgrade of the machine-wide Windows
         # installation needs an elevated run) and the summary, which names
@@ -28149,9 +31152,11 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
 
         # Relaunch elevated on Windows when this configuration needs admin
         # rights. The refresh of a stale source starts with --no-admin, so
-        # this run decides elevation for the source's run too
+        # this run decides elevation for the source's run too. A profile that
+        # runs its source's own release starts no installer at all
         request_admin_elevation_if_needed(
-            config, args, skip_install=skip_claude_install, scheduled_update=scheduled_update_plan,
+            config, args, skip_install=skip_claude_install or (profile_mode and not owns_profile_release),
+            scheduled_update=scheduled_update_plan,
             node_upgrade=node_upgrade_plan if runs_nodejs_step else None,
             source_refresh_reasons=(
                 source_refresh.elevation_reasons(
@@ -28198,18 +31203,26 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         elif claude_code_version is not None:
             info(f'Claude Code version specified: {claude_code_version} (will install latest available)')
 
+        # The version this run pins on the machine's Claude Code binary: a
+        # profile that runs its own release pins nothing there, whatever its
+        # claude-code-version names
+        machine_pin = None if profile_mode else claude_code_version_normalized
+
         # Set process env early to prevent CLI auto-install during installation
-        if claude_code_version_normalized is not None:
+        if machine_pin is not None:
             os.environ[IDE_SKIP_AUTO_INSTALL_KEY] = IDE_SKIP_AUTO_INSTALL_VALUE
 
         # What this run leaves to its source, named in the summaries and at
-        # each step it skips; None for every run that does its own work
+        # each step it skips; None for every run that does its own work. A
+        # profile that runs its source's own release uses no machine binary
+        # and no IDE extension the source's run would install for it
         source_work: SourceWork | None = None
         if dependent_of is not None and leaves_work_to_source:
             source_work = SourceWork(
                 dependent_of.name,
                 tuple(commands_left_to_source),
-                pinned_version=claude_code_version_normalized,
+                machine_binary=not profile_mode,
+                pinned_version=machine_pin,
                 install_nodejs=bool(config.get('install-nodejs')),
             )
 
@@ -28220,26 +31233,42 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             user_settings, global_config=global_config,
         )
 
-        # The machine has one Claude Code binary, so the auto-update and
-        # IDE extension controls that hold it at a pinned version are
-        # machine-global. Read the profile manifests once to learn whether
-        # any OTHER installed profile still pins a version; while one does,
-        # this run keeps the controls in place instead of removing them. The
-        # stale source this run refreshes first, and the dependents that
-        # refresh covers, are rewritten to this configuration's pin before
-        # this profile installs, so their recorded pins are not read.
+        # The controls that hold the machine's Claude Code binary at a pinned
+        # version are machine-global, because every profile that runs neither a
+        # release of its own nor its source's runs that binary. Read the
+        # profile manifests once to learn whether any OTHER installed profile
+        # still pins a version; while one does, this run keeps the controls in
+        # place instead of removing them. The stale source this run refreshes
+        # first, and the dependents that refresh covers, are rewritten to this
+        # configuration's pin before this profile installs; this profile's own
+        # content dependents take its configuration in its Step 24, or in runs
+        # of their own when a --profile all run started this one; the dependent
+        # whose run refreshes its stale source (--for-dependent in the source's
+        # run) installs itself once that run returns; and a dependent a
+        # source's Step 24 or --profile all starts is told every other profile
+        # the command reinstalls from the same configuration
+        # (--pending-profile). Their recorded pins are not read. They settle
+        # their own files in their own runs, so neither the summary nor Step 16
+        # lists a stale control in them, except that Step 16 reads the files of
+        # the stale source and its other dependents, whose runs end before it.
+        settled_later = [
+            *(profile.name for profile in dependents),
+            *([args.for_dependent] if args.for_dependent is not None else []),
+            *(args.pending_profiles or []),
+        ]
+        rewritten_profiles = [*settled_later, *(source_refresh.covered_profiles() if source_refresh is not None else [])]
         profile_pin_scan = _other_profile_pins(
-            get_real_user_home(), primary_command_name,
-            pending=frozenset(source_refresh.covered_profiles()) if source_refresh is not None else frozenset(),
+            get_real_user_home(), primary_command_name, pending=frozenset(rewritten_profiles),
         )
         other_profile_pinned = profile_pin_scan.other_profile_pinned
-        machine_pinned = claude_code_version_normalized is not None or other_profile_pinned
-        if claude_code_version_normalized is None and other_profile_pinned:
+        machine_pinned = machine_pin is not None or other_profile_pinned
+        if machine_pin is None and other_profile_pinned:
             info(_pinned_elsewhere_message(profile_pin_scan))
         # Only an unpinned run that installs next to a pinned profile needs to
         # know what is installed, so the probe does not run a binary on any
-        # other run.
-        claude_install_decision = _decide_claude_install(
+        # other run. A profile that runs a release of its own leaves the
+        # machine's binary as it is, so it decides nothing about it.
+        claude_install_decision = None if profile_mode else _decide_claude_install(
             claude_code_version_normalized,
             profile_pin_scan,
             installed_version=(
@@ -28249,41 +31278,56 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             ),
         )
 
-        # Apply automatic auto-update settings based on version pinning
-        (
-            global_config,
-            user_settings,
-            os_env_variables,
-            auto_update_warnings,
-            auto_injected_items,
-        ) = apply_auto_update_settings(
-            claude_code_version_normalized,
-            global_config,
-            user_settings,
-            os_env_variables,
-            other_profile_pinned=other_profile_pinned,
-        )
-        for warn_msg in auto_update_warnings:
+        if profile_mode:
+            # The release the profile runs, its own or its source's, is held
+            # by the profile's own files alone; toward the machine the run is
+            # an unpinned one
+            (
+                global_config,
+                user_settings,
+                os_env_variables,
+                control_warnings,
+                auto_injected_items,
+            ) = apply_profile_release_settings(
+                global_config,
+                user_settings,
+                os_env_variables,
+                other_profile_pinned=other_profile_pinned,
+                runs=runs_text,
+            )
+        else:
+            # Apply automatic auto-update settings based on version pinning
+            (
+                global_config,
+                user_settings,
+                os_env_variables,
+                control_warnings,
+                auto_injected_items,
+            ) = apply_auto_update_settings(
+                claude_code_version_normalized,
+                global_config,
+                user_settings,
+                os_env_variables,
+                other_profile_pinned=other_profile_pinned,
+            )
+            # Apply automatic IDE extension auto-install settings based on version pinning
+            (
+                global_config,
+                user_settings,
+                os_env_variables,
+                ide_ext_warnings,
+                ide_ext_auto_injected,
+            ) = apply_ide_extension_settings(
+                claude_code_version_normalized,
+                global_config,
+                user_settings,
+                os_env_variables,
+                other_profile_pinned=other_profile_pinned,
+            )
+            control_warnings.extend(ide_ext_warnings)
+            auto_injected_items.extend(ide_ext_auto_injected)
+        for warn_msg in control_warnings:
             warning(warn_msg)
-
-        # Apply automatic IDE extension auto-install settings based on version pinning
-        (
-            global_config,
-            user_settings,
-            os_env_variables,
-            ide_ext_warnings,
-            ide_ext_auto_injected,
-        ) = apply_ide_extension_settings(
-            claude_code_version_normalized,
-            global_config,
-            user_settings,
-            os_env_variables,
-            other_profile_pinned=other_profile_pinned,
-        )
-        for warn_msg in ide_ext_warnings:
-            warning(warn_msg)
-        # Merge auto-injected items from both auto-update and IDE extension management
-        auto_injected_items.extend(ide_ext_auto_injected)
 
         # A linked skills/ directory belongs to the source profile, so the
         # claude.ai skill sync of this profile is switched off
@@ -28430,11 +31474,18 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         plan.files_to_download = [
             cast(dict[str, Any], entry) for entry in downloads_to_process if isinstance(entry, dict)
         ]
-        plan.claude_code_version = claude_install_decision.version
-        plan.keep_installed_claude = claude_install_decision.kept
-        plan.claude_install_reason = claude_install_decision.reason
-        if claude_install_decision.note_is_warning:
-            plan.claude_install_warning = claude_install_decision.note
+        if claude_install_decision is not None:
+            plan.claude_code_version = claude_install_decision.version
+            plan.keep_installed_claude = claude_install_decision.kept
+            plan.claude_install_reason = claude_install_decision.reason
+            if claude_install_decision.note_is_warning:
+                plan.claude_install_warning = claude_install_decision.note
+        plan.runs_own_release = profile_mode
+        plan.profile_release = profile_release
+        if profile_mode and dependent_of is not None:
+            plan.source_release_line = source_release_line(
+                dependent_of.name, source_release, profile_release_binary(dependent_of.directory),
+            )
         plan.rerooted_paths = rerooted_paths
         plan.scheduled_update = scheduled_update_plan
         plan.last_scheduled_run = last_scheduled_run_line(scheduler_platform, scheduled_update_plan.name)
@@ -28448,11 +31499,22 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         plan.run_all_commands = args.run_all_commands
         plan.node_upgrade = node_upgrade_plan if runs_nodejs_step else None
 
-        # A pin holds or moves the one binary the other installed profiles
+        # A pin holds or moves the machine binary, which the other installed
+        # profiles that run neither a release of their own nor their source's
         # use, so the summary names them; the installed version is probed
-        # only when the pin has other profiles to affect
-        other_profile_names = [profile.name for profile in installed if profile.name != profile_name]
-        if claude_code_version_normalized is not None:
+        # only when the pin has other profiles to affect. The release of a
+        # profile that runs its own is no machine pin. The stale source this
+        # run refreshes first and the dependents that refresh covers take
+        # this run's configuration, and so do the profiles the same command
+        # reinstalls from it in runs of their own -- this profile's content
+        # dependents and the ones --for-dependent and --pending-profile name
+        # -- which then run what this run runs: the machine binary when this
+        # run does, whatever release they record now.
+        rewritten = list(source_refresh.covered_profiles()) if source_refresh is not None else []
+        if not profile_mode:
+            rewritten += settled_later
+        other_profile_names = machine_binary_profiles(installed, this_profile=profile_name, pending=rewritten)
+        if claude_code_version_normalized is not None and not profile_mode:
             plan.pin_effect = pin_effect_line(
                 claude_code_version_normalized,
                 _installed_claude_version() if other_profile_names and not skip_claude_install else None,
@@ -28468,22 +31530,27 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         pre_consent_profile_dir = target_config_dir if primary_command_name else None
         os_level_env, _ = partition_os_env_variables(os_env_variables or {}, isolated=bool(primary_command_name))
         if primary_command_name:
-            # Step 2 installs the extension only for a pinned run without
-            # --skip-install; detection is read-only, so the summary can name
-            # the IDEs Step 2 will write into
-            step_2_runs = claude_code_version_normalized is not None and not skip_claude_install
+            # Step 2 installs the extension only for a pinned run of the
+            # machine's binary without --skip-install; detection is
+            # read-only, so the summary can name the IDEs Step 2 will write
+            # into. A profile that runs a release of its own writes no
+            # machine binary, installMethod, pin or IDE extension; the
+            # installer it starts only prepares the machine.
+            step_2_runs = claude_code_version_normalized is not None and not skip_claude_install and not profile_mode
             plan.machine_wide_writes = collect_machine_wide_writes(
                 profile_dir=target_config_dir,
                 command_names=command_names or [],
-                skip_install=skip_claude_install,
-                install_version=claude_install_decision.version,
-                keep_installed=claude_install_decision.kept,
-                pinned_version=claude_code_version_normalized,
+                skip_install=skip_claude_install or claude_install_decision is None,
+                install_version=claude_install_decision.version if claude_install_decision is not None else None,
+                keep_installed=claude_install_decision.kept if claude_install_decision is not None else False,
+                pinned_version=None if profile_mode else claude_code_version_normalized,
+                installer_preparation=owns_profile_release and not args.skip_install,
                 ide_clis=[name for name, _ in _detect_vscode_family_ides()] if step_2_runs else [],
                 os_level_env=os_level_env,
                 mcp_servers=plan.mcp_servers,
                 files_to_download=plan.files_to_download,
                 has_dependency_commands=bool(plan.dependency_commands),
+                machine_binary_users=format_machine_binary_users(profile_name, other_profile_names),
                 pin_effect=plan.pin_effect,
                 scheduled_update=scheduled_update_plan,
                 node_upgrade=plan.node_upgrade,
@@ -28500,6 +31567,14 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             plan.files_to_download, config_source, base_url,
             home_dir=get_real_user_home(), this_identity=this_identity, this_profile=profile_name,
         )
+        # A projects link shares this profile's sessions with another
+        # profile, and a release of its own at either end can make the two
+        # run different releases
+        plan.shared_history_warnings = shared_history_warnings(
+            profile_name,
+            release_owner if profile_mode else None,
+            link_spec=link_spec, link_source=link_source, installed=installed,
+        )
         plan.account_key_warnings = account_key_deletion_warnings(
             global_config,
             global_config_target_file(pre_consent_profile_dir),
@@ -28510,6 +31585,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             profile_dir=pre_consent_profile_dir,
             machine_pinned=machine_pinned,
             user_declared_keys=user_declared_control_keys,
+            refreshed=rewritten_profiles,
         )
         plan.leftovers = leftover_report
         plan.remove_leftovers = remove_leftovers
@@ -28564,7 +31640,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                     f'profile "{profile_name}" was not installed.',
                 )
                 info(
-                    f'Retry the source with {source_refresh.retry_command(source_refresh.source)}, '
+                    f'Retry the source with {source_refresh.source_retry_command()}, '
                     'then run this command again.',
                 )
                 sys.exit(1)
@@ -28589,7 +31665,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                         f'Its run could not refresh: {", ".join(source_refresh_failures)}',
                     )
                 for name in source_refresh_failures:
-                    info(f'Retry it with {source_refresh.retry_command(name)} after this run.')
+                    info(f'Once this run ends, retry it with {source_refresh.retry_command(name)}.')
             success(
                 f'Profile "{source_refresh.source}" refreshed; installing "{profile_name}" from its '
                 f'{RESOLVED_CONFIG_FILENAME}',
@@ -28634,8 +31710,31 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
 
         # Step 1: Install Claude Code if needed (MUST be first - provides uv,
         # git bash, node). A run that leaves the install to its source only
-        # checks that the binary is present.
-        if not skip_claude_install:
+        # checks that the binary is present. A profile that runs a release
+        # of its own installs it into its bin directory (or, linking its
+        # source's content, checks the source's), and leaves the machine's
+        # binary as it is.
+        release_record: ProfileReleaseRecord | None = None
+        release_failure: str | None = None
+        if profile_mode:
+            skip_install_variable = skip_install_variable_in_effect()
+            release_record, release_failure = run_profile_release_step(
+                profile_name=profile_name,
+                requested=claude_code_version_normalized or LATEST_RELEASE_REQUEST,
+                binary=profile_release_binary(artifact_base_dir),
+                plan=profile_release,
+                source=dependent_of,
+                install_remedy=release_install_remedy(
+                    profile_name,
+                    installed_from_this_configuration=(
+                        target_manifest is not None
+                        and manifest_config_identity(target_manifest) == this_identity
+                    ),
+                    skip_install_variable=skip_install_variable,
+                ),
+                skip_install_variable=skip_install_variable,
+            )
+        elif not skip_claude_install and claude_install_decision is not None:
             if claude_install_decision.kept:
                 print(f'{Colors.CYAN}Step 1: Keeping the installed Claude Code...{Colors.NC}')
             else:
@@ -28657,7 +31756,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 )
 
             # Verify Claude Code is available
-            if not find_command('claude'):
+            if setup_claude_executable(release_record) is None:
                 error('Claude Code is not available in PATH')
                 if args.skip_install or source_work is None:
                     info('Please install Claude Code first or remove the --skip-install flag')
@@ -28668,8 +31767,14 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                     )
                 raise Exception('Claude Code not found')
 
-        # Step 2: Install IDE extensions (version-pinned)
-        if claude_code_version_normalized is not None and not skip_claude_install:
+        # Step 2: Install IDE extensions (version-pinned). A profile that runs
+        # a release of its own installs none: its launcher keeps Claude Code
+        # from installing one, and the machine's extension stays as it is.
+        if release_record is not None:
+            print()
+            runs = claude_code_run_text(profile_name, release_record.owner)
+            print(f'{Colors.CYAN}Step 2: Skipping IDE extensions (this profile runs {runs}){Colors.NC}')
+        elif claude_code_version_normalized is not None and not skip_claude_install:
             print()
             print(f'{Colors.CYAN}Step 2: Installing IDE extensions...{Colors.NC}')
             if not install_ide_extensions(claude_code_version_normalized):
@@ -28767,7 +31872,19 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # that no command installs any more is listed as a leftover, which a
         # later run given --remove-leftovers removes
         dependency_observer = dependency_entry_observer(artifact_base_dir, linked_entries)
-        dependency_failures = install_dependencies(dependencies, observer=dependency_observer)
+        # Each command's environment is composed when it starts: a profile
+        # that runs its own release runs it with that release first on PATH
+        # and the update controls set, any other profile as a session of the
+        # machine's binary, without the release directories and with the
+        # controls a session of another profile's release recorded
+        dependency_failures = install_dependencies(
+            dependencies,
+            observer=dependency_observer,
+            environment=(
+                machine_dependency_environment if release_record is None
+                else partial(dependency_environment, release_record)
+            ),
+        )
         dependency_attribution = attribute_dependency_entries(
             (target_manifest or {}).get(DEPENDENCY_ENTRIES_KEY),
             dependency_observer.runs,
@@ -28893,9 +32010,12 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             else []
         )
 
-        # Refresh PATH from registry to pick up any installation changes
+        # Refresh PATH from registry to pick up any installation changes,
+        # then resolve the Claude Code every claude command of Steps 13 and
+        # 23 starts
         if platform.system() == 'Windows':
             refresh_path_from_registry()
+        claude_executable = setup_claude_executable(release_record)
 
         # Check if any MCP server needs Node.js (npx-based stdio transport)
         # HTTP/SSE transport servers do NOT require Node.js
@@ -28922,6 +32042,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             mcp_servers, profile_mcp_config_path, nodejs_dir=nodejs_dir,
             artifact_base_dir=artifact_base_dir if primary_command_name else None,
             command_names=command_names if primary_command_name else None,
+            claude=claude_executable,
         )
         has_profile_mcp_servers = len(profile_servers) > 0
 
@@ -28947,9 +32068,12 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         # Step 15: Write global config
         print()
         print(f'{Colors.CYAN}Step 15: Writing global config...{Colors.NC}')
-        global_config = _propagate_install_method(
-            global_config, primary_command_name, auto_injected_items,
-        )
+        # A profile that runs its own release got its installMethod before the
+        # summary; the machine's recorded one describes the machine's binary
+        if not profile_mode:
+            global_config = _propagate_install_method(
+                global_config, primary_command_name, auto_injected_items,
+            )
         if global_config:
             if write_global_config(
                 global_config,
@@ -28962,13 +32086,28 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             info('No global config to write')
 
         # Step 16: Cleanup stale auto-update and IDE extension controls in
-        # this profile's own files; stale copies in other profiles are
-        # listed and left alone.
-        stale_controls_elsewhere = _run_stale_controls_cleanup(
-            machine_pinned=machine_pinned,
-            user_declared_keys=user_declared_control_keys,
-            profile_dir=isolated_config_dir,
-        )
+        # this profile's own files -- none for a profile that runs its own
+        # release, whose files hold that release; stale copies in other
+        # profiles are listed and left alone, except in the profiles this
+        # command reinstalls from this configuration in runs of their own:
+        # the content dependents of this profile, which this run's Step 24 or
+        # the --profile all run that started it reinstalls, the dependent that
+        # started this run, and the profiles --pending-profile names.
+        if profile_mode:
+            stale_controls_elsewhere = _keep_profile_release_controls(
+                machine_pinned=machine_pinned,
+                user_declared_keys=user_declared_control_keys,
+                profile_dir=isolated_config_dir,
+                runs=runs_text,
+                refreshed=settled_later,
+            )
+        else:
+            stale_controls_elsewhere = _run_stale_controls_cleanup(
+                machine_pinned=machine_pinned,
+                user_declared_keys=user_declared_control_keys,
+                profile_dir=isolated_config_dir,
+                refreshed=settled_later,
+            )
 
         # What this run wrote and chose, as Step 20 records it: a later
         # re-run reads the names and the component delta and compares the
@@ -29088,10 +32227,11 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 config_source_type=config_source_type,
                 config_source_url=config_source_url,
                 command_names=command_names or [primary_command_name],
-                claude_code_version=claude_code_version_normalized,
+                claude_code_version=None if profile_mode else claude_code_version_normalized,
                 **manifest_records,
                 **profile_records,
                 leftovers=leftovers_manifest_record(leftover_report, run_at=datetime.now(UTC).isoformat()),
+                claude_code_binary=release_record.manifest_record() if release_record is not None else None,
             )
 
             # Step 21: Create launcher script
@@ -29104,6 +32244,9 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 prompt_filename = Path(clean_prompt).name
             launcher_result = create_launcher_script(
                 artifact_base_dir, primary_command_name, prompt_filename, mode, has_profile_mcp_servers,
+                claude_binary=(
+                    ProfileBinary(release_record.path, release_record.owner) if release_record is not None else None
+                ),
             )
 
             # Step 22: Register global command(s); the wrappers of aliases the
@@ -29154,6 +32297,8 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                     skills_dir=skills_dir,
                     hooks_dir=hooks_dir,
                     is_isolated=True,
+                    claude=claude_executable,
+                    config_dir=artifact_base_dir,
                     linked_entries=linked_entries,
                 )
             leftover_removal = run_leftovers_step(
@@ -29171,6 +32316,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 claude_dir=claude_user_dir,
                 manifest_path=artifact_base_dir / MANIFEST_FILENAME,
                 run_at=datetime.now(UTC).isoformat(),
+                claude=claude_executable,
                 failed_commands=frozenset(dependency_failures),
             )
 
@@ -29333,6 +32479,8 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                     skills_dir=skills_dir,
                     hooks_dir=hooks_dir,
                     is_isolated=False,
+                    claude=claude_executable,
+                    config_dir=None,
                 )
             leftover_removal = run_leftovers_step(
                 leftover_report,
@@ -29349,6 +32497,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                 claude_dir=claude_user_dir,
                 manifest_path=claude_user_dir / MANIFEST_FILENAME,
                 run_at=datetime.now(UTC).isoformat(),
+                claude=claude_executable,
                 failed_commands=frozenset(dependency_failures),
             )
 
@@ -29375,7 +32524,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         dependent_failures = [result for result in dependent_results if result.code != 0]
         leftover_failures = leftover_removal.failed() if leftover_removal is not None else []
         if (
-            download_failures or node_step.failure or dependency_failures or hook_environments.failed
+            release_failure or download_failures or node_step.failure or dependency_failures or hook_environments.failed
             or dependent_failures or source_refresh_code or scheduled_update_failure or leftover_failures
         ):
             print()
@@ -29383,6 +32532,11 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             print(f'{Colors.RED}              Setup Completed with Errors{Colors.NC}')
             print(f'{Colors.RED}========================================================================{Colors.NC}')
             print()
+            if release_failure:
+                error('The Claude Code installer of this profile failed:')
+                error(f'  - {release_failure}')
+                error(f'    retry with --profile {profile_name}')
+                print()
             if download_failures:
                 error('The following resources failed to download:')
                 for failure in download_failures:
@@ -29425,7 +32579,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
                     f'The run of profile "{source_refresh.source}" that refreshed the source of this profile ended '
                     f'with exit code {source_refresh_code}.',
                 )
-                error(f'Review its output above, then retry it with {source_refresh.retry_command(source_refresh.source)}.')
+                error(f'Review its output above, then retry it with {source_refresh.source_retry_command()}.')
                 print()
             if dependent_failures or source_refresh_failures:
                 assert source_refresh is not None or not source_refresh_failures
@@ -29480,11 +32634,15 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
 
         print(f'{Colors.YELLOW}Summary:{Colors.NC}')
         print(f'   * Environment: {environment_name}')
-        if args.skip_install:
+        if release_record is not None:
+            claude_install_status = profile_release_status(
+                release_record, profile_name=profile_name, skipped=bool(args.skip_install),
+            )
+        elif args.skip_install:
             claude_install_status = 'Skipped'
         elif source_work is not None:
             claude_install_status = f'Skipped (left to source profile "{source_work.source}")'
-        elif claude_install_decision.kept:
+        elif claude_install_decision is not None and claude_install_decision.kept:
             claude_install_status = (
                 f'Kept at {claude_install_decision.version} ({claude_install_decision.reason})'
             )
@@ -29493,12 +32651,13 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         print(f'   * Claude Code installation: {claude_install_status}')
         # Under --yes nobody reads the installation summary before the run,
         # so the closing lines repeat what this run left to its source
-        if source_work is not None:
+        source_rows = source_work_rows(source_work) if source_work is not None else []
+        if source_work is not None and source_rows:
             print(
                 f'   * Left to source profile "{source_work.source}" (pass {RUN_ALL_COMMANDS_FLAG} to run them in '
                 'this profile):',
             )
-            for row in source_work_rows(source_work):
+            for row in source_rows:
                 print(f'       - {row}')
         if node_step.line:
             print(f'   * {node_step.line}')

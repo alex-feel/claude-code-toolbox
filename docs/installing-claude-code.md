@@ -56,6 +56,8 @@ The GCS direct download selects the binary matching the host platform and archit
 
 Every GCS download is verified against the release manifest (`{version}/manifest.json` in the same GCS bucket), which lists the expected SHA-256 checksum and exact byte size for each platform binary. Verification fails closed: if the manifest cannot be fetched, or the downloaded file's size or checksum does not match, the download is rejected and the temporary file is deleted. After installation, the installer additionally runs `claude --version` on the installed binary (on the native-installer and GCS paths across all platforms); a binary that exists but cannot execute fails verification and triggers the recovery chain or the next fallback method.
 
+On Windows a running Claude Code session keeps its binary from being replaced. The installer then renames that binary to `claude.exe.old` (`claude.exe.old.1` and so on while an earlier copy still runs), moves the new binary in under its name, and the session keeps running from the renamed file; the next installation into the same directory deletes the renamed copies once nothing runs from them. The installer tells this case apart by the Windows error code of the refused replace, so it works whatever language Windows displays its messages in.
+
 ## Environment Variables
 
 The installer takes no command-line arguments; behavior is controlled entirely by the environment variables below. Running `install_claude.py` with `-h` or `--help` prints a usage summary of these variables and exits without installing anything (the same applies to `cc-toolbox install --help`).
@@ -75,13 +77,13 @@ Invalid values default to `auto` with a warning.
 **Linux/macOS example:**
 
 ```bash
-CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=native curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | bash
+curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=native bash
 ```
 
 **Windows example:**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:CLAUDE_CODE_TOOLBOX_INSTALL_METHOD='npm'; iex (irm 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1')"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:CLAUDE_CODE_TOOLBOX_INSTALL_METHOD='npm'; iex (irm 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1')"
 ```
 
 ### `CLAUDE_CODE_TOOLBOX_VERSION`
@@ -91,13 +93,41 @@ Specify a particular version to install (e.g., `2.0.76`). All installation metho
 **Linux/macOS example:**
 
 ```bash
-CLAUDE_CODE_TOOLBOX_VERSION=2.0.76 curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | bash
+curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | CLAUDE_CODE_TOOLBOX_VERSION=2.0.76 bash
 ```
 
 **Windows example:**
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:CLAUDE_CODE_TOOLBOX_VERSION='2.0.76'; iex (irm 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1')"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:CLAUDE_CODE_TOOLBOX_VERSION='2.0.76'; iex (irm 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1')"
+```
+
+### `CLAUDE_CODE_TOOLBOX_INSTALL_DIR`
+
+Installs one Claude Code release into the named directory and nowhere else. `CLAUDE_CODE_TOOLBOX_VERSION` must name an exact release such as `2.1.332`: the installer refuses `latest`, `stable`, an unset or empty version and any other shape, and it refuses `CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=npm`, in every case before it downloads or changes anything.
+
+The installer first prepares the machine as a regular install does: on Windows it checks Git Bash (installing it when absent) and the PowerShell execution policy, and on every platform it puts `~/.local/bin` on PATH. It then downloads the release binary from Google Cloud Storage, verifies it against the release manifest (SHA-256 checksum and size) and moves it into the directory, which it creates when needed, as `claude.exe` on Windows or `claude` elsewhere. A binary there that already reports the requested version stays, and nothing is downloaded. Any other binary there is replaced by a new file under the same name; on Windows a binary that a running session uses is renamed to `claude.exe.old` first, and the session keeps running from it. The run succeeds only when the installed binary reports the requested version. Every run also deletes the `claude.exe.old` files that earlier replacements left in the directory once nothing runs from them.
+
+This mode never installs or changes `~/.local/bin/claude`, never records an installation method in `~/.claude.json`, and never uses npm, winget or the official installer. A failed download, or a size or checksum that differs from the release manifest, leaves the directory's binary as it was, and the installer exits 1. A downloaded binary that passes that check but does not report the requested version has already replaced the previous one; the installer exits 1 then too.
+
+It keeps a second release beside the one on your PATH, for example to compare two releases while tracking down a regression; run the release from its directory (`~/claude-releases/2.1.326/claude`). The environment setup installs the release of a profile with [`claude-code-binary: profile`](environment-configuration-guide.md#claude-code-binary) the same way, into the profile's `bin` directory.
+
+**Linux/macOS example:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | CLAUDE_CODE_TOOLBOX_INSTALL_DIR="$HOME/claude-releases/2.1.326" CLAUDE_CODE_TOOLBOX_VERSION=2.1.326 bash
+```
+
+**Windows example:**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "`$env:CLAUDE_CODE_TOOLBOX_INSTALL_DIR=(Join-Path `$env:USERPROFILE 'claude-releases\2.1.326'); `$env:CLAUDE_CODE_TOOLBOX_VERSION='2.1.326'; iex (irm 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/install-claude-windows.ps1')"
+```
+
+**PyPI example (any platform with uv):**
+
+```bash
+CLAUDE_CODE_TOOLBOX_INSTALL_DIR="$HOME/claude-releases/2.1.326" CLAUDE_CODE_TOOLBOX_VERSION=2.1.326 uvx cc-toolbox install
 ```
 
 ### `CLAUDE_CODE_TOOLBOX_ALLOW_ROOT`
@@ -105,7 +135,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:CLAUDE_CODE_TOOLBOX
 Set to exactly `1` to allow running as root on Linux/macOS. Only the exact string `1` is accepted -- `true`, `yes`, and empty strings do NOT work. By default, the installer refuses to run as root because running as root creates configuration under `/root/` instead of the regular user's home directory. Use this for Docker containers, CI/CD pipelines, or other legitimate root execution environments.
 
 ```bash
-CLAUDE_CODE_TOOLBOX_ALLOW_ROOT=1 curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | bash
+curl -fsSL https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/linux/install-claude-linux.sh | CLAUDE_CODE_TOOLBOX_ALLOW_ROOT=1 bash
 ```
 
 ## What the Installer Does
@@ -126,6 +156,8 @@ The environment setup (`setup_environment.py`, `cc-toolbox setup`) reaches the s
 1. Checks Node.js availability (only installs Node.js if the npm method will be used)
 2. Skips Git Bash and environment configuration (not needed on Unix platforms)
 3. Installs Claude Code CLI (native-first, npm fallback)
+
+With `CLAUDE_CODE_TOOLBOX_INSTALL_DIR` set, the installer runs its own steps instead (see [`CLAUDE_CODE_TOOLBOX_INSTALL_DIR`](#claude_code_toolbox_install_dir)): on Windows it checks Git Bash, configures the environment (PowerShell execution policy, `~/.local/bin` on PATH) and installs the release into the directory; on macOS and Linux it puts `~/.local/bin` on PATH and installs the release into the directory. Node.js is never needed.
 
 ## Upgrades and Switching Methods
 
@@ -154,7 +186,7 @@ When the npm installation is already at the requested version (`CLAUDE_CODE_TOOL
 
 ### Source Detection
 
-The installer classifies the existing installation by examining the binary path.
+The installer classifies the existing installation by examining the binary path. It never takes the Claude Code release of a profile with [`claude-code-binary: profile`](environment-configuration-guide.md#claude-code-binary) for the installation: a session of such a profile puts the profile's `bin` directory first on PATH, and the installer looks past every PATH directory whose `claude` the manifest of the profile above it records as that profile's own release, so an installer started from such a session finds the machine's binary, or installs one, instead of keeping the profile's release.
 
 | Path Pattern                                      | Detected Source      | Upgrade Method                        |
 |---------------------------------------------------|----------------------|---------------------------------------|
@@ -178,7 +210,7 @@ To switch manually, uninstall the npm version with `npm uninstall -g @anthropic-
 
 Auto-update management is handled by `setup_environment.py` via YAML configuration, not by the standalone installer. When `claude-code-version` is specified in a YAML environment configuration, `setup_environment.py` automatically manages update controls across three targets. A pin blocks both the background auto-updater (`DISABLE_AUTOUPDATER`, plus `autoUpdates: false` in `~/.claude.json`) and manual updates (`DISABLE_UPDATES`, recognized from Claude Code 2.1.118 on): under `DISABLE_UPDATES`, `claude update` and `claude install` print `Updates are disabled by your administrator` and change nothing. To move a pinned machine to another release, change `claude-code-version` and re-run the setup: its installer downloads the binary directly from Google Cloud Storage, which `DISABLE_UPDATES` does not gate.
 
-For version pinning with auto-update protection, use `setup_environment.py` with a YAML configuration specifying `claude-code-version`. See [Automatic Auto-Update Management](environment-configuration-guide.md#automatic-auto-update-management) in the Environment Configuration Guide.
+For version pinning with auto-update protection, use `setup_environment.py` with a YAML configuration specifying `claude-code-version`. See [Automatic Auto-Update Management](environment-configuration-guide.md#automatic-auto-update-management) in the Environment Configuration Guide. By default the key pins the machine binary, which every profile without a release of its own runs; a configuration that adds `claude-code-binary: profile` gives one isolated profile a release of its own instead, whose update controls live in that profile's own files and launcher (see [`claude-code-binary`](environment-configuration-guide.md#claude-code-binary)).
 
 ### Known Issues
 

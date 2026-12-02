@@ -81,6 +81,11 @@ def _args(
         return setup_environment.resolve_args(namespace)
 
 
+def _probe_release_file(binary: Path) -> str | None:
+    """Stand in for probe_profile_release(): a release file that is there runs."""
+    return '2.1.900' if binary.is_file() else None
+
+
 def _manifest(
     directory: Path,
     name: str | None,
@@ -873,7 +878,7 @@ class TestSummaryLines:
 
     def test_pin_effect_line(self) -> None:
         assert setup_environment.pin_effect_line('2.1.280', None, []) == (
-            'Claude Code version pin 2.1.280: holds the binary every profile uses'
+            'Claude Code version pin 2.1.280: holds the machine binary, which no other installed profile runs'
         )
         assert setup_environment.pin_effect_line('2.1.280', '2.1.280', ['a', 'base']) == (
             'Claude Code version pin 2.1.280: holds the binary at 2.1.280 for the other installed profile(s) a, base'
@@ -923,12 +928,22 @@ class TestChildRunEnvironment:
         values['CLAUDE_CONFIG_DIR'] = '/somewhere'
         values['GITHUB_TOKEN'] = 'token'
         with patch.dict(os.environ, values):
-            env = setup_environment.child_run_environment()
+            env = setup_environment.child_run_environment(skip_install=False)
         assert env['CLAUDE_CODE_TOOLBOX_ENV_AUTH'] == 'set'
         assert env['GITHUB_TOKEN'] == 'token'
         assert 'CLAUDE_CONFIG_DIR' not in env
         stripped = {twin.variable for twin in setup_environment.ENV_TWINS} - setup_environment.CHILD_RUN_INHERITED_TWINS
         assert not stripped & set(env)
+
+    def test_a_child_that_skips_the_install_keeps_the_variable_that_skips_it(self) -> None:
+        """The child names clearing the variable in a remedy, because the variable skips that command too."""
+        values = {twin.variable: '1' for twin in setup_environment.ENV_TWINS}
+        with patch.dict(os.environ, values):
+            env = setup_environment.child_run_environment(skip_install=True)
+        assert env['CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'] == '1'
+        assert env['CLAUDE_CODE_TOOLBOX_ENV_AUTH'] == '1'
+        kept = setup_environment.CHILD_RUN_INHERITED_TWINS | {'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'}
+        assert not ({twin.variable for twin in setup_environment.ENV_TWINS} - kept) & set(env)
 
     def test_every_twin_resolve_args_reads_is_stripped_or_listed_as_inherited(self) -> None:
         """A new twin must be a stripping decision, never an accidental leak."""
@@ -993,6 +1008,115 @@ class TestRefreshAllProfiles:
         assert '* base: ok' in out
         assert '* a: failed (exit code 1); retry with --profile a' in out
         assert '* b: ok' in out
+
+    def _release_profiles(self, home: Path, *, file_runs: bool) -> None:
+        """Install the machine-binary base, the profile own with a release of its own, and dep, which links own's content.
+
+        The release file own's and dep's manifests record is there only when
+        file_runs is set.
+        """
+        claude_dir = home / '.claude'
+        binary = setup_environment.profile_release_binary(claude_dir / 'own')
+        record = {
+            'version': '2.1.900', 'requested': '2.1.900', 'path': str(binary), 'owner': 'own', 'identity': 'id',
+        }
+        _manifest(claude_dir, None, [], origin=None)
+        _manifest(claude_dir / 'own', 'own', ['own'], claude_code_binary=record)
+        _manifest(
+            claude_dir / 'dep', 'dep', ['dep'], claude_code_binary=record,
+            link={'dirs': ['skills'], 'source': 'own', 'origins': {'dirs': 'cli', 'source': 'cli'}},
+        )
+        if file_runs:
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'release')
+
+    def _report_of_failed_children(
+        self, home: Path, parent: argparse.Namespace, environment: dict[str, str], capsys: pytest.CaptureFixture[str],
+    ) -> tuple[list[dict[str, str]], list[str]]:
+        """Run --profile all with every child failing; return the children's environments and the report's lines."""
+        envs: list[dict[str, str]] = []
+
+        def _run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            envs.append(kwargs['env'])
+            return subprocess.CompletedProcess(argv, 1)
+
+        with (
+            patch.object(setup_environment, 'get_real_user_home', return_value=home),
+            patch.object(setup_environment, 'installed_profiles', _REAL_INSTALLED_PROFILES),
+            patch.object(setup_environment.subprocess, 'run', side_effect=_run),
+            patch.object(setup_environment, 'probe_profile_release', _probe_release_file),
+            patch.dict(os.environ, environment),
+        ):
+            assert setup_environment.refresh_all_profiles(parent) == 1
+        out = capsys.readouterr().out
+        return envs, out[out.index('Profiles refreshed:'):].splitlines()[1:4]
+
+    @pytest.mark.parametrize(
+        ('environment', 'clearing'),
+        [
+            (
+                {'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL': '1'},
+                (
+                    ', after clearing CLAUDE_CODE_TOOLBOX_SKIP_INSTALL (unset CLAUDE_CODE_TOOLBOX_SKIP_INSTALL, '
+                    'or Remove-Item Env:CLAUDE_CODE_TOOLBOX_SKIP_INSTALL in PowerShell)'
+                ),
+            ),
+            ({}, ''),
+        ],
+        ids=['variable', 'flag'],
+    )
+    def test_a_missing_release_is_retried_by_the_run_that_installs_it(
+        self, tmp_path: Path, environment: dict[str, str], clearing: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Only the profiles whose release is missing drop --skip-install, and only they name the variable's clearing."""
+        self._release_profiles(tmp_path, file_runs=False)
+
+        envs, report = self._report_of_failed_children(
+            tmp_path, _args(profile='all', yes=True, skip_install=True, remove_leftovers=True), environment, capsys,
+        )
+
+        assert [env.get('CLAUDE_CODE_TOOLBOX_SKIP_INSTALL') for env in envs] == [
+            environment.get('CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'),
+        ] * 3
+        assert report == [
+            '   * base: failed (exit code 1); retry with --profile base --skip-install --remove-leftovers',
+            f'   * own: failed (exit code 1); retry with --profile own --remove-leftovers{clearing}',
+            (
+                '   * dep: failed (exit code 1); the Claude Code release of its source "own" is missing or does not '
+                f'run: retry with --profile own --remove-leftovers{clearing}'
+            ),
+        ]
+
+    @pytest.mark.parametrize(
+        'environment', [{'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL': '1'}, {}], ids=['variable', 'flag'],
+    )
+    def test_an_unrelated_failure_is_retried_as_the_child_ran(
+        self, tmp_path: Path, environment: dict[str, str], capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A profile whose release runs failed for another reason: its retry keeps --skip-install and clears nothing."""
+        self._release_profiles(tmp_path, file_runs=True)
+
+        _envs, report = self._report_of_failed_children(
+            tmp_path, _args(profile='all', yes=True, skip_install=True), environment, capsys,
+        )
+
+        assert report == [
+            f'   * {name}: failed (exit code 1); retry with --profile {name} --skip-install'
+            for name in ('base', 'own', 'dep')
+        ]
+        assert not any('after clearing' in line for line in report)
+
+    def test_a_run_without_skip_install_is_retried_as_it_ran(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Without --skip-install every retry is the profile's full run, which installs a missing release itself."""
+        self._release_profiles(tmp_path, file_runs=True)
+
+        _envs, report = self._report_of_failed_children(tmp_path, _args(profile='all', yes=True), {}, capsys)
+
+        assert report == [
+            f'   * {name}: failed (exit code 1); retry with --profile {name}' for name in ('base', 'own', 'dep')
+        ]
 
     @pytest.mark.parametrize(
         ('parent', 'expected_flags'),
@@ -1382,11 +1506,11 @@ class TestMachineWideWritesPinEffect:
             writes = setup_environment.collect_machine_wide_writes(
                 profile_dir=tmp_path / '.claude' / 'p', command_names=['p'], skip_install=True, install_version=None,
                 keep_installed=False, pinned_version='2.1.280', ide_clis=[], os_level_env={}, mcp_servers=[],
-                files_to_download=[], has_dependency_commands=False,
+                files_to_download=[], has_dependency_commands=False, machine_binary_users='base, p',
                 pin_effect='Claude Code version pin 2.1.280: holds the binary at 2.1.280 for base',
             )
         assert 'Claude Code version pin 2.1.280: holds the binary at 2.1.280 for base' in writes
-        assert 'Claude Code version pin 2.1.280: holds the binary every profile uses' not in writes
+        assert 'Claude Code version pin 2.1.280: holds the machine binary, which no other installed profile runs' not in writes
 
 
 def _mock_shell_execute() -> MagicMock:

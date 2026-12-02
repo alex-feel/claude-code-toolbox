@@ -1,5 +1,6 @@
 """Pytest configuration and shared fixtures for all tests."""
 
+import http.client
 import importlib
 import json
 import os
@@ -7,6 +8,8 @@ import shutil
 import ssl
 import sys
 import tempfile
+import urllib.request
+from collections.abc import Callable
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -45,6 +48,12 @@ def empty_mcp_stats() -> dict[str, int]:
     }
 
 
+# What the release channel answers in unit tests (_mock_profile_release_resolution):
+# the release the latest pointer names, and the size of every release
+UNIT_TEST_LATEST_RELEASE = '2.1.900'
+UNIT_TEST_RELEASE_SIZE = 400_000_000
+
+
 @pytest.fixture(autouse=True)
 def _isolate_claude_config_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start every test with no ambient CLAUDE_CONFIG_DIR.
@@ -58,6 +67,26 @@ def _isolate_claude_config_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     the guard or the export set the variable themselves.
     """
     monkeypatch.delenv('CLAUDE_CONFIG_DIR', raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_profile_release_dirs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with no list of the release directories own-release launchers put on PATH, and no record of controls.
+
+    The launcher of a profile that runs its own release exports the list and
+    the record of its caller's update controls for its session, so a
+    developer running the suite from inside such a session would hand them
+    to every launcher a test starts, whose machine-binary launch.sh would
+    then drop those directories from the PATH the test built and set the
+    recorded controls. Tests of the list and the record set them themselves.
+    """
+    from scripts.setup_environment import CALLER_CONTROL_PREFIX
+    from scripts.setup_environment import PROFILE_RELEASE_DIRS_VARIABLE
+
+    monkeypatch.delenv(PROFILE_RELEASE_DIRS_VARIABLE, raising=False)
+    for name in list(os.environ):
+        if name.upper().startswith(CALLER_CONTROL_PREFIX):
+            monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -563,6 +592,33 @@ def _guard_real_os_env_reads(request: pytest.FixtureRequest, monkeypatch: pytest
 
 
 @pytest.fixture(autouse=True)
+def _guard_real_process_listing(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail a unit test that lists the machine's own running processes.
+
+    A re-run of a profile whose earlier runs installed a Claude Code release
+    it no longer runs asks whether a running process still executes that
+    file, through executable_in_use(): /proc on Linux, the path each process
+    was started from on macOS, Win32_Process on Windows. A unit test must decide what that listing
+    finds, so the reader is replaced by a guard that fails the test; a test
+    hands the leftovers code a reader of its own. E2E tests list the real
+    processes. Tests of the reader itself call the reference they capture at
+    import time.
+    """
+    if 'e2e' in request.path.parts:
+        return
+
+    def _refuse(path: Path) -> NoReturn:
+        pytest.fail(f'a unit test reached the real process listing for {path}')
+
+    for module_name in ('setup_environment', 'scripts.setup_environment'):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        monkeypatch.setattr(module, 'executable_in_use', _refuse)
+
+
+@pytest.fixture(autouse=True)
 def _mock_stale_controls_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent the stale-controls cleanup sweeps from touching the real filesystem.
 
@@ -765,6 +821,72 @@ def _mock_node_upgrade_planning(request: pytest.FixtureRequest, monkeypatch: pyt
 
 
 @pytest.fixture(autouse=True)
+def _mock_profile_release_resolution(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make main()-flow unit tests resolve a fixed Claude Code release, asking no channel and running no binary.
+
+    A run whose configuration says claude-code-binary: profile reads the
+    release channel before the summary (the latest pointer and the manifest
+    of the release it downloads) and probes the release the profile already
+    holds by running its binary. The replacements make the latest pointer
+    name UNIT_TEST_LATEST_RELEASE, give every release UNIT_TEST_RELEASE_SIZE
+    and find no installed release, so a unit test neither reaches the network
+    nor runs a file under the real ~/.claude. Both module objects are patched
+    (see _mock_npm_shadowing_check). E2E tests read a FakeReleaseChannel and
+    probe stub releases instead. Tests of the readers and the probe call the
+    references they capture at import time.
+    """
+    if 'e2e' in request.path.parts:
+        return
+    for module_name in ('setup_environment', 'scripts.setup_environment'):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        monkeypatch.setattr(module, 'read_latest_release', lambda _fetch: UNIT_TEST_LATEST_RELEASE)
+        monkeypatch.setattr(
+            module, 'read_release_manifest',
+            lambda version, _platform_path, _fetch, _module=module: _module.ProfileRelease(
+                version, UNIT_TEST_RELEASE_SIZE, '0' * 64,
+            ),
+        )
+        monkeypatch.setattr(module, 'probe_profile_release', lambda _binary: None)
+
+
+@pytest.fixture(autouse=True)
+def _guard_release_bucket(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail a unit test that sends a request to the Claude Code release bucket.
+
+    _mock_profile_release_resolution keeps main()-flow unit tests off the
+    release channel; this guard catches every other way a unit test could
+    reach the bucket, such as a reader captured at import time called with
+    the real fetcher. Every HTTP request of the setup goes through _urlopen,
+    which the guard wraps: a URL below the bucket fails the test, any other
+    request goes through. Both module objects are patched (see
+    _mock_npm_shadowing_check). E2E tests point the setup at a
+    FakeReleaseChannel instead.
+    """
+    if 'e2e' in request.path.parts:
+        return
+    for module_name in ('setup_environment', 'scripts.setup_environment'):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+
+        def _guarded(
+            target: str | urllib.request.Request, *, timeout: float | None, context: ssl.SSLContext | None,
+            _real: Callable[..., http.client.HTTPResponse] = module._urlopen,
+            _bucket: str = module.CLAUDE_RELEASES_BASE_URL,
+        ) -> http.client.HTTPResponse:
+            url = target if isinstance(target, str) else target.full_url
+            if url.startswith(_bucket):
+                pytest.fail(f'a unit test reached the Claude Code release bucket: {url}')
+            return _real(target, timeout=timeout, context=context)
+
+        monkeypatch.setattr(module, '_urlopen', _guarded)
+
+
+@pytest.fixture(autouse=True)
 def _mock_hook_environment_preparation(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Make main()-flow unit tests prepare no hook environment.
 
@@ -841,7 +963,7 @@ def _mock_old_binary_cleanup(request: pytest.FixtureRequest, monkeypatch: pytest
             module = importlib.import_module(module_name)
         except ImportError:
             continue
-        monkeypatch.setattr(module, '_cleanup_old_claude_files', lambda: None)
+        monkeypatch.setattr(module, '_cleanup_old_claude_files', lambda _directory: None)
 
 
 @pytest.fixture(autouse=True)

@@ -27,6 +27,43 @@ export CLAUDE_CONFIG_DIR="$HOME/.claude/golden-cmd"
 ENV_FILE="$HOME/.claude/golden-cmd/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
+# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
+CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
+# Give the update controls back the values they had for the terminal that
+# started the outermost of those sessions, which its launcher recorded.
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER-}" in
+  +*) export DISABLE_AUTOUPDATER="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER#+}" ;;
+  -) unset DISABLE_AUTOUPDATER ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES-}" in
+  +*) export DISABLE_UPDATES="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES#+}" ;;
+  -) unset DISABLE_UPDATES ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES
+case "${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL-}" in
+  +*) export CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL="${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL#+}" ;;
+  -) unset CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL
+
 SETTINGS_PATH="$HOME/.claude/golden-cmd/config.json"
 
 # MCP configuration for profile-scoped servers
@@ -70,13 +107,13 @@ for arg in "$@"; do
   esac
 done
 if [ "$FIRST_ARGUMENT_COMMAND" = true ]; then
-  exec claude "$@"
+  exec "$CLAUDE_BIN" "$@"
 fi
 
 echo -e "\033[0;32mStarting Claude Code with golden-cmd configuration...\033[0m"
 
 # Pass any additional arguments to Claude
-claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_PATH" "$@"
+"$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_PATH" "$@"
 ''',
     'unix/launch.sh/prompt-append': r'''#!/usr/bin/env bash
 # Claude Code Environment Launcher
@@ -88,6 +125,43 @@ export CLAUDE_CONFIG_DIR="$HOME/.claude/golden-cmd"
 # Source OS-level environment variables (if configured)
 ENV_FILE="$HOME/.claude/golden-cmd/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
+
+# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
+CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
+# Give the update controls back the values they had for the terminal that
+# started the outermost of those sessions, which its launcher recorded.
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER-}" in
+  +*) export DISABLE_AUTOUPDATER="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER#+}" ;;
+  -) unset DISABLE_AUTOUPDATER ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES-}" in
+  +*) export DISABLE_UPDATES="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES#+}" ;;
+  -) unset DISABLE_UPDATES ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES
+case "${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL-}" in
+  +*) export CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL="${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL#+}" ;;
+  -) unset CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL
 
 SETTINGS_PATH="$HOME/.claude/golden-cmd/config.json"
 PROMPT_PATH="$HOME/.claude/golden-cmd/prompts/golden-prompt.md"
@@ -133,7 +207,7 @@ for arg in "$@"; do
   esac
 done
 if [ "$FIRST_ARGUMENT_COMMAND" = true ]; then
-  exec claude "$@"
+  exec "$CLAUDE_BIN" "$@"
 fi
 
 if [ ! -f "$PROMPT_PATH" ]; then
@@ -144,7 +218,7 @@ fi
 
 # Version detection function
 get_claude_version() {
-  claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
+  "$CLAUDE_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
 }
 
 # Version comparison function (checks if version1 >= version2)
@@ -205,20 +279,20 @@ SAFE_PROMPT_SIZE=4096
 # Append mode: use --append-system-prompt-file if available (v2.0.34+)
 echo -e "\033[0;32mStarting Claude Code with golden-cmd configuration...\033[0m"
 if version_ge "$CLAUDE_VERSION" "2.0.34"; then
-  claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
+  "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
 else
   # For Claude < 2.0.34: check prompt size to avoid "Argument list too long"
   PROMPT_SIZE=$(get_file_size "$PROMPT_PATH")
   if [ "$PROMPT_SIZE" -lt "$SAFE_PROMPT_SIZE" ]; then
     # Small prompt: safe to use content-based flag
     PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-    claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
   else
     # Large prompt: skip to prevent error
     echo "Warning: System prompt too large ($PROMPT_SIZE bytes) for Claude < 2.0.34" >&2
     echo "Skipping prompt to prevent 'Argument list too long' error" >&2
     echo "Solutions: 1) Upgrade to Claude v2.0.34+, 2) Reduce prompt to <4KB" >&2
-    claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_PATH" "$@"
   fi
 fi
 ''',
@@ -232,6 +306,43 @@ export CLAUDE_CONFIG_DIR="$HOME/.claude/golden-cmd"
 # Source OS-level environment variables (if configured)
 ENV_FILE="$HOME/.claude/golden-cmd/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
+
+# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
+CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
+# Give the update controls back the values they had for the terminal that
+# started the outermost of those sessions, which its launcher recorded.
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER-}" in
+  +*) export DISABLE_AUTOUPDATER="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER#+}" ;;
+  -) unset DISABLE_AUTOUPDATER ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES-}" in
+  +*) export DISABLE_UPDATES="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES#+}" ;;
+  -) unset DISABLE_UPDATES ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES
+case "${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL-}" in
+  +*) export CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL="${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL#+}" ;;
+  -) unset CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL
 
 SETTINGS_PATH="$HOME/.claude/golden-cmd/config.json"
 PROMPT_PATH="$HOME/.claude/golden-cmd/prompts/golden-prompt.md"
@@ -277,7 +388,7 @@ for arg in "$@"; do
   esac
 done
 if [ "$FIRST_ARGUMENT_COMMAND" = true ]; then
-  exec claude "$@"
+  exec "$CLAUDE_BIN" "$@"
 fi
 
 if [ ! -f "$PROMPT_PATH" ]; then
@@ -288,7 +399,7 @@ fi
 
 # Version detection function
 get_claude_version() {
-  claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
+  "$CLAUDE_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
 }
 
 # Version comparison function (checks if version1 >= version2)
@@ -363,37 +474,37 @@ if version_ge "$CLAUDE_VERSION" "2.0.64"; then
     echo -e "\033[0;32mStarting Claude Code with golden-cmd configuration...\033[0m"
   fi
   # Fixed in v2.0.64: always use --system-prompt-file (no need for workaround)
-  claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
+  "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
 elif [ "$HAS_CONTINUE" = true ]; then
   echo -e "\033[0;32mResuming Claude Code session with golden-cmd configuration...\033[0m"
   # Legacy workaround for v < 2.0.64: use --append-system-prompt for continuation
   # Continuation: use --append-system-prompt-file if available (v2.0.34+)
   if version_ge "$CLAUDE_VERSION" "2.0.34"; then
-    claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
   else
     # For Claude < 2.0.34: check prompt size to avoid "Argument list too long"
     PROMPT_SIZE=$(get_file_size "$PROMPT_PATH")
     if [ "$PROMPT_SIZE" -lt "$SAFE_PROMPT_SIZE" ]; then
       # Small prompt: safe to use content-based flag
       PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-      claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
+      "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
     else
       # Large prompt: skip to prevent error
       echo "Warning: System prompt too large ($PROMPT_SIZE bytes) for Claude < 2.0.34" >&2
       echo "Skipping prompt to prevent 'Argument list too long' error" >&2
       echo "Solutions: 1) Upgrade to Claude v2.0.34+, 2) Reduce prompt to <4KB" >&2
-      claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_PATH" "$@"
+      "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_PATH" "$@"
     fi
   fi
 else
   echo -e "\033[0;32mStarting Claude Code with golden-cmd configuration...\033[0m"
   # New session: use --system-prompt-file (available in v2.0.14+)
   if version_ge "$CLAUDE_VERSION" "2.0.14"; then
-    claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_PATH" "$@"
   else
     # Fallback to content-based flag for very old versions
     PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-    claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
+    "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_PATH" "$@"
   fi
 fi
 ''',
@@ -447,6 +558,50 @@ export CLAUDE_CONFIG_DIR="$HOME/.claude/golden-cmd"
 ENV_FILE="$HOME/.claude/golden-cmd/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
+# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
+CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$(cygpath -u -p "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS" 2>/dev/null ||
+    printf '%s' "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS"):"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+      if [ -n "${ORIGINAL_PATH:-}" ]; then
+        KEPT_PATH=":$ORIGINAL_PATH:"
+        KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+        KEPT_PATH="${KEPT_PATH#:}"
+        export ORIGINAL_PATH="${KEPT_PATH%:}"
+      fi
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
+# Give the update controls back the values they had for the terminal that
+# started the outermost of those sessions, which its launcher recorded.
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER-}" in
+  +*) export DISABLE_AUTOUPDATER="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER#+}" ;;
+  -) unset DISABLE_AUTOUPDATER ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES-}" in
+  +*) export DISABLE_UPDATES="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES#+}" ;;
+  -) unset DISABLE_UPDATES ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES
+case "${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL-}" in
+  +*) export CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL="${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL#+}" ;;
+  -) unset CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL
+
 # Get Windows path for settings
 SETTINGS_WIN="$(cygpath -m "$HOME/.claude/golden-cmd/config.json" 2>/dev/null ||
   echo "$HOME/.claude/golden-cmd/config.json")"
@@ -518,12 +673,13 @@ for arg in "$@"; do
   esac
 done
 if [ "$FIRST_ARGUMENT_COMMAND" = true ]; then
-  exec claude "$@"
+  exec "$CLAUDE_BIN" "$@"
 fi
 
-exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
+exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
 ''',
-    'windows/launch.sh/prompt-append': r'''#!/usr/bin/env bash
+    'windows/launch.sh/prompt-append': (
+    r'''#!/usr/bin/env bash
 set -euo pipefail
 
 # Set isolated environment directory
@@ -533,6 +689,50 @@ export CLAUDE_CONFIG_DIR="$HOME/.claude/golden-cmd"
 ENV_FILE="$HOME/.claude/golden-cmd/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
+# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
+CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$(cygpath -u -p "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS" 2>/dev/null ||
+    printf '%s' "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS"):"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+      if [ -n "${ORIGINAL_PATH:-}" ]; then
+        KEPT_PATH=":$ORIGINAL_PATH:"
+        KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+        KEPT_PATH="${KEPT_PATH#:}"
+        export ORIGINAL_PATH="${KEPT_PATH%:}"
+      fi
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
+# Give the update controls back the values they had for the terminal that
+# started the outermost of those sessions, which its launcher recorded.
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER-}" in
+  +*) export DISABLE_AUTOUPDATER="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER#+}" ;;
+  -) unset DISABLE_AUTOUPDATER ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES-}" in
+  +*) export DISABLE_UPDATES="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES#+}" ;;
+  -) unset DISABLE_UPDATES ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES
+case "${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL-}" in
+  +*) export CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL="${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL#+}" ;;
+  -) unset CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL
+
 # Get Windows path for settings
 SETTINGS_WIN="$(cygpath -m "$HOME/.claude/golden-cmd/config.json" 2>/dev/null ||
   echo "$HOME/.claude/golden-cmd/config.json")"
@@ -604,7 +804,7 @@ for arg in "$@"; do
   esac
 done
 if [ "$FIRST_ARGUMENT_COMMAND" = true ]; then
-  exec claude "$@"
+  exec "$CLAUDE_BIN" "$@"
 fi
 
 PROMPT_PATH="$HOME/.claude/golden-cmd/prompts/golden-prompt.md"
@@ -615,7 +815,7 @@ fi
 
 # Version detection function
 get_claude_version() {
-  claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
+  "$CLAUDE_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
 }
 
 # Version comparison function (checks if version1 >= version2)
@@ -675,24 +875,28 @@ SAFE_PROMPT_SIZE=4096
 
 # Append mode: use --append-system-prompt-file if available (v2.0.34+)
 if version_ge "$CLAUDE_VERSION" "2.0.34"; then
-  exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
+  exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" '''
+    r'''--settings "$SETTINGS_WIN" "$@"
 else
   # For Claude < 2.0.34: check prompt size to avoid "Argument list too long"
   PROMPT_SIZE=$(get_file_size "$PROMPT_PATH")
   if [ "$PROMPT_SIZE" -lt "$SAFE_PROMPT_SIZE" ]; then
     # Small prompt: safe to use content-based flag
     PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" '''
+    r'''--settings "$SETTINGS_WIN" "$@"
   else
     # Large prompt: skip to prevent error
     echo "Warning: System prompt too large ($PROMPT_SIZE bytes) for Claude < 2.0.34" >&2
     echo "Skipping prompt to prevent 'Argument list too long' error" >&2
     echo "Solutions: 1) Upgrade to Claude v2.0.34+, 2) Reduce prompt to <4KB" >&2
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
   fi
 fi
-''',
-    'windows/launch.sh/prompt-replace': r'''#!/usr/bin/env bash
+'''
+    ),
+    'windows/launch.sh/prompt-replace': (
+    r'''#!/usr/bin/env bash
 set -euo pipefail
 
 # Set isolated environment directory
@@ -701,6 +905,50 @@ export CLAUDE_CONFIG_DIR="$HOME/.claude/golden-cmd"
 # Source OS-level environment variables (if configured)
 ENV_FILE="$HOME/.claude/golden-cmd/env.sh"
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
+
+# Start Claude Code from PATH: the machine's binary. Started from the session of
+# a profile that runs its own release, leave out of PATH each directory that
+# launcher put first on it and listed in CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS,
+# so this session finds the machine's binary too; an entry you put there stays.
+CLAUDE_BIN=claude
+if [ -n "${CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS:-}" ]; then
+  RELEASE_DIRS="$(cygpath -u -p "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS" 2>/dev/null ||
+    printf '%s' "$CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS"):"
+  while [ -n "$RELEASE_DIRS" ]; do
+    RELEASE_DIR="${RELEASE_DIRS%%:*}"
+    RELEASE_DIRS="${RELEASE_DIRS#*:}"
+    if [ -n "$RELEASE_DIR" ]; then
+      KEPT_PATH=":$PATH:"
+      KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+      KEPT_PATH="${KEPT_PATH#:}"
+      export PATH="${KEPT_PATH%:}"
+      if [ -n "${ORIGINAL_PATH:-}" ]; then
+        KEPT_PATH=":$ORIGINAL_PATH:"
+        KEPT_PATH=${KEPT_PATH/":$RELEASE_DIR:"/:}
+        KEPT_PATH="${KEPT_PATH#:}"
+        export ORIGINAL_PATH="${KEPT_PATH%:}"
+      fi
+    fi
+  done
+  unset CLAUDE_CODE_TOOLBOX_PROFILE_RELEASE_DIRS
+fi
+# Give the update controls back the values they had for the terminal that
+# started the outermost of those sessions, which its launcher recorded.
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER-}" in
+  +*) export DISABLE_AUTOUPDATER="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER#+}" ;;
+  -) unset DISABLE_AUTOUPDATER ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_AUTOUPDATER
+case "${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES-}" in
+  +*) export DISABLE_UPDATES="${CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES#+}" ;;
+  -) unset DISABLE_UPDATES ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_DISABLE_UPDATES
+case "${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL-}" in
+  +*) export CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL="${CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL#+}" ;;
+  -) unset CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL ;;
+esac
+unset CLAUDE_CODE_TOOLBOX_CALLER_CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL
 
 # Get Windows path for settings
 SETTINGS_WIN="$(cygpath -m "$HOME/.claude/golden-cmd/config.json" 2>/dev/null ||
@@ -773,7 +1021,7 @@ for arg in "$@"; do
   esac
 done
 if [ "$FIRST_ARGUMENT_COMMAND" = true ]; then
-  exec claude "$@"
+  exec "$CLAUDE_BIN" "$@"
 fi
 
 PROMPT_PATH="$HOME/.claude/golden-cmd/prompts/golden-prompt.md"
@@ -784,7 +1032,7 @@ fi
 
 # Version detection function
 get_claude_version() {
-  claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
+  "$CLAUDE_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1
 }
 
 # Version comparison function (checks if version1 >= version2)
@@ -854,38 +1102,41 @@ done
 # For v2.0.64+: bug #11641 is fixed, --system-prompt works correctly with --continue/--resume
 if version_ge "$CLAUDE_VERSION" "2.0.64"; then
   # Fixed in v2.0.64: always use --system-prompt-file (no need for workaround)
-  exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
+  exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
 elif [ "$HAS_CONTINUE" = true ]; then
   # Legacy workaround for v < 2.0.64: use --append-system-prompt for continuation
   # Continuation: use --append-system-prompt-file if available (v2.0.34+)
   if version_ge "$CLAUDE_VERSION" "2.0.34"; then
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt-file "$PROMPT_PATH" '''
+    r'''--settings "$SETTINGS_WIN" "$@"
   else
     # For Claude < 2.0.34: check prompt size to avoid "Argument list too long"
     PROMPT_SIZE=$(get_file_size "$PROMPT_PATH")
     if [ "$PROMPT_SIZE" -lt "$SAFE_PROMPT_SIZE" ]; then
       # Small prompt: safe to use content-based flag
       PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-      exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_WIN" "$@"
+      exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --append-system-prompt "$PROMPT_CONTENT" '''
+    r'''--settings "$SETTINGS_WIN" "$@"
     else
       # Large prompt: skip to prevent error
       echo "Warning: System prompt too large ($PROMPT_SIZE bytes) for Claude < 2.0.34" >&2
       echo "Skipping prompt to prevent 'Argument list too long' error" >&2
       echo "Solutions: 1) Upgrade to Claude v2.0.34+, 2) Reduce prompt to <4KB" >&2
-      exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
+      exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --settings "$SETTINGS_WIN" "$@"
     fi
   fi
 else
   # New session: use --system-prompt-file (available in v2.0.14+)
   if version_ge "$CLAUDE_VERSION" "2.0.14"; then
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt-file "$PROMPT_PATH" --settings "$SETTINGS_WIN" "$@"
   else
     # Fallback to content-based flag for very old versions
     PROMPT_CONTENT=$(cat "$PROMPT_PATH")
-    exec claude "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_WIN" "$@"
+    exec "$CLAUDE_BIN" "${MCP_FLAGS[@]}" "${SOURCES[@]}" --system-prompt "$PROMPT_CONTENT" --settings "$SETTINGS_WIN" "$@"
   fi
 fi
-''',
+'''
+    ),
     'windows/start.cmd': r'''@echo off
 setlocal
 REM Claude Code Environment Launcher for CMD

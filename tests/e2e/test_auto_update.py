@@ -837,6 +837,7 @@ class TestMcpClaudeConfigDirPropagation:
 
             setup_environment.configure_mcp_server(
                 server, artifact_base_dir=artifact_dir,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         # Verify at least one captured extra_env contains CLAUDE_CONFIG_DIR
@@ -884,7 +885,7 @@ class TestMcpClaudeConfigDirPropagation:
                 'scope': 'user',
             }
 
-            setup_environment.configure_mcp_server(server)
+            setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         # No extra_env should contain CLAUDE_CONFIG_DIR
         for env in captured_extra_envs:

@@ -1240,6 +1240,8 @@ class TestDeselectionGuard:
             agents_dir=profile / 'agents', commands_dir=profile / 'commands', rules_dir=profile / 'rules',
             skills_dir=profile / 'skills', hooks_dir=profile / 'hooks', is_isolated=True,
             linked_entries=frozenset({'agents', 'skills'}),
+            claude=setup_environment.setup_claude_executable(None),
+            config_dir=None,
         )
 
         assert (source / 'agents' / 'dropped.md').is_file()
@@ -1907,7 +1909,7 @@ class TestStaleSourceRefresh:
         assert '=== Source profile team-1 ===' in output
         assert 'child failed' in output
         assert 'The refresh of profile "team-1" failed (exit code 3); profile "team-2" was not installed.' in output
-        assert f'Retry the source with --profile team-1{suffix}, then run this command again.' in output
+        assert f'Retry the source with --profile team-1 --skip-install{suffix}, then run this command again.' in output
         assert 'Step 1:' not in output
         assert home_state(claude_dir / 'team-2') == dependent_before
         assert _theme(claude_dir / 'team-2') == 'dark'
@@ -2392,7 +2394,14 @@ class TestStaleSourceRefresh:
         self, e2e_isolated_home: dict[str, Path], configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         capfd: pytest.CaptureFixture[str],
     ) -> None:
-        """The pins the refreshed source and its dependents still record are not read: this run unpins the machine."""
+        """The pins the refreshed source and its dependents still record are not read: this run unpins the machine.
+
+        The source's run reads neither dependent's old pin and removes its own
+        copies, and the other dependent, whose run the source's Step 24 starts
+        while this profile still records the old pin, is told that this
+        profile installs itself afterwards and removes its own copies too, so
+        no summary of the command lists a stale copy.
+        """
         cfg = write_config(configs, 'team.yaml', {**_team(), 'claude-code-version': '2.1.280'})
         claude_dir = e2e_isolated_home['claude_dir']
         assert run_main([str(cfg), *SKIP, '--yes', '--command-names', 'team-1']) == 0
@@ -2419,12 +2428,11 @@ class TestStaleSourceRefresh:
         )
         parent_summary = _first_installation_summary(output)
         assert SOURCE_REFRESH_HEADER in parent_summary
-        assert 'Stale update controls in other profiles (not edited by this run):' in parent_summary
-        for name in ('team-1', 'team-3'):
-            assert (
-                f'{name}: {claude_dir / name / ".claude.json"} (autoUpdates, autoInstallIdeExtension) '
-                f'-- re-run with --profile {name}'
-            ) in parent_summary, name
+        assert 'Stale update controls in other profiles' not in parent_summary
+        assert '=== Dependent profile team-3 ===' in output
+        assert 're-run with --profile' not in output
+        assert 'autoUpdates' not in _read_json(claude_dir / 'team-1' / '.claude.json')
+        assert 'autoUpdates' not in _read_json(claude_dir / 'team-3' / '.claude.json')
         assert 'Kept at' not in output
         assert any(
             write.get('DISABLE_AUTOUPDATER', '1') is None and write.get('DISABLE_UPDATES', '1') is None
@@ -2434,7 +2442,8 @@ class TestStaleSourceRefresh:
         for name in ('team-1', 'team-2', 'team-3'):
             assert read_manifest(claude_dir / name)['claude_code_version'] is None, name
         dependent_summary = output[output.rindex('Setup Complete!'):]
-        assert 'Stale update controls left in other profiles (re-run each with --profile to remove them):' in dependent_summary
+        assert 'Source profile refreshed before this run: team-1' in dependent_summary
+        assert 'Stale update controls left in other profiles' not in dependent_summary
 
     @pytest.mark.parametrize('flags', [[], ['--remove-leftovers']], ids=['plain', 'remove-leftovers'])
     def test_sibling_failure_in_the_source_refresh_installs_this_profile_and_exits_1(
@@ -2467,7 +2476,7 @@ class TestStaleSourceRefresh:
         assert 'The refresh of profile "team-1" failed' not in output
         assert 'Profile "team-1" refreshed with errors (exit code 1); review its output above' in output
         assert 'Its run could not refresh: team-3' in output
-        assert f'Retry it with --profile team-3{suffix} after this run.' in output
+        assert f'Once this run ends, retry it with --profile team-3{suffix}.' in output
         assert 'Profile "team-1" refreshed; installing "team-2" from its resolved-config.yaml' in output
         fresh_digest = read_manifest(claude_dir / 'team-1')['config_digest']
         assert fresh_digest != stale_digest
@@ -2523,7 +2532,7 @@ class TestStaleSourceRefresh:
         assert (
             'The run of profile "team-1" that refreshed the source of this profile ended with exit code 1.'
         ) in dependent_tail
-        assert f'Review its output above, then retry it with --profile team-1{suffix}.' in dependent_tail
+        assert f'Review its output above, then retry it with --profile team-1 --skip-install{suffix}.' in dependent_tail
         assert 'The following dependent profiles failed to refresh:' not in dependent_tail
 
 

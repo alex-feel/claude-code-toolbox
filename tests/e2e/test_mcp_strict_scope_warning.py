@@ -47,6 +47,7 @@ class TestGoldenConfigStrictScopeWarning:
             profile_mcp_config_path=artifact_base_dir / 'mcp.json',
             artifact_base_dir=artifact_base_dir,
             command_names=golden_config['command-names'],
+            claude=setup_environment.setup_claude_executable(None),
         )
 
         # e2e-http-profile-server, e2e-stdio-server and e2e-combined-scope-server
@@ -77,6 +78,7 @@ class TestGoldenConfigStrictScopeWarning:
             profile_mcp_config_path=artifact_base_dir / 'mcp.json',
             artifact_base_dir=artifact_base_dir,
             command_names=golden_config['command-names'],
+            claude=setup_environment.setup_claude_executable(None),
         )
 
         lines = _warning_lines(capsys.readouterr().out)
@@ -112,6 +114,7 @@ class TestGoldenConfigStrictScopeWarning:
             servers=config['mcp-servers'],
             profile_mcp_config_path=None,
             command_names=None,
+            claude=setup_environment.setup_claude_executable(None),
         )
 
         assert profile_servers == []

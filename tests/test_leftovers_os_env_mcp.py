@@ -87,7 +87,10 @@ class Machine:
 
     def mcp_remover(self, *, removes: bool = True) -> Callable[..., None]:
         """Stand in for _remove_mcp_server_from_cli_scopes(): drop the named scopes."""
-        def _remove(_claude: str, name: str, scopes: list[str], _nodejs_dir: str | None, _config_dir: Path | None) -> None:
+        def _remove(
+            _claude: setup_environment.ClaudeExecutable, name: str, scopes: list[str], _nodejs_dir: str | None,
+            _config_dir: Path | None,
+        ) -> None:
             if removes:
                 for scope in scopes:
                     self.mcp.get(name, {}).pop(scope, None)
@@ -125,6 +128,7 @@ def _step(
         claude_dir=claude_dir,
         manifest_path=profile_dir / 'manifest.json',
         run_at='t',
+        claude=setup_environment.setup_claude_executable(None),
     )
     assert removal is not None
     return removal
@@ -708,7 +712,9 @@ class TestStep23:
         ):
             removal = _step(report, machine, claude_dir=claude_dir, profile_dir=claude_dir)
 
-        remover.assert_called_once_with('/usr/bin/claude', 'old-srv', ['user'], None, None)
+        remover.assert_called_once_with(
+            setup_environment.ClaudeExecutable('/usr/bin/claude', {}), 'old-srv', ['user'], None, None,
+        )
         assert [o.result for o in removal.outcomes] == ['removed']
         assert machine.mcp == {'old-srv': {'local': {'type': 'stdio'}}}, 'another scope stays'
 
@@ -726,7 +732,9 @@ class TestStep23:
         ):
             removal = _step(report, machine, claude_dir=claude_dir, profile_dir=profile_dir)
 
-        remover.assert_called_once_with('/usr/bin/claude', 'old-srv', ['user'], None, profile_dir)
+        remover.assert_called_once_with(
+            setup_environment.ClaudeExecutable('/usr/bin/claude', {}), 'old-srv', ['user'], None, profile_dir,
+        )
         assert [o.result for o in removal.outcomes] == ['removed']
 
     def test_a_server_still_registered_after_the_removal_failed(self, claude_dir: Path) -> None:
@@ -783,6 +791,7 @@ class TestStep23:
                 report, remove=False, download_failed=False, written=PlannedRecords(),
                 live=machine.live(), profile_dir=claude_dir, claude_dir=claude_dir,
                 manifest_path=claude_dir / 'manifest.json', run_at='t',
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         assert removal is None
@@ -827,6 +836,7 @@ class TestStep23:
                 report, remove=True, download_failed=False, written=PlannedRecords(),
                 live=live, profile_dir=claude_dir, claude_dir=claude_dir,
                 manifest_path=claude_dir / 'manifest.json', run_at='t',
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         assert order == ['env: rule present=False', 'mcp: variable present=False']
@@ -858,6 +868,7 @@ class TestFailedDownload:
                 report, remove=True, download_failed=True, written=PlannedRecords(),
                 live=machine.live(), profile_dir=claude_dir, claude_dir=claude_dir,
                 manifest_path=manifest_path, run_at='t',
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         assert removal == LeftoverRemoval(skipped='content downloads failed')
@@ -886,7 +897,7 @@ class TestMachineWideRow:
         writes = setup_environment.collect_machine_wide_writes(
             profile_dir=tmp_path / 'p', command_names=[], skip_install=True, install_version=None,
             keep_installed=False, pinned_version=None, ide_clis=[], os_level_env={}, mcp_servers=[],
-            files_to_download=[], has_dependency_commands=False, leftover_mcp_servers=['proj-srv'],
+            files_to_download=[], has_dependency_commands=False, machine_binary_users='p', leftover_mcp_servers=['proj-srv'],
         )
 
         assert writes == ['.mcp.json in the working directory: remove leftover project-scope MCP server(s) proj-srv']

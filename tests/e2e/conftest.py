@@ -1,11 +1,18 @@
 """E2E test fixtures providing filesystem isolation and configuration loading.
 
 This module provides comprehensive fixtures for E2E testing of setup_environment.py.
-All fixtures use function scope for complete test isolation.
+Every fixture uses function scope for complete test isolation, except
+stub_releases, a session-wide builder of stub Claude Code releases whose
+programs every test may run, and second_release, a real Claude Code release
+other than the machine's, downloaded once per session for the real-binary
+tests.
 """
 
+import os
+import shutil
 import sys
 from collections.abc import Generator
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -14,18 +21,28 @@ import pytest
 import yaml
 
 from scripts import setup_environment
+from tests.e2e import linked_entries_support
 from tests.e2e.fake_scheduler import REGISTRY_VARIABLE
 from tests.e2e.fake_scheduler import FakeScheduler
 from tests.e2e.fake_scheduler import fake_platform
+from tests.e2e.fixtures.installer_child import RECORD_VARIABLE as INSTALLER_RECORD_VARIABLE
+from tests.e2e.fixtures.installer_child import RELEASE_URL_VARIABLE
 from tests.e2e.hook_sync_recorder import FAILING_VARIABLE
 from tests.e2e.hook_sync_recorder import INTERPRETER_MISSING_VARIABLE
 from tests.e2e.hook_sync_recorder import RECORDER_VARIABLE
 from tests.e2e.hook_sync_recorder import HookSyncRecorder
+from tests.e2e.installer_child_support import INSTALLER_CHILD
+from tests.e2e.installer_child_support import REPO_ROOT
+from tests.e2e.installer_child_support import UNREACHABLE_RELEASE_URL
 from tests.e2e.node_upgrade_support import ALL_VARIABLES as NODE_UPGRADE_VARIABLES
 from tests.e2e.node_upgrade_support import CONFINEMENT_VARIABLE as NODE_CONFINEMENT_VARIABLE
 from tests.e2e.node_upgrade_support import RECORD_VARIABLE as NODE_RECORD_VARIABLE
 from tests.e2e.node_upgrade_support import NodeCommandRecorder
 from tests.e2e.node_upgrade_support import replacements as node_upgrade_replacements
+from tests.e2e.release_channel_support import FakeReleaseChannel
+from tests.e2e.release_channel_support import RealRelease
+from tests.e2e.release_channel_support import StubReleases
+from tests.e2e.release_channel_support import install_second_release
 from tests.e2e.user_environment_fake import ENVIRONMENT_VARIABLE as USER_ENVIRONMENT_VARIABLE
 from tests.e2e.user_environment_fake import FakeUserEnvironment
 from tests.e2e.user_environment_fake import replacements as user_environment_replacements
@@ -85,6 +102,37 @@ def fake_scheduler(
     _install_fake_scheduler(fake, monkeypatch)
     monkeypatch.setenv(REGISTRY_VARIABLE, str(registry))
     return fake
+
+
+@pytest.fixture(autouse=True)
+def installer_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Run every Claude Code installer a setup run starts as the confined installer child.
+
+    Step 1 runs the installer as a child process. In every E2E test that
+    child is tests/e2e/fixtures/installer_child.py, which keeps the installer
+    inside the isolated home and records its machine-wide steps (Git Bash,
+    the PowerShell policy and the user PATH entry on Windows, and the
+    installation of the machine's binary) into the file this fixture names,
+    which child runs of the setup inherit. The setup and the installer read
+    releases from an address nothing listens on, so no run reaches the
+    release bucket; setup_release_channel points both at a FakeReleaseChannel.
+
+    Returns:
+        The record file the installer children append to.
+    """
+    record = tmp_path / 'installer-record.jsonl'
+    command = [sys.executable, str(INSTALLER_CHILD)]
+    for module in _setup_modules():
+        monkeypatch.setattr(module, 'installer_command', lambda: list(command))
+        monkeypatch.setattr(module, 'CLAUDE_RELEASES_BASE_URL', UNREACHABLE_RELEASE_URL)
+    monkeypatch.setenv(INSTALLER_RECORD_VARIABLE, str(record))
+    monkeypatch.setenv(RELEASE_URL_VARIABLE, UNREACHABLE_RELEASE_URL)
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join(filter(None, [str(REPO_ROOT), os.environ.get('PYTHONPATH')])))
+    if sys.platform != 'win32' and not os.environ.get('SHELL'):
+        # The ~/.local/bin PATH step of the installer writes the profile of
+        # the shell SHELL names, and writes nothing without one
+        monkeypatch.setenv('SHELL', '/bin/bash')
+    return record
 
 
 @pytest.fixture(autouse=True)
@@ -226,8 +274,9 @@ def windows_scheduler(fake_scheduler: FakeScheduler | None, monkeypatch: pytest.
 def mock_claude_cli(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent E2E tests from executing real Claude CLI commands.
 
-    When Claude is installed locally, configure_mcp_server() calls
-    find_command('claude') to locate the binary and then runs
+    When Claude is installed locally, a run of a profile that runs the
+    machine's binary looks it up with find_command('claude')
+    (setup_claude_executable()) and then runs
     ``claude mcp add --scope {scope} ...`` which writes to real config files:
     - scope=project: writes to .mcp.json in the current working directory
     - scope=user: writes to ~/.claude.json (the global Claude config)
@@ -543,3 +592,54 @@ def mock_repo_path() -> Path:
         )
 
     return repo_path
+
+
+@pytest.fixture(scope='session')
+def stub_releases(tmp_path_factory: pytest.TempPathFactory) -> StubReleases:
+    """Build stub Claude Code releases on demand, once per version for the whole session.
+
+    uv is resolved here, when the fixture is first requested, because a
+    setup run inside a test can rebuild PATH.
+
+    Returns:
+        The builder; its stub programs live in a session temporary directory.
+    """
+    return StubReleases(tmp_path_factory.mktemp('stub-releases'), shutil.which('uv'))
+
+
+@pytest.fixture
+def release_channel() -> Iterator[FakeReleaseChannel]:
+    """Serve releases in the release bucket's layout from 127.0.0.1 for one test."""
+    channel = FakeReleaseChannel().start()
+    try:
+        yield channel
+    finally:
+        channel.stop()
+
+
+@pytest.fixture
+def setup_release_channel(release_channel: FakeReleaseChannel, monkeypatch: pytest.MonkeyPatch) -> FakeReleaseChannel:
+    """The fake release channel, read by the setup run and by every installer child it starts.
+
+    Returns:
+        The channel; a test adds its releases and moves its pointers.
+    """
+    for module in _setup_modules():
+        monkeypatch.setattr(module, 'CLAUDE_RELEASES_BASE_URL', release_channel.url)
+    monkeypatch.setenv(RELEASE_URL_VARIABLE, release_channel.url)
+    return release_channel
+
+
+@pytest.fixture(scope='session')
+def second_release(tmp_path_factory: pytest.TempPathFactory) -> RealRelease:
+    """Install a real Claude Code release other than the machine's, once for the whole session.
+
+    The installer downloads it from the release bucket in target mode, verified
+    against the bucket's manifest, into a session temporary directory; tests
+    serve it from a FakeReleaseChannel or copy it, and never change it.
+
+    Returns:
+        The release; requesting it needs the machine's claude binary.
+    """
+    assert linked_entries_support.CLAUDE_CMD is not None, 'the second release is chosen against the machine binary'
+    return install_second_release(tmp_path_factory.mktemp('second-release'), linked_entries_support.CLAUDE_CMD)

@@ -338,7 +338,7 @@ class TestRecordsAndSummaryFollowTheRewrittenPaths:
         writes = setup_environment.collect_machine_wide_writes(
             profile_dir=profile_dir, command_names=[PROFILE], skip_install=True, install_version=None,
             keep_installed=False, pinned_version=None, ide_clis=[], os_level_env={}, mcp_servers=[],
-            files_to_download=config['files-to-download'], has_dependency_commands=False,
+            files_to_download=config['files-to-download'], has_dependency_commands=False, machine_binary_users='p',
         )
 
         download_rows = [row for row in writes if row.startswith('files-to-download')]
@@ -426,6 +426,8 @@ class TestDeselectionMirror:
             deselected, surviving,
             agents_dir=dirs['agents'], commands_dir=dirs['commands'], rules_dir=dirs['rules'],
             skills_dir=dirs['skills'], hooks_dir=dirs['hooks'], is_isolated=True,
+            claude=setup_environment.setup_claude_executable(None),
+            config_dir=None,
         )
 
         assert not profile_copy.exists()
@@ -551,6 +553,8 @@ class TestLinkedEntriesSeeTheRewrittenDestinations:
             agents_dir=dirs['agents'], commands_dir=dirs['commands'], rules_dir=dirs['rules'],
             skills_dir=dirs['skills'], hooks_dir=dirs['hooks'], is_isolated=True,
             linked_entries=frozenset({'hooks'}),
+            claude=setup_environment.setup_claude_executable(None),
+            config_dir=None,
         )
 
         assert source_file.read_text(encoding='utf-8') == 'override: true\n'

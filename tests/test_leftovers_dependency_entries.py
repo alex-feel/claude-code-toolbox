@@ -110,6 +110,7 @@ def _step(
         manifest_path=profile_dir / 'manifest.json',
         run_at='t',
         failed_commands=failed_commands,
+        claude=setup_environment.setup_claude_executable(None),
     )
 
 

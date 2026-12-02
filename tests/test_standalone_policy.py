@@ -111,6 +111,27 @@ class TestPreferWindowsExecutableIdentity:
         )
 
 
+class TestMachineClaudeLookupIdentity:
+    """Enforce that the helpers keeping a profile's own release out of the machine lookup are identical."""
+
+    @pytest.mark.parametrize('func_name', ['_is_profile_release_file', '_machine_claude_search_path'])
+    def test_function_bodies_identical(self, func_name: str) -> None:
+        TestSudoFallbackHelpersIdentity._assert_function_bodies_identical(func_name)
+
+    def test_release_check_reads_the_manifest_the_setup_writes(self) -> None:
+        """The check names the manifest file and the record field the setup itself writes the release into."""
+        se_source = _read_source(SETUP_ENVIRONMENT)
+        literals = {
+            node.value
+            for node in ast.walk(ast.parse(textwrap.dedent(_extract_function_source(se_source, '_is_profile_release_file'))))
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+
+        assert _module_constant(se_source, 'MANIFEST_FILENAME') in literals
+        assert _module_constant(se_source, 'PROFILE_RELEASE_RECORD_KEY') in literals
+        assert _module_constant(se_source, 'PROFILE_RELEASE_DIR') == 'bin'
+
+
 class TestLineBufferOutputStreamsIdentity:
     """Enforce that _line_buffer_output_streams() is identical in both scripts."""
 
@@ -196,6 +217,55 @@ class TestSudoFallbackHelpersIdentity:
 
     def test_needs_sudo_for_npm_bodies_identical(self) -> None:
         self._assert_function_bodies_identical('needs_sudo_for_npm')
+
+
+def _module_assignment_value(source: str, name: str) -> ast.expr:
+    """Return the expression a module-level assignment gives ``name``."""
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == name for target in node.targets
+        ):
+            return node.value
+    msg = f'Module constant {name!r} not found'
+    raise ValueError(msg)
+
+
+def _module_constant(source: str, name: str) -> object:
+    """Return the literal value a module-level assignment gives ``name``."""
+    return ast.literal_eval(_module_assignment_value(source, name))
+
+
+def _module_assignment(source: str, name: str) -> str:
+    """Return the expression a module-level assignment gives ``name``, as normalized source text."""
+    return ast.unparse(_module_assignment_value(source, name))
+
+
+class TestReleaseInstallHelpersIdentity:
+    """Enforce that the release-bucket and running-binary helpers are identical in both scripts."""
+
+    @pytest.mark.parametrize(
+        'func_name',
+        ['_get_gcs_platform_path', '_cleanup_old_file_before_rename', '_get_unique_old_path', '_rename_running_file_aside'],
+    )
+    def test_function_bodies_identical(self, func_name: str) -> None:
+        TestSudoFallbackHelpersIdentity._assert_function_bodies_identical(func_name)
+
+    def test_releases_base_url_identical(self) -> None:
+        ic_value = _module_constant(_read_source(INSTALL_CLAUDE), 'CLAUDE_RELEASES_BASE_URL')
+        se_value = _module_constant(_read_source(SETUP_ENVIRONMENT), 'CLAUDE_RELEASES_BASE_URL')
+
+        assert ic_value == se_value, (
+            f'CLAUDE_RELEASES_BASE_URL diverged: install_claude={ic_value!r} vs setup_environment={se_value!r}'
+        )
+
+    def test_exact_release_version_pattern_identical(self) -> None:
+        ic_value = _module_assignment(_read_source(INSTALL_CLAUDE), 'EXACT_RELEASE_VERSION_PATTERN')
+        se_value = _module_assignment(_read_source(SETUP_ENVIRONMENT), 'EXACT_RELEASE_VERSION_PATTERN')
+
+        assert ic_value == se_value, (
+            f'EXACT_RELEASE_VERSION_PATTERN diverged: install_claude={ic_value} vs setup_environment={se_value}'
+        )
+        assert ic_value == "re.compile('\\\\d+\\\\.\\\\d+\\\\.\\\\d+')"
 
 
 class TestShellConfigFilesIdentity:

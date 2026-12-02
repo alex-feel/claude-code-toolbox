@@ -300,7 +300,7 @@ def _claude_start_lines(content: str) -> list[str]:
     """Every line of a launch.sh that starts claude."""
     return [
         line.strip() for line in content.splitlines()
-        if line.strip().startswith(('exec claude ', 'claude "'))
+        if line.strip().startswith(('exec "$CLAUDE_BIN" ', '"$CLAUDE_BIN" "'))
     ]
 
 

@@ -73,6 +73,7 @@ from tests.e2e.validators import validate_env_loader_files
 PROFILE_NAME = 'e2e-corp'
 PROFILE_ALIAS = 'e2e-corp-alias'
 PINNED_VERSION = '2.1.85'
+LONE_PIN_ROW = f'Claude Code version pin {PINNED_VERSION}: holds the machine binary, which no other installed profile runs'
 DETECTED_IDE_CLI = 'code'
 _ANSI_SEQUENCE = re.compile(r'\x1b\[[0-9;]*m')
 MACHINE_WIDE_CONTROLS = ('DISABLE_AUTOUPDATER', 'DISABLE_UPDATES', 'CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL')
@@ -644,15 +645,18 @@ class TestMachineWideWritesNamedBeforeConsent:
 
         assert exit_code == 0
         output = _output(capsys)
-        assert 'Machine-wide writes (shared by every profile on this machine):' in output
-        assert f'[machine-wide] Claude Code binary: install or upgrade to {PINNED_VERSION} (used by every profile)' in output
+        assert "Machine-wide writes (outside this profile's directory):" in output
+        assert (
+            f'[machine-wide] Claude Code binary: install or upgrade to {PINNED_VERSION} '
+            f'(machine binary; used by {PROFILE_NAME})'
+        ) in output
         assert (
             f'[machine-wide] {home / ".claude.json"}: installMethod, recorded by the Claude Code installer '
             'when it installs, upgrades or migrates the binary'
         ) in output
-        assert f'[machine-wide] Claude Code version pin {PINNED_VERSION}: holds the binary every profile uses' in output
+        assert f'[machine-wide] {LONE_PIN_ROW}' in output
         rows = _machine_wide_rows(output)
-        pin_index = rows.index(f'Claude Code version pin {PINNED_VERSION}: holds the binary every profile uses')
+        pin_index = rows.index(LONE_PIN_ROW)
         assert rows[pin_index + 1] == (
             f'IDE extension {setup_environment.IDE_EXTENSION_ID} {PINNED_VERSION}: '
             f'installed into {DETECTED_IDE_CLI} (used by every profile)'
@@ -677,7 +681,7 @@ class TestMachineWideWritesNamedBeforeConsent:
 
         assert exit_code == 0
         output = _output(capsys)
-        assert 'Machine-wide writes (shared by every profile on this machine):' in output
+        assert "Machine-wide writes (outside this profile's directory):" in output
         assert 'recorded by the Claude Code installer' not in output, \
             'Under --skip-install no installer runs, so no installMethod write is named'
         assert 'Claude Code binary:' not in output
@@ -699,7 +703,7 @@ class TestMachineWideWritesNamedBeforeConsent:
 
         assert exit_code == 0
         output = _output(capsys)
-        assert f'[machine-wide] Claude Code version pin {PINNED_VERSION}: holds the binary every profile uses' in output
+        assert f'[machine-wide] {LONE_PIN_ROW}' in output
         assert '[machine-wide] IDE extension' not in output
 
     def test_isolated_dry_run_names_destinations_project_servers_and_dependencies(
@@ -758,7 +762,10 @@ class TestMachineWideWritesNamedBeforeConsent:
 
         assert exit_code == 0
         output = _output(capsys)
-        assert '[machine-wide] Claude Code binary: keep the installed version 2.1.80 (used by every profile)' in output
+        assert (
+            '[machine-wide] Claude Code binary: keep the installed version 2.1.80 '
+            f'(machine binary; used by base, {PROFILE_NAME})'
+        ) in output
         assert 'install or upgrade' not in output
         assert f'[machine-wide] {home / ".claude.json"}: installMethod, recorded by the Claude Code installer' in output, \
             'A kept binary can still be migrated, so the installMethod record is named'
