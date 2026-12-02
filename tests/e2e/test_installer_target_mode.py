@@ -409,6 +409,24 @@ class TestEntryPaths:
         assert result.returncode == 0, result.stderr
         assert INSTALL_DIR_VARIABLE in result.stdout
 
+    @pytest.mark.parametrize(
+        'command',
+        [
+            pytest.param([sys.executable, '-m', 'scripts.cli', 'install', '--help'], id='cc-toolbox'),
+            pytest.param([sys.executable, str(REPO_ROOT / 'scripts' / 'install_claude.py'), '--help'], id='script'),
+        ],
+    )
+    def test_help_describes_what_target_mode_changes(self, command: list[str]) -> None:
+        """The help names the machine preparation target mode keeps and what it leaves out."""
+        result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60, check=False)
+
+        assert result.returncode == 0, result.stderr
+        text = ' '.join(result.stdout.split())
+        assert 'Git Bash and the PowerShell execution policy on Windows, ~/.local/bin on PATH' in text
+        assert 'needs no Node.js or npm' in text
+        assert 'never into ~/.local/bin' in text
+        assert 'refuses latest and CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=npm' in text
+
     @pytest.mark.parametrize('platform_dir', UNIX_WRAPPERS)
     def test_unix_wrapper_passes_the_variables(self, platform_dir: str, tmp_path: Path) -> None:
         variables = {INSTALL_DIR_VARIABLE: str(tmp_path / 'bisect' / 'bin'), VERSION_VARIABLE: RELEASE}

@@ -4689,13 +4689,20 @@ USAGE = '''usage: install_claude.py
 Installs Git Bash (Windows), checks Node.js compatibility, and installs
 Claude Code via the native installer with npm fallback.
 
+With CLAUDE_CODE_TOOLBOX_INSTALL_DIR set, the installer runs in target
+mode: it prepares the machine as the regular install does (Git Bash and
+the PowerShell execution policy on Windows, ~/.local/bin on PATH), needs
+no Node.js or npm, puts the exact release CLAUDE_CODE_TOOLBOX_VERSION
+names into that directory and never into ~/.local/bin, and refuses latest
+and CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=npm.
+
 The installer takes no command-line arguments; behavior is controlled by
 environment variables:
 
   CLAUDE_CODE_TOOLBOX_INSTALL_METHOD  auto (default) | native | npm
   CLAUDE_CODE_TOOLBOX_VERSION         install a specific Claude Code version
   CLAUDE_CODE_TOOLBOX_INSTALL_DIR     install the exact release CLAUDE_CODE_TOOLBOX_VERSION
-                                      names into this directory only
+                                      names into this directory (target mode)
   CLAUDE_CODE_TOOLBOX_ALLOW_ROOT     1 allows running as root on Linux/macOS
   CLAUDE_CODE_TOOLBOX_GIT_BASH_PATH   override the Git Bash executable path
   GITHUB_TOKEN                        raises GitHub API rate limits
