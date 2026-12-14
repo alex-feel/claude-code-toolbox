@@ -14,7 +14,7 @@ Define your complete Claude Code environment in a single YAML file -- custom age
 ## Features
 
 - **Custom agents** -- specialized subagents for code review, research, debugging, and any workflow you design
-- **MCP servers** -- HTTP, SSE, and stdio transports with scope-based registration; unchanged servers are skipped on reruns, preserving their OAuth authentication
+- **MCP servers** -- HTTP, SSE, and stdio transports with scope-based registration; an HTTP or SSE server can take a static header or a `headers-helper` command that computes its headers on every connection (HTTP Basic auth built from two variables, a short-lived token); unchanged servers are skipped on reruns, preserving their OAuth authentication
 - **Slash commands** -- custom commands for frequently used workflows
 - **Rules** -- user-scope rule files for coding standards, security policies, and project conventions
 - **Skills** -- multi-file skill packages for complex agent capabilities
