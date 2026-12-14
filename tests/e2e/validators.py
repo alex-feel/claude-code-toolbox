@@ -308,11 +308,12 @@ def validate_mcp_json(path: Path, config: dict[str, Any]) -> list[str]:
 def _validate_profile_headers_helpers(path: Path, config: dict[str, Any], servers: dict[str, Any]) -> list[str]:
     """Check the headersHelper of each profile server whose configuration declares a headers-helper.
 
-    The golden configuration spells the helper's script as ~/.claude/scripts/NAME,
-    which an isolated run re-roots into the profile directory (the directory
-    holding the MCP config file). On Windows, where Claude Code runs the
-    helper through cmd.exe, the path is expanded and double-quoted; elsewhere
-    the ~ path stays for the shell to resolve.
+    The golden configuration spells the helper's script as ~/.claude/scripts/NAME.
+    The script is expected below the directory holding the MCP config file:
+    an isolated run re-roots the path into its profile directory, and a file
+    written straight into ~/.claude keeps it there. On Windows, where Claude
+    Code runs the helper through cmd.exe, the path is expanded and
+    double-quoted; elsewhere the ~ path stays for the shell to resolve.
 
     Args:
         path: Path to the profile MCP config file.
@@ -334,7 +335,8 @@ def _validate_profile_headers_helpers(path: Path, config: dict[str, Any], server
             script_path = profile_dir.joinpath(*script.split('/'))
             expected = f'{prefix}"{script_path}"'
         else:
-            expected = f'{prefix}~/.claude/{profile_dir.name}/{script}'
+            profile_part = '' if profile_dir.name == '.claude' else f'{profile_dir.name}/'
+            expected = f'{prefix}~/.claude/{profile_part}{script}'
         actual = servers[name].get('headersHelper')
         if actual != expected:
             errors.append(f"Server '{name}': headersHelper {actual!r}, expected {expected!r}")
