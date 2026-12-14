@@ -11,6 +11,7 @@ These tests verify that:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ import pytest
 from scripts import install_claude
 
 
+@pytest.mark.usefixtures('e2e_isolated_home')
 class TestSourceAwareUpgrade:
     """E2E tests for the source-aware upgrade path in ensure_claude().
 
@@ -95,9 +97,10 @@ class TestSourceAwareUpgrade:
 
     def test_auto_mode_native_fallback_to_npm(
         self,
+        e2e_isolated_home: dict[str, Path],
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """When native upgrade fails in auto mode, npm fallback is attempted."""
+        """When native upgrade fails in auto mode, npm fallback is attempted and recorded as a global install."""
         with (
             patch('platform.system', return_value='Linux'),
             patch.object(
@@ -131,6 +134,8 @@ class TestSourceAwareUpgrade:
         assert 'falling back to npm' in combined.lower(), (
             'Should show npm fallback message when native upgrade fails'
         )
+        recorded = json.loads((e2e_isolated_home['home'] / '.claude.json').read_text(encoding='utf-8'))
+        assert recorded['installMethod'] == 'global'
 
     def test_native_mode_no_npm_on_upgrade_failure(self) -> None:
         """When CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=native, npm is not used even if native upgrade fails."""
