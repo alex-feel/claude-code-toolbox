@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="2154.6" height="500.3" viewBox="0 0 2154.6 500.3" role="img" aria-labelledby="logo-title logo-desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="2272.6" height="768.4" viewBox="0 0 2272.6 768.4" role="img" aria-labelledby="logo-title logo-desc">
 <title id="logo-title">Claude Code Toolbox</title>
-<desc id="logo-desc">Horizontal logo on a light plate.</desc>
-<rect x="0" y="0" width="2154.6" height="500.3" rx="96" fill="#F0EEE6"/>
-<g transform="translate(64 64)">
+<desc id="logo-desc">Horizontal logo on a white plate.</desc>
+<rect x="0" y="0" width="2272.6" height="768.4" rx="160.1" fill="#FFFFFF"/>
+<g transform="translate(123.3 198.1)">
 <g transform="translate(10,-20) scale(0.76)">
 	<g id="symbol">
 		<g id="bottom-layer">
