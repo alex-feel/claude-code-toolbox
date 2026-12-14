@@ -522,6 +522,7 @@ class TestMcpHeadersHelper:
         assert f'mcp-servers e2e-helper headers-helper: {helper} -> {rerooted}' in _rerooted_rows(output)
 
 
+@pytest.mark.usefixtures('e2e_isolated_home')
 class TestSummaryRows:
     """The installation summary and --dry-run mark every rewritten item."""
 
