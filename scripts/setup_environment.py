@@ -343,6 +343,13 @@ TILDE_EXPANSION_KEYS: set[str] = {
     'awsCredentialExport',
 }
 
+# The mcp-servers key of an http or sse server whose value Claude Code stores
+# as the server's headersHelper: a command it runs through the shell (cmd.exe
+# on Windows) on every connection, merging the JSON object it prints into the
+# request headers. Its ~ paths are expanded and quoted on Windows and its
+# base config-home paths re-rooted exactly as a TILDE_EXPANSION_KEYS value's.
+MCP_HEADERS_HELPER_KEY = 'headers-helper'
+
 # Keys that are NOT allowed in the user-settings section
 # These keys have path resolution issues or are inherently profile-specific
 USER_SETTINGS_EXCLUDED_KEYS: set[str] = {
@@ -2253,8 +2260,8 @@ class ConfigHomeReroot:
     """Rewrite paths that name the base config home into an isolated run's profile directory.
 
     A configuration written for the base profile spells its files-to-download
-    destinations, its dependency commands and its apiKeyHelper against
-    ``~/.claude``. Installed as an isolated profile, every such path is
+    destinations, its dependency commands, its apiKeyHelper and its MCP
+    servers' headers-helper against ``~/.claude``. Installed as an isolated profile, every such path is
     rewritten to the same path inside the profile directory, keeping the
     author's home token and separator (``~/.claude/x`` becomes
     ``~/.claude/NAME/x``, ``$env:USERPROFILE\\.claude\\x`` becomes
@@ -2350,13 +2357,14 @@ class ConfigHomeReroot:
         """Rewrite the resolved configuration in place.
 
         Rewrites every files-to-download destination, every dependency
-        command of every platform list and every TILDE_EXPANSION_KEYS value
-        of user-settings, and the destinations of the deselected
-        files-to-download entries, so the removal plan resolves the same
-        files the install wrote. On Windows a TILDE_EXPANSION_KEYS value is
-        a command cmd.exe runs and goes through rewrite_for_cmd(); the
-        dependency commands keep the plain rewrite, because PowerShell reads
-        a quoted path in command position as a string rather than a call.
+        command of every platform list, every TILDE_EXPANSION_KEYS value of
+        user-settings and every mcp-servers headers-helper, and the
+        destinations of the deselected files-to-download entries, so the
+        removal plan resolves the same files the install wrote. On Windows a
+        TILDE_EXPANSION_KEYS value and a headers-helper are commands cmd.exe
+        runs and go through rewrite_for_cmd(); the dependency commands keep
+        the plain rewrite, because PowerShell reads a quoted path in command
+        position as a string rather than a call.
 
         Args:
             config: The resolved, component-selected configuration.
@@ -2381,17 +2389,30 @@ class ConfigHomeReroot:
                         if rewritten != command:
                             command_list[index] = rewritten
                             records.append(RerootedPath('dependencies', str(platform_key), command, rewritten))
+        rewrite_shell_command = self.rewrite_for_cmd if sys.platform == 'win32' else self.rewrite
         user_settings = config.get('user-settings')
         if isinstance(user_settings, dict):
             settings_dict = cast(dict[str, Any], user_settings)
-            rewrite_setting = self.rewrite_for_cmd if sys.platform == 'win32' else self.rewrite
             for key in sorted(TILDE_EXPANSION_KEYS):
                 setting = settings_dict.get(key)
                 if isinstance(setting, str):
-                    rewritten = rewrite_setting(setting)
+                    rewritten = rewrite_shell_command(setting)
                     if rewritten != setting:
                         settings_dict[key] = rewritten
                         records.append(RerootedPath('user-settings', key, setting, rewritten))
+        servers = config.get('mcp-servers')
+        if isinstance(servers, list):
+            for server in cast(list[object], servers):
+                if not isinstance(server, dict):
+                    continue
+                server_dict = cast(dict[str, Any], server)
+                helper = server_dict.get(MCP_HEADERS_HELPER_KEY)
+                if isinstance(helper, str):
+                    rewritten = rewrite_shell_command(helper)
+                    if rewritten != helper:
+                        server_dict[MCP_HEADERS_HELPER_KEY] = rewritten
+                        label = f'{server_dict.get("name")} {MCP_HEADERS_HELPER_KEY}'
+                        records.append(RerootedPath('mcp-servers', label, helper, rewritten))
         if deselected is not None:
             self._rewrite_destinations(deselected.get('files-to-download'), None)
         return records
@@ -14794,6 +14815,10 @@ def _prepare_windows_bash_env(
 # file-based (create_mcp_config_file) and never reaches the Claude CLI.
 MCP_CLI_SCOPES: tuple[str, str, str] = ('user', 'local', 'project')
 
+# The environment variable that carries an MCP server entry's JSON from the
+# setup to the Git Bash running `claude mcp add-json` on Windows
+MCP_ENTRY_JSON_VARIABLE = 'CLAUDE_CODE_TOOLBOX_MCP_ENTRY_JSON'
+
 
 class McpServerActionPlan(NamedTuple):
     """Decision for one (server, scope) pair at the MCP configuration step.
@@ -14961,6 +14986,27 @@ def _mcp_env_list_to_dict(env_list: list[str]) -> dict[str, str]:
     return env_dict
 
 
+def mcp_headers_helper(server: dict[str, Any]) -> str | None:
+    """Return the headersHelper command an http or sse server declares, as Claude Code receives it.
+
+    Claude Code runs the helper through a shell on every connection: on
+    Windows through cmd.exe, which resolves no ``~``, so each tilde path is
+    expanded and double-quoted exactly as an apiKeyHelper value is
+    (expand_tildes_for_cmd()); elsewhere the shell resolves ``~`` itself and
+    the command is kept as written.
+
+    Args:
+        server: MCP server spec from the resolved YAML config.
+
+    Returns:
+        The command, or None when the server declares no helper.
+    """
+    helper = server.get(MCP_HEADERS_HELPER_KEY)
+    if not isinstance(helper, str) or not helper:
+        return None
+    return expand_tildes_for_cmd(helper) if sys.platform == 'win32' else helper
+
+
 def _build_expected_mcp_entry(server: dict[str, Any]) -> dict[str, Any] | None:
     """Predict the mcpServers entry `claude mcp add` writes for a server spec.
 
@@ -14968,8 +15014,9 @@ def _build_expected_mcp_entry(server: dict[str, Any]) -> dict[str, Any] | None:
     platform so the result is byte-comparable with the live entry: stdio
     commands get YAML args appended (quoted), tildes expanded, and on Windows
     backslashes converted plus the `cmd /c` wrapper applied to npx commands,
-    with the declared env attached; http/sse entries carry url and parsed
-    headers.
+    with the declared env attached; http/sse entries carry url, parsed
+    headers and the headersHelper (mcp_headers_helper()), and the entry of
+    a server with a helper is exactly what `claude mcp add-json` registers.
 
     Args:
         server: MCP server spec from the resolved YAML config.
@@ -14989,6 +15036,9 @@ def _build_expected_mcp_entry(server: dict[str, Any]) -> dict[str, Any] | None:
             key, sep, value = str(header).partition(':')
             if sep:
                 entry['headers'] = {key.strip(): value.strip()}
+        helper = mcp_headers_helper(server)
+        if helper is not None:
+            entry['headersHelper'] = helper
         return entry
 
     if command:
@@ -15026,9 +15076,10 @@ def _mcp_entries_equal(live: object, expected: dict[str, Any]) -> bool:
     """Compare a live mcpServers entry with the expected one.
 
     Only toolbox-controlled fields participate (type, command, url, args,
-    env, headers); fields the CLI may add on its own never force a
-    reconfiguration. An absent args/env/headers key is equivalent to an
-    empty one, matching the CLI's varying serialization across transports.
+    env, headers, headersHelper); fields the CLI may add on its own never
+    force a reconfiguration. An absent args/env/headers key is equivalent to
+    an empty one, matching the CLI's varying serialization across transports,
+    and an absent headersHelper to none.
 
     Args:
         live: The stored entry (any type; non-dicts never match).
@@ -15049,6 +15100,7 @@ def _mcp_entries_equal(live: object, expected: dict[str, Any]) -> bool:
             'args': entry.get('args') or [],
             'env': entry.get('env') or {},
             'headers': entry.get('headers') or {},
+            'headersHelper': entry.get('headersHelper') or None,
         }
 
     return _normalized(live_dict) == _normalized(expected)
@@ -15223,6 +15275,56 @@ def _remove_mcp_server_from_cli_scopes(
             run_command(remove_cmd, capture_output=True, env=remove_env)
 
 
+def _add_mcp_server_json(
+    claude_cmd: str | Path,
+    name: str,
+    scope: str,
+    entry: dict[str, Any],
+    nodejs_dir: str | None,
+    artifact_base_dir: Path | None,
+) -> subprocess.CompletedProcess[str]:
+    """Register an MCP server entry whole with `claude mcp add-json`.
+
+    The CLI stores the entry it is given, so the registration is exactly
+    the entry _build_expected_mcp_entry() predicts. On Windows the command
+    runs through Git Bash like every other `claude mcp` call, and the JSON
+    reaches bash in the MCP_ENTRY_JSON_VARIABLE environment variable rather
+    than on its command line, where Git Bash would read each pair of
+    backslashes of a Windows path as one; elsewhere it runs directly.
+
+    Args:
+        claude_cmd: The claude executable.
+        name: MCP server name.
+        scope: The CLI scope to register at.
+        entry: The mcpServers entry to store.
+        nodejs_dir: Verified Node.js directory path, or None if not verified.
+        artifact_base_dir: Isolated profile directory, or None.
+
+    Returns:
+        The completed `claude mcp add-json` process.
+    """
+    entry_json = json.dumps(entry, separators=(',', ':'), ensure_ascii=False)
+    info(f'Configuring MCP server {name} with headersHelper...')
+    if platform.system() == 'Windows':
+        env = _prepare_windows_bash_env(claude_cmd, nodejs_dir)
+        bash_cmd = (
+            f'"{env.unix_claude_cmd}" mcp add-json --scope {shlex.quote(scope)} '
+            f'{shlex.quote(name)} "${MCP_ENTRY_JSON_VARIABLE}"'
+        )
+        extra_env: dict[str, str] = {'PATH': env.unix_explicit_path, MCP_ENTRY_JSON_VARIABLE: entry_json}
+        if artifact_base_dir is not None:
+            extra_env['CLAUDE_CONFIG_DIR'] = str(artifact_base_dir)
+        return run_bash_command(bash_cmd, capture_output=True, login_shell=True, extra_env=extra_env)
+    run_env: dict[str, str] | None = None
+    if artifact_base_dir is not None:
+        run_env = {**os.environ, 'CLAUDE_CONFIG_DIR': str(artifact_base_dir)}
+    return run_command(
+        [str(claude_cmd), 'mcp', 'add-json', '--scope', scope, name, entry_json],
+        capture_output=True,
+        env=run_env,
+    )
+
+
 def configure_mcp_server(
     server: dict[str, Any],
     nodejs_dir: str | None = None,
@@ -15299,9 +15401,16 @@ def configure_mcp_server(
             # additional header values.
             # See: https://github.com/anthropics/claude-code/issues/2341
 
+            helper_entry = _build_expected_mcp_entry(server) if mcp_headers_helper(server) is not None else None
+            if helper_entry is not None:
+                # `claude mcp add` has no option for headersHelper, so a server
+                # declaring one is registered whole with `claude mcp add-json`
+                result = _add_mcp_server_json(
+                    claude_cmd, str(name), str(scope), helper_entry, nodejs_dir, artifact_base_dir,
+                )
             # Windows HTTP transport - use bash for consistent cross-platform behavior
             # This eliminates PowerShell's exit code quirks and CMD escaping issues
-            if system == 'Windows':
+            elif system == 'Windows':
                 debug_log(f'=== MCP Server Configuration: {name} ===')
                 debug_log(f'claude_cmd: {claude_cmd}')
 
@@ -15728,6 +15837,9 @@ def create_mcp_config_file(
             if header and ':' in header:
                 key, _, value = header.partition(':')
                 server_config['headers'] = {key.strip(): value.strip()}
+            helper = mcp_headers_helper(server)
+            if helper is not None:
+                server_config['headersHelper'] = helper
 
         # Stdio transport - with proper command + args format
         command = server.get('command')
