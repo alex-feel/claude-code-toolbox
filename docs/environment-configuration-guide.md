@@ -301,7 +301,7 @@ uvx cc-toolbox setup my-profile.yaml --command-names my-profile-2
 $env:CLAUDE_CODE_TOOLBOX_ENV_CONFIG='https://raw.githubusercontent.com/org/repo/main/config.yaml'; $env:CLAUDE_CODE_TOOLBOX_COMMAND_NAMES='my-env-2'; iex (irm 'https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/scripts/windows/setup-environment.ps1')
 ```
 
-Setup places these sections into `~/.claude/NAME` itself: agents, slash commands, rules, skills, the system prompt, hook files and their [`hooks.helpers`](#hook-helpers), the launchers, `config.json`, and the profile manifest. A [`files-to-download`](#files-to-download) destination, a [`dependencies`](#dependencies) command, or an `apiKeyHelper` that names the base `~/.claude` is re-rooted into the profile as well; see [Paths that name the base config home](#paths-that-name-the-base-config-home). Dependency commands also see `CLAUDE_CONFIG_DIR` set to the profile directory. A module that hook scripts import from their own directory belongs in `hooks.helpers`, which follows the scripts into the profile in both modes.
+Setup places these sections into `~/.claude/NAME` itself: agents, slash commands, rules, skills, the system prompt, hook files and their [`hooks.helpers`](#hook-helpers), the launchers, `config.json`, and the profile manifest. A [`files-to-download`](#files-to-download) destination, a [`dependencies`](#dependencies) command, an `apiKeyHelper`, or an MCP server's [`headers-helper`](#the-headers-helper-field) that names the base `~/.claude` is re-rooted into the profile as well; see [Paths that name the base config home](#paths-that-name-the-base-config-home). Dependency commands also see `CLAUDE_CONFIG_DIR` set to the profile directory. A module that hook scripts import from their own directory belongs in `hooks.helpers`, which follows the scripts into the profile in both modes.
 
 ##### Paths that name the base config home
 
@@ -310,6 +310,7 @@ A configuration written for the base profile spells its paths against `~/.claude
 - every `files-to-download` destination,
 - every `dependencies` command, in every platform list,
 - the `apiKeyHelper` and `awsCredentialExport` values of `user-settings`, before the Windows tilde expansion,
+- the [`headers-helper`](#the-headers-helper-field) of every `mcp-servers` entry, before the Windows tilde expansion,
 
 whenever the path names the base config home in any spelling (`~/.claude`, `$HOME/.claude`, `${HOME}/.claude`, `"$HOME"/.claude`, `$env:USERPROFILE\.claude`, `%USERPROFILE%\.claude`, with forward or back slashes) or one of the `~/.claude.json` siblings (`~/.claude.json`, `~/.claude.json.backup`, `~/.claude.json.corrupted.*`). The rewrite keeps the author's home token and separator and inserts the profile below `.claude`: `~/.claude/CLAUDE.md` becomes `~/.claude/NAME/CLAUDE.md`, `rm -rf "$HOME/.claude/statsig"` becomes `rm -rf "$HOME/.claude/NAME/statsig"`, `$env:USERPROFILE\.claude\statsig` becomes `$env:USERPROFILE\.claude\NAME\statsig`, and `~/.claude.json.backup` becomes `~/.claude/NAME/.claude.json.backup`. A profile relocated by a [`CLAUDE_CONFIG_DIR` override](#claude_config_dir-override-isolated-mode) receives the same paths under its own directory, spelled relative to the home when it lies below the home and absolute otherwise.
 
@@ -750,7 +751,7 @@ MCP (Model Context Protocol) servers extend Claude Code with additional capabili
 #### HTTP Transport
 
 - **Required fields:** `name`, `transport: "http"`, `url`
-- **Optional fields:** `scope`, `header`
+- **Optional fields:** `scope`, `header`, [`headers-helper`](#the-headers-helper-field)
 
 ```yaml
 mcp-servers:
@@ -824,7 +825,7 @@ mcp-servers:
 
 The setup compares every declared server with the configuration already stored at its target scope (the isolated `.claude.json` when `command-names` is set, otherwise the base one) and skips the `claude mcp remove`/`claude mcp add` cycle when they match. This matters because `claude mcp remove` deletes the stored MCP OAuth tokens of `http`/`sse` servers (they are keyed by server name plus a hash of the type/url/headers triple), and re-adding restores only the connection settings, never the tokens: without the comparison, every setup run would silently de-authenticate every authenticated remote server.
 
-- A server is skipped only when the live entry at its **declared scope** matches the declared configuration exactly (type, command, args, env, url, headers; a same-name match at a different scope is not a match). Skipped servers appear in the completion summary as `MCP servers unchanged (skipped, tokens preserved)`.
+- A server is skipped only when the live entry at its **declared scope** matches the declared configuration exactly (type, command, args, env, url, headers, headersHelper; a same-name match at a different scope is not a match). Skipped servers appear in the completion summary as `MCP servers unchanged (skipped, tokens preserved)`.
 - A same-name leftover at another scope (which would shadow the declared entry) is still removed, without touching the matching entry or its tokens.
 - When the declared configuration **changed**, the server is removed and re-added. For `http`/`sse` servers this clears the stored OAuth tokens -- unavoidably, because the token key is derived from the changed configuration itself -- and the setup prints a warning to re-authenticate via `/mcp`.
 - When the live state cannot be read (for example a corrupt `.claude.json`), the setup falls back to the full remove-and-add cycle so the declared configuration always wins.
@@ -854,9 +855,53 @@ Sets an HTTP header for both `http` and `sse` transports.
 - **Format:** `"Header-Name: value"`
 - **Example:** `header: "Authorization: Bearer token123"`
 
+#### The `headers-helper` Field
+
+Sets a command that computes the request headers of an `http` or `sse` server each time Claude Code connects to it. Use it when the credential has to be built, rotated, or fetched at connect time: HTTP Basic auth built from two variables, a short-lived token, a Kerberos or SSO ticket. Setup stores the value as the server's `headersHelper` at every scope it writes (`user`, `local`, `project`, `profile`), alone or beside `header`.
+
+- **Format:** a shell command, kept as written
+- **Output:** the command prints one JSON object of string values; Claude Code merges it into the request headers, and a header it prints overrides a `header` of the same name
+- **When it runs:** on every connection and reconnect, with a 10-second limit; after a `401` or `403` Claude Code runs it again and retries the call once
+- **Variables it receives:** `CLAUDE_CODE_MCP_SERVER_NAME` and `CLAUDE_CODE_MCP_SERVER_URL`, so one helper can serve several servers
+- **Shell:** `cmd.exe` on Windows, `sh` elsewhere. On Windows setup expands each `~` path of the value to an absolute path and double-quotes it, exactly as it does for an `apiKeyHelper` in [`user-settings`](#user-settings); elsewhere the shell resolves `~` itself
+- **Working directory:** the configuration directory for a `user` server (the profile directory in an isolated profile), the project directory for a `local` or `project` server, and the session's working directory for a `profile` server, so give the script as a `~` path, an absolute path, or a command on `PATH`
+- **Trust and credentials:** Claude Code runs the helper of a `local` or `project` server only in a folder you trusted, and runs a `project` server's helper without your variables whose names look like credentials (`TOKEN`, `SECRET`, `PASSWORD`, `KEY`, `AUTH`), so such a helper reads its credential from a file
+
+`claude mcp add` has no option for the helper, so setup registers a server that declares one with `claude mcp add-json`, which stores the entry setup builds. The helper takes part in [Idempotent Reconfiguration](#idempotent-reconfiguration): an unchanged helper keeps the stored server and its tokens, and a changed one registers the server again.
+
+Several servers at one URL, one per account, can share one helper. This one builds HTTP Basic auth from two variables named after the server, `METRICS_TEAM_A_PUBLIC_KEY` and `METRICS_TEAM_A_SECRET_KEY` for `metrics-team-a`:
+
+```yaml
+files-to-download:
+  - source: "scripts/basic-auth-headers.py"
+    dest: "~/.claude/scripts/basic-auth-headers.py"
+
+mcp-servers:
+  - name: "metrics-team-a"
+    transport: "http"
+    url: "https://metrics.example.com/api/mcp"
+    headers-helper: "uv run --no-project --python 3.12 ~/.claude/scripts/basic-auth-headers.py"
+  - name: "metrics-team-b"
+    transport: "http"
+    url: "https://metrics.example.com/api/mcp"
+    headers-helper: "uv run --no-project --python 3.12 ~/.claude/scripts/basic-auth-headers.py"
+```
+
+```python
+import base64
+import json
+import os
+
+prefix = os.environ['CLAUDE_CODE_MCP_SERVER_NAME'].upper().replace('-', '_')
+pair = f'{os.environ[prefix + "_PUBLIC_KEY"]}:{os.environ[prefix + "_SECRET_KEY"]}'
+print(json.dumps({'Authorization': 'Basic ' + base64.b64encode(pair.encode()).decode()}))
+```
+
+Each user sets the variables once, and a rotated key changes in its variable alone, because no configuration file holds a copy. In an isolated profile the downloaded script and the helper's path both move into the profile directory (see [Paths that name the base config home](#paths-that-name-the-base-config-home)).
+
 #### MCP Server Permissions
 
-MCP servers are registered with Claude Code via `claude mcp add` (with scope-based routing). To pre-allow specific MCP tools without a per-use confirmation prompt, add `mcp__servername` (or `mcp__servername__toolname`) entries to `permissions.allow` under [`user-settings`](#user-settings).
+MCP servers are registered with Claude Code via `claude mcp add`, or `claude mcp add-json` for a server with a `headers-helper` (with scope-based routing). To pre-allow specific MCP tools without a per-use confirmation prompt, add `mcp__servername` (or `mcp__servername__toolname`) entries to `permissions.allow` under [`user-settings`](#user-settings).
 
 ### Environment Variables
 

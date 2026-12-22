@@ -489,6 +489,40 @@ class TestSpellingsAndExemptions:
 
 
 @pytest.mark.usefixtures('e2e_isolated_home')
+class TestMcpHeadersHelper:
+    """An MCP server's headers-helper names the base config home like an apiKeyHelper and is re-rooted the same way."""
+
+    def test_profile_server_helper_points_into_the_profile(
+        self, e2e_isolated_home: dict[str, Path], configs: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The written mcp.json carries the re-rooted helper, expanded and quoted on Windows, and the summary marks it."""
+        home = e2e_isolated_home['home']
+        profile_dir = e2e_isolated_home['claude_dir'] / PROFILE
+        helper = f'{HELPER_COMMAND} ~/.claude/scripts/username.py'
+        cfg = write_config(configs, 'env.yaml', {
+            'name': 'Helper Env',
+            'files-to-download': [{'source': 'files/username.py', 'dest': '~/.claude/scripts/username.py'}],
+            'mcp-servers': [{
+                'name': 'e2e-helper',
+                'scope': 'profile',
+                'transport': 'http',
+                'url': 'https://example.invalid/mcp',
+                'headers-helper': helper,
+            }],
+        })
+
+        assert run_main([str(cfg), *SKIP, '--yes', '--command-names', PROFILE], real_mcp=True) == 0
+
+        output = _output(capsys)
+        stored = json.loads((profile_dir / 'mcp.json').read_text(encoding='utf-8'))['mcpServers']['e2e-helper']
+        script = _helper_path(home, '.claude', PROFILE, 'scripts', 'username.py')
+        assert stored == {'type': 'http', 'url': 'https://example.invalid/mcp', 'headersHelper': f'{HELPER_COMMAND} {script}'}
+        assert (profile_dir / 'scripts' / 'username.py').read_text(encoding='utf-8') == 'print("user")\n'
+        rerooted = f'{HELPER_COMMAND} {_quoted_on_windows(f"~/.claude/{PROFILE}/scripts/username.py")}'
+        assert f'mcp-servers e2e-helper headers-helper: {helper} -> {rerooted}' in _rerooted_rows(output)
+
+
+@pytest.mark.usefixtures('e2e_isolated_home')
 class TestSummaryRows:
     """The installation summary and --dry-run mark every rewritten item."""
 

@@ -304,6 +304,45 @@ def validate_mcp_json(path: Path, config: dict[str, Any]) -> list[str]:
         server_errors = _validate_mcp_server_config(name, server_config)
         errors.extend(server_errors)
 
+    errors.extend(_validate_profile_headers_helpers(path, config, servers))
+    return errors
+
+
+def _validate_profile_headers_helpers(path: Path, config: dict[str, Any], servers: dict[str, Any]) -> list[str]:
+    """Check the headersHelper of each profile server whose configuration declares a headers-helper.
+
+    The golden configuration spells the helper's script as ~/.claude/scripts/NAME.
+    The script is expected below the directory holding the MCP config file:
+    an isolated run re-roots the path into its profile directory, and a file
+    written straight into ~/.claude keeps it there. On Windows, where Claude
+    Code runs the helper through cmd.exe, the path is expanded and
+    double-quoted; elsewhere the ~ path stays for the shell to resolve.
+
+    Args:
+        path: Path to the profile MCP config file.
+        config: Golden configuration dictionary.
+        servers: The file's mcpServers object.
+
+    Returns:
+        List of error strings.
+    """
+    errors: list[str] = []
+    profile_dir = path.parent
+    for server in config.get('mcp-servers', []):
+        declared = server.get('headers-helper')
+        name = server.get('name')
+        if not declared or name not in servers:
+            continue
+        prefix, _, script = declared.partition('~/.claude/')
+        if sys.platform == 'win32':
+            script_path = profile_dir.joinpath(*script.split('/'))
+            expected = f'{prefix}"{script_path}"'
+        else:
+            profile_part = '' if profile_dir.name == '.claude' else f'{profile_dir.name}/'
+            expected = f'{prefix}~/.claude/{profile_part}{script}'
+        actual = servers[name].get('headersHelper')
+        if actual != expected:
+            errors.append(f"Server '{name}': headersHelper {actual!r}, expected {expected!r}")
     return errors
 
 

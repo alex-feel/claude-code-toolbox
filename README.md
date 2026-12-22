@@ -1,11 +1,8 @@
 <h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/.github/images/banner-dark.svg">
-    <img alt="Claude Code Toolbox" src="https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/.github/images/banner.svg" width="600">
-  </picture>
+  <img alt="Claude Code Toolbox" src="https://raw.githubusercontent.com/alex-feel/claude-code-toolbox/main/.github/images/banner.svg" width="600">
 </h1>
 
-[![GitHub License](https://img.shields.io/github/license/alex-feel/claude-code-toolbox)](https://github.com/alex-feel/claude-code-toolbox/blob/main/LICENSE) [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/alex-feel/claude-code-toolbox)
+[![GitHub License](https://img.shields.io/github/license/alex-feel/claude-code-toolbox)](https://github.com/alex-feel/claude-code-toolbox/blob/main/LICENSE)
 
 Automated installers and an environment configuration framework for Claude Code on Windows, macOS, and Linux.
 
@@ -14,7 +11,7 @@ Define your complete Claude Code environment in a single YAML file -- custom age
 ## Features
 
 - **Custom agents** -- specialized subagents for code review, research, debugging, and any workflow you design
-- **MCP servers** -- HTTP, SSE, and stdio transports with scope-based registration; unchanged servers are skipped on reruns, preserving their OAuth authentication
+- **MCP servers** -- HTTP, SSE, and stdio transports with scope-based registration; an HTTP or SSE server can take a static header or a `headers-helper` command that computes its headers on every connection (HTTP Basic auth built from two variables, a short-lived token); unchanged servers are skipped on reruns, preserving their OAuth authentication
 - **Slash commands** -- custom commands for frequently used workflows
 - **Rules** -- user-scope rule files for coding standards, security policies, and project conventions
 - **Skills** -- multi-file skill packages for complex agent capabilities

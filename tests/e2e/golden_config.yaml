@@ -217,12 +217,14 @@ mcp-servers:
     transport: "http"
     url: "http://localhost:3000/api"
     header: "X-API-Key: test-key"
-  # HTTP transport with header (profile scope) - tests header parsing in profile config
+  # HTTP transport with header and headers-helper (profile scope) - tests header
+  # parsing and the re-rooted, Windows-expanded headersHelper in profile config
   - name: "e2e-http-profile-server"
     scope: "profile"
     transport: "http"
     url: "http://localhost:3002/profile-api"
     header: "Authorization: Bearer profile-token"
+    headers-helper: "uv run --no-project --python 3.12 ~/.claude/scripts/e2e-headers.py"
   # SSE transport (project scope)
   - name: "e2e-sse-server"
     scope: "project"

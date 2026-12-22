@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.8.0](https://github.com/alex-feel/claude-code-toolbox/compare/v8.7.0...v8.8.0) (2026-12-14)
+
+
+### Features
+
+* let an http or sse MCP server declare a headersHelper ([#508](https://github.com/alex-feel/claude-code-toolbox/issues/508)) ([5c625ca](https://github.com/alex-feel/claude-code-toolbox/commit/5c625ca280be9ac72ef9549ad3c95c9d673ba2de))
+
 ## [8.7.0](https://github.com/alex-feel/claude-code-toolbox/compare/v8.6.0...v8.7.0) (2026-11-27)
 
 

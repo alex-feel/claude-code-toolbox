@@ -382,12 +382,13 @@ def mock_ssl_context(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _guard_real_home_writes(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent unit tests from writing to the real ~/.claude/ directory.
+    """Prevent unit and E2E tests from writing to the real ~/.claude/ directory.
 
     Autouse safety guard that intercepts Path.open(), Path.write_text(),
     Path.write_bytes(), Path.mkdir(), Path.unlink(), and builtins.open()
-    to detect writes targeting the real user home. Tests that legitimately
-    need real home access can mark themselves with @pytest.mark.allow_real_home.
+    in the test process to detect writes targeting the real user home.
+    Tests that legitimately need real home access can mark themselves with
+    @pytest.mark.allow_real_home.
 
     Protected paths:
       - ~/.claude/ (Claude configuration directory)
@@ -396,17 +397,16 @@ def _guard_real_home_writes(request: pytest.FixtureRequest, monkeypatch: pytest.
       - Shell config files (~/.bashrc, ~/.bash_profile, ~/.profile, ~/.zshrc,
         ~/.zprofile, ~/.config/fish/config.fish)
 
-    This guard does NOT apply to E2E tests (which have their own
-    e2e_isolated_home fixture providing complete isolation).
+    An E2E test that runs main() gets its home from e2e_isolated_home or a
+    sibling fixture; one that misses it writes the real profile directory and
+    the global command wrappers, which this guard turns into a failure. The
+    guard records the home before those fixtures patch it, because autouse
+    fixtures are set up before the fixtures a test requests.
     """
     import builtins
 
     # Skip for tests explicitly marked as allowing real home access
     if request.node.get_closest_marker('allow_real_home'):
-        return
-
-    # Skip for E2E tests (they have e2e_isolated_home fixture)
-    if 'e2e' in request.path.parts:
         return
 
     real_home = Path.home()
@@ -459,7 +459,7 @@ def _guard_real_home_writes(request: pytest.FixtureRequest, monkeypatch: pytest.
             )
         ):
             pytest.fail(
-                f'Unit test attempted {operation} to real home directory: {resolved}\n'
+                f'Test attempted {operation} to real home directory: {resolved}\n'
                 f'This test is missing mocks for Path.home() or filesystem writers.\n'
                 f'Add @pytest.mark.allow_real_home to override (not recommended).',
             )

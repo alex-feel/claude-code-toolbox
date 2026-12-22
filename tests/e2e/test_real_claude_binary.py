@@ -326,6 +326,43 @@ def test_project_scope_parity_and_skip(isolated_claude_env: dict[str, Path]) -> 
     assert mcp_json.read_bytes() == snapshot
 
 
+@pytest.mark.parametrize('scope', ['user', 'local', 'project'])
+def test_headers_helper_registered_skipped_and_replaced(
+    isolated_claude_env: dict[str, Path], scope: str,
+) -> None:
+    """`claude mcp add-json` stores the predicted entry with its headersHelper; a rerun skips, a change replaces it."""
+    config_dir = isolated_claude_env['config_dir']
+    server = {
+        'name': 'e2e-helper',
+        'scope': scope,
+        'transport': 'http',
+        'url': 'https://example.invalid/mcp',
+        'header': 'X-Tenant: alpha',
+        'headers-helper': 'uv run --no-project --python 3.12 ~/.claude/scripts/e2e-headers.py',
+    }
+    first_stats = _configure([server], config_dir)
+    assert first_stats['unchanged_count'] == 0
+
+    live = setup_environment._read_live_mcp_entries('e2e-helper', config_dir)
+    assert live is not None
+    stored = live[scope]
+    expected = setup_environment._build_expected_mcp_entry(server)
+    assert expected is not None
+    assert stored['headersHelper'] == setup_environment.mcp_headers_helper(server)
+    assert stored['headers'] == {'X-Tenant': 'alpha'}
+    assert setup_environment._mcp_entries_equal(stored, expected), f'stored={stored!r} expected={expected!r}'
+
+    second_stats = _configure([server], config_dir)
+    assert second_stats['unchanged_count'] == 1
+
+    changed = dict(server, **{'headers-helper': 'uv run --no-project --python 3.12 ~/.claude/scripts/other.py'})
+    third_stats = _configure([changed], config_dir)
+    assert third_stats['unchanged_count'] == 0
+    replaced = setup_environment._read_live_mcp_entries('e2e-helper', config_dir)
+    assert replaced is not None
+    assert replaced[scope]['headersHelper'] == setup_environment.mcp_headers_helper(changed)
+
+
 def _offline_install_env(config_dir: Path, home_dir: Path) -> dict[str, str]:
     """Build a child environment in which `claude install` cannot change anything real.
 

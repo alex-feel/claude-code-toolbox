@@ -767,11 +767,20 @@ class GlobalConfig(BaseModel):
 class MCPServerHTTP(BaseModel):
     """MCP server configuration with HTTP/SSE transport."""
 
+    model_config = ConfigDict(populate_by_name=True)
+
     name: str = Field(..., description='Server name')
     scope: str | list[str] = Field('user', description='Scope of the server (user, local, project, profile, or combined)')
     transport: Literal['http', 'sse'] = Field(..., description='Transport type')
     url: str = Field(..., description='Server URL')
     header: str | None = Field(None, description='Optional authentication header')
+    headers_helper: str | None = Field(
+        None,
+        alias='headers-helper',
+        min_length=1,
+        description='Optional command Claude Code runs on every connection (as headersHelper) '
+        'whose JSON object output it merges into the request headers',
+    )
 
     @field_validator('scope')
     @classmethod
