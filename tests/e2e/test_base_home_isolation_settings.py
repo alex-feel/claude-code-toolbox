@@ -1,8 +1,11 @@
 """E2E tests for what an isolated install writes to keep its sessions out of the base config home.
 
 Claude Code reads the home folder's ``.claude`` -- the base profile -- as the
-project ``.claude`` of a session started in the home folder and as ancestor
-project memory of every session started below it. An isolated install
+project ``.claude`` of a session started in the home folder, its memory files
+in a session started in ``~/.claude`` or below it, and, in releases before
+2.1.347 or under the home's 8.3 short spelling, its ``CLAUDE.md`` and rules
+as ancestor project memory of every session started below the home. An
+isolated install
 therefore puts the base profile's memory files into ``claudeMdExcludes`` of
 its ``config.json`` (unioned with the exclusions the configuration declares,
 without the rules when the profile's ``rules/`` is a link to the base rules,
