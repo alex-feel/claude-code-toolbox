@@ -41,6 +41,7 @@ from tests.e2e.profile_release_support import installer_starts
 from tests.e2e.profile_release_support import launcher_errors
 from tests.e2e.profile_release_support import profile_config
 from tests.e2e.profile_release_support import release_binary
+from tests.e2e.profile_support import NO_MACHINE_CLAUDE_VARIABLE
 from tests.e2e.profile_support import read_manifest
 from tests.e2e.profile_support import run_main
 from tests.e2e.profile_support import write_child_runner
@@ -379,6 +380,67 @@ class TestSkipInstallVariableInChildRuns:
                 '2.1.900', '2.1.900', source_binary, 'zsrc',
             ), name
         assert launcher_errors(claude_dir / 'adep', source_binary) == []
+
+
+@pytest.mark.usefixtures('e2e_isolated_home')
+class TestProfileAllRetriesTheRunThatInstallsClaudeCode:
+    """A --profile all --skip-install child that found its Claude Code missing is retried by the run that installs it."""
+
+    def test_first_switch_to_a_profile_release_is_retried_without_skip_install(
+        self, e2e_isolated_home: dict[str, Path], setup_release_channel: FakeReleaseChannel,
+        stub_releases: StubReleases, configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+    ) -> None:
+        """A profile installed on the machine binary whose configuration now names its own release: the retry installs it."""
+        claude_dir = e2e_isolated_home['claude_dir']
+        setup_release_channel.add_release('2.1.900', stub_releases.payload('2.1.900'))
+        cfg = write_config(configs, 'own.yaml', {'name': 'Own Release', 'command-names': ['own']})
+        assert run_main([str(cfg), '--skip-install', *INSTALL]) == 0
+        assert read_manifest(claude_dir / 'own').get('claude_code_binary') is None
+        write_config(configs, 'own.yaml', profile_config('2.1.900'))
+        binary = release_binary(claude_dir)
+        runner = write_child_runner(tmp_path, monkeypatch)
+        capfd.readouterr()
+
+        assert run_main(['--profile', 'all', '--skip-install', *INSTALL], argv0=str(runner)) == 1
+
+        printed = _text(capfd.readouterr())
+        assert (
+            f'Claude Code for profile "own" is missing or does not run ({binary}); install it by running the setup '
+            'with --profile own and without --skip-install\n'
+        ) in printed
+        assert '* own: failed (exit code 1); retry with --profile own\n' in printed
+
+        assert run_main(['--profile', 'own', *INSTALL], argv0=str(runner)) == 0
+        assert binary.read_bytes() == stub_releases.payload('2.1.900')
+
+    def test_missing_machine_binary_is_retried_by_the_run_that_installs_it(
+        self, configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    ) -> None:
+        """A machine-binary profile retries its own run, a dependent of a machine-binary source the source's run."""
+        mach = write_config(configs, 'mach.yaml', {'name': 'Machine', 'command-names': ['amach']})
+        assert run_main([str(mach), '--skip-install', *INSTALL]) == 0
+        team = write_config(configs, 'team.yaml', {'name': 'Team', 'dependencies': {'common': [SHARED_COMMAND]}})
+        assert run_main([str(team), '--command-names', 'zsrc', '--skip-install', *INSTALL]) == 0
+        dependent = [str(team), '--command-names', 'zdep', '--link-dirs', 'all', '--link-from', 'zsrc']
+        assert run_main([*dependent, '--skip-install', *INSTALL]) == 0
+        runner = write_child_runner(tmp_path, monkeypatch)
+        monkeypatch.setenv(NO_MACHINE_CLAUDE_VARIABLE, '1')
+        capfd.readouterr()
+
+        assert run_main(['--profile', 'all', '--skip-install', *INSTALL], argv0=str(runner)) == 1
+
+        printed = _text(capfd.readouterr())
+        assert printed.count('Claude Code is not available in PATH') == 3
+        assert '* amach: failed (exit code 1); retry with --profile amach\n' in printed
+        assert '* zsrc: failed (exit code 1); retry with --profile zsrc\n' in printed
+        assert (
+            '* zdep: failed (exit code 1); the Claude Code binary of this machine, which the run of its source "zsrc" '
+            'installs, is missing or does not run: retry with --profile zsrc\n'
+        ) in printed
+
+        monkeypatch.delenv(NO_MACHINE_CLAUDE_VARIABLE)
+        assert run_main(['--profile', 'all', '--skip-install', *INSTALL], argv0=str(runner)) == 0
 
 
 def _platform(home: Path, fake: FakeScheduler) -> SchedulerPlatform:

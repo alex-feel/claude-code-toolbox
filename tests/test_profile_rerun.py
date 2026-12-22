@@ -81,11 +81,6 @@ def _args(
         return setup_environment.resolve_args(namespace)
 
 
-def _probe_release_file(binary: Path) -> str | None:
-    """Stand in for probe_profile_release(): a release file that is there runs."""
-    return '2.1.900' if binary.is_file() else None
-
-
 def _manifest(
     directory: Path,
     name: str | None,
@@ -1009,42 +1004,44 @@ class TestRefreshAllProfiles:
         assert '* a: failed (exit code 1); retry with --profile a' in out
         assert '* b: ok' in out
 
-    def _release_profiles(self, home: Path, *, file_runs: bool) -> None:
-        """Install the machine-binary base, the profile own with a release of its own, and dep, which links own's content.
+    def _report_of_failed_children(
+        self,
+        home: Path,
+        parent: argparse.Namespace,
+        environment: dict[str, str],
+        capsys: pytest.CaptureFixture[str],
+        missing: dict[str, object],
+    ) -> tuple[list[dict[str, str]], list[str]]:
+        """Run --profile all over base, own and dep (which links own's content) with every child failing.
 
-        The release file own's and dep's manifests record is there only when
-        file_runs is set.
+        Each child named in missing writes that record into the file the
+        parent names, as a child whose Step 1 found its Claude Code missing
+        does.
+
+        Returns:
+            The children's environments and the report's lines.
         """
-        claude_dir = home / '.claude'
-        binary = setup_environment.profile_release_binary(claude_dir / 'own')
-        record = {
-            'version': '2.1.900', 'requested': '2.1.900', 'path': str(binary), 'owner': 'own', 'identity': 'id',
-        }
-        _manifest(claude_dir, None, [], origin=None)
-        _manifest(claude_dir / 'own', 'own', ['own'], claude_code_binary=record)
+        _manifest(home / '.claude', None, [], origin=None)
+        _manifest(home / '.claude' / 'own', 'own', ['own'])
         _manifest(
-            claude_dir / 'dep', 'dep', ['dep'], claude_code_binary=record,
+            home / '.claude' / 'dep', 'dep', ['dep'],
             link={'dirs': ['skills'], 'source': 'own', 'origins': {'dirs': 'cli', 'source': 'cli'}},
         )
-        if file_runs:
-            binary.parent.mkdir(parents=True)
-            binary.write_bytes(b'release')
-
-    def _report_of_failed_children(
-        self, home: Path, parent: argparse.Namespace, environment: dict[str, str], capsys: pytest.CaptureFixture[str],
-    ) -> tuple[list[dict[str, str]], list[str]]:
-        """Run --profile all with every child failing; return the children's environments and the report's lines."""
         envs: list[dict[str, str]] = []
 
         def _run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             envs.append(kwargs['env'])
+            record = missing.get(argv[argv.index('--profile') + 1])
+            if record is not None:
+                Path(argv[argv.index(setup_environment.MISSING_CLAUDE_FILE_FLAG) + 1]).write_text(
+                    json.dumps(record), encoding='utf-8',
+                )
             return subprocess.CompletedProcess(argv, 1)
 
         with (
             patch.object(setup_environment, 'get_real_user_home', return_value=home),
             patch.object(setup_environment, 'installed_profiles', _REAL_INSTALLED_PROFILES),
             patch.object(setup_environment.subprocess, 'run', side_effect=_run),
-            patch.object(setup_environment, 'probe_profile_release', _probe_release_file),
             patch.dict(os.environ, environment),
         ):
             assert setup_environment.refresh_all_profiles(parent) == 1
@@ -1068,11 +1065,10 @@ class TestRefreshAllProfiles:
     def test_a_missing_release_is_retried_by_the_run_that_installs_it(
         self, tmp_path: Path, environment: dict[str, str], clearing: str, capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """Only the profiles whose release is missing drop --skip-install, and only they name the variable's clearing."""
-        self._release_profiles(tmp_path, file_runs=False)
-
+        """Only the profiles whose children found a release missing drop --skip-install and name the clearing."""
         envs, report = self._report_of_failed_children(
             tmp_path, _args(profile='all', yes=True, skip_install=True, remove_leftovers=True), environment, capsys,
+            {'own': {'owner': 'own', 'binary': 'profile'}, 'dep': {'owner': 'own', 'binary': 'profile'}},
         )
 
         assert [env.get('CLAUDE_CODE_TOOLBOX_SKIP_INSTALL') for env in envs] == [
@@ -1087,17 +1083,39 @@ class TestRefreshAllProfiles:
             ),
         ]
 
+    def test_a_missing_machine_binary_is_retried_by_the_run_that_installs_it(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A child that found the machine's binary missing is retried without --skip-install: its own run or its source's."""
+        _envs, report = self._report_of_failed_children(
+            tmp_path, _args(profile='all', yes=True, skip_install=True), {}, capsys,
+            {'base': {'owner': 'base', 'binary': 'machine'}, 'dep': {'owner': 'own', 'binary': 'machine'}},
+        )
+
+        assert report == [
+            '   * base: failed (exit code 1); retry with --profile base',
+            '   * own: failed (exit code 1); retry with --profile own --skip-install',
+            (
+                '   * dep: failed (exit code 1); the Claude Code binary of this machine, which the run of its source '
+                '"own" installs, is missing or does not run: retry with --profile own'
+            ),
+        ]
+
     @pytest.mark.parametrize(
         'environment', [{'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL': '1'}, {}], ids=['variable', 'flag'],
     )
+    @pytest.mark.parametrize(
+        'record',
+        [None, {'owner': '', 'binary': 'profile'}, {'owner': 'own', 'binary': 'npm'}, ['own']],
+        ids=['none', 'no-owner', 'unknown-binary', 'not-an-object'],
+    )
     def test_an_unrelated_failure_is_retried_as_the_child_ran(
-        self, tmp_path: Path, environment: dict[str, str], capsys: pytest.CaptureFixture[str],
+        self, tmp_path: Path, environment: dict[str, str], record: object, capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """A profile whose release runs failed for another reason: its retry keeps --skip-install and clears nothing."""
-        self._release_profiles(tmp_path, file_runs=True)
-
+        """A child that recorded no missing Claude Code it can name is retried with --skip-install and no clearing."""
         _envs, report = self._report_of_failed_children(
             tmp_path, _args(profile='all', yes=True, skip_install=True), environment, capsys,
+            {} if record is None else {'own': record},
         )
 
         assert report == [
@@ -1110,13 +1128,27 @@ class TestRefreshAllProfiles:
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
     ) -> None:
         """Without --skip-install every retry is the profile's full run, which installs a missing release itself."""
-        self._release_profiles(tmp_path, file_runs=True)
-
-        _envs, report = self._report_of_failed_children(tmp_path, _args(profile='all', yes=True), {}, capsys)
+        _envs, report = self._report_of_failed_children(tmp_path, _args(profile='all', yes=True), {}, capsys, {})
 
         assert report == [
             f'   * {name}: failed (exit code 1); retry with --profile {name}' for name in ('base', 'own', 'dep')
         ]
+
+    def test_missing_claude_code_record_round_trips_and_a_failed_write_only_warns(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A child writes what the parent reads; a run without the file, or one that cannot write it, goes on."""
+        missing = setup_environment.MissingClaudeCode('own', setup_environment.CLAUDE_CODE_BINARY_MACHINE)
+        path = tmp_path / 'record.json'
+
+        missing.record(str(path))
+        missing.record(None)
+        missing.record(str(tmp_path / 'absent' / 'record.json'))
+
+        assert setup_environment.MissingClaudeCode.read(path) == missing
+        assert setup_environment.MissingClaudeCode.read(tmp_path / 'absent' / 'record.json') is None
+        captured = capsys.readouterr()
+        assert 'Cannot record the missing Claude Code' in captured.out + captured.err
 
     @pytest.mark.parametrize(
         ('parent', 'expected_flags'),
@@ -1197,7 +1229,8 @@ class TestRefreshAllProfiles:
         ):
             assert setup_environment.refresh_all_profiles(_args(profile='all', yes=True)) == 0
         assert calls[0][:4] == [sys.executable, '-m', 'cc_toolbox.cli', 'setup']
-        assert calls[0][4:] == ['--profile', 'base', '--yes', '--child-run', '--no-admin']
+        assert calls[0][4] == setup_environment.MISSING_CLAUDE_FILE_FLAG
+        assert calls[0][6:] == ['--profile', 'base', '--yes', '--child-run', '--no-admin']
 
     def test_elevation_is_requested_once_before_consent_and_children(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],

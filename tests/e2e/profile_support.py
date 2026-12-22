@@ -33,18 +33,23 @@ from tests.e2e.user_environment_fake import is_installed as user_environment_fak
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-CHILD_RUNNER = '''\
+# Set to 1, makes every child run find no machine Claude Code binary
+NO_MACHINE_CLAUDE_VARIABLE = 'CCT_E2E_NO_MACHINE_CLAUDE'
+
+CHILD_RUNNER = f'''\
 """Child runner: setup_environment.main() with the machine-wide writers replaced."""
+import os
 from unittest.mock import patch
 
 from scripts import setup_environment
 from tests.e2e.fixtures import setup_child
 
 _real_find = setup_environment.find_command
+_claude = None if os.environ.get('{NO_MACHINE_CLAUDE_VARIABLE}') == '1' else '/usr/bin/claude'
 
 
 def _find(name: str) -> str | None:
-    return '/usr/bin/claude' if name == 'claude' else _real_find(name)
+    return _claude if name == 'claude' else _real_find(name)
 
 
 with (

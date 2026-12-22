@@ -8139,8 +8139,9 @@ def _urlopen(
 # absent), and a profile that links its content from such a source runs that
 # source's file
 CLAUDE_CODE_BINARY_KEY = 'claude-code-binary'
+CLAUDE_CODE_BINARY_MACHINE = 'machine'
 CLAUDE_CODE_BINARY_PROFILE = 'profile'
-CLAUDE_CODE_BINARY_VALUES = ('machine', CLAUDE_CODE_BINARY_PROFILE)
+CLAUDE_CODE_BINARY_VALUES = (CLAUDE_CODE_BINARY_MACHINE, CLAUDE_CODE_BINARY_PROFILE)
 PROFILE_RELEASE_DIR = 'bin'
 # The first Claude Code release that honors DISABLE_UPDATES, the control that
 # keeps a profile's own release from replacing itself through `claude update`
@@ -8934,27 +8935,63 @@ def release_install_remedy(
     return f'{command} without --skip-install{skip_install_clearing(skip_install_variable)}'
 
 
-def missing_release_owner(profile_dir: Path) -> str | None:
-    """Name the profile whose run installs the Claude Code release a profile runs, when that release is missing.
+class MissingClaudeCode(NamedTuple):
+    """The Claude Code a run needs and found missing, with the profile whose run installs it.
 
-    Args:
-        profile_dir: The profile directory, whose manifest records the
-            release the profile runs.
+    A --profile all child records it in the file the parent names
+    (MISSING_CLAUDE_FILE_FLAG) when its Step 1 stops because that Claude
+    Code is missing or does not run and the run installs none: under
+    --skip-install, or for a profile that leaves the install to its source.
+    The parent reads it once the child exited and names that owner's run,
+    without --skip-install, as the retry (failed_profile_retry()), because
+    only the child knows what its configuration asks for now.
 
-    Returns:
-        The owner the manifest records -- the profile itself, or the source
-        of a profile that links its content -- when the file it records is
-        missing or does not run; None when the manifest records no release
-        (the profile runs the machine's binary), cannot be read, or the file
-        runs.
+    Attributes:
+        owner: The profile whose run installs it: the profile itself, or
+            the source of a profile that leaves the install to its source.
+        binary: CLAUDE_CODE_BINARY_PROFILE for a profile's own release file,
+            CLAUDE_CODE_BINARY_MACHINE for the machine's binary.
     """
-    try:
-        record = profile_release_record(read_profile_manifest(profile_dir / MANIFEST_FILENAME))
-    except ValueError:
-        return None
-    if record is None or probe_profile_release(record.path) is not None:
-        return None
-    return record.owner
+
+    owner: str
+    binary: str
+
+    def record(self, path: str | None) -> None:
+        """Write the record into the parent's file.
+
+        Args:
+            path: The file MISSING_CLAUDE_FILE_FLAG names, or None for a run
+                no --profile all parent started, which records nothing.
+        """
+        if path is None:
+            return
+        try:
+            Path(path).write_text(json.dumps({'owner': self.owner, 'binary': self.binary}), encoding='utf-8')
+        except OSError as exc:
+            warning(f'Cannot record the missing Claude Code for the run that started this one ({path}): {exc}')
+
+    @classmethod
+    def read(cls, path: Path) -> 'MissingClaudeCode | None':
+        """Read the record a child wrote.
+
+        Args:
+            path: The file the parent named to the child.
+
+        Returns:
+            The record, or None when the child wrote none (its Claude Code
+            was there, or it stopped before Step 1) or wrote another shape.
+        """
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        fields = cast(dict[str, Any], data)
+        owner, binary = fields.get('owner'), fields.get('binary')
+        if not isinstance(owner, str) or not owner or binary not in CLAUDE_CODE_BINARY_VALUES:
+            return None
+        return cls(owner, cast(str, binary))
 
 
 def check_profile_release(
@@ -17761,6 +17798,12 @@ FOR_DEPENDENT_FLAG = '--for-dependent'
 # manifests may still record the configuration the command replaces, so the
 # child neither reads their pins nor lists their copies of the update controls
 PENDING_PROFILE_FLAG = '--pending-profile'
+
+# The hidden argument --profile all adds, beside --child-run, to each child:
+# a file the child writes when its Step 1 finds the Claude Code its run needs
+# missing and installs none (MissingClaudeCode), so the parent's report names
+# the run that installs it as the retry
+MISSING_CLAUDE_FILE_FLAG = '--missing-claude-file'
 
 # The second --command-names entry that drops every alias of a profile:
 # NAME,none installs the profile NAME under that one command
@@ -30308,21 +30351,25 @@ def profile_leftovers_lines(
     return lines
 
 
-def failed_profile_retry(profile: InstalledProfile, *, skip_install: bool, remove_leftovers: bool) -> str:
+def failed_profile_retry(
+    profile: InstalledProfile, *, missing: MissingClaudeCode | None, skip_install: bool, remove_leftovers: bool,
+) -> str:
     """Name what retries a profile whose --profile all child failed.
 
     The retry runs the profile as its child ran, --skip-install included,
-    so it does no work the failed run skipped. A profile whose manifest
-    records a Claude Code release whose file is now missing or does not run
-    (missing_release_owner()) is retried instead by the run that installs
-    that release: the profile's own, or the source's for a profile that
-    links its content, whose Step 24 refreshes the profile too. That run
-    goes without --skip-install, after clearing CLAUDE_CODE_TOOLBOX_SKIP_INSTALL
-    while the variable is 1, because it would skip the install again in
-    this shell.
+    so it does no work the failed run skipped. A child whose Step 1 found
+    the Claude Code its run needs missing or not running, and installed
+    none, records which (MissingClaudeCode): the profile's own release, its
+    source's, or the machine's binary. Such a profile is retried instead by
+    the run that installs it: the profile's own, or the source's for a
+    profile that leaves the install to its source, whose Step 24 refreshes
+    the profile too. That run goes without --skip-install, after clearing
+    CLAUDE_CODE_TOOLBOX_SKIP_INSTALL while the variable is 1, because it
+    would skip the install again in this shell.
 
     Args:
-        profile: The failed profile, read again after its child ran.
+        profile: The failed profile.
+        missing: What the child recorded as missing, or None.
         skip_install: Whether the children ran with --skip-install.
         remove_leftovers: Whether the children ran with --remove-leftovers.
 
@@ -30330,13 +30377,19 @@ def failed_profile_retry(profile: InstalledProfile, *, skip_install: bool, remov
         The retry, after the report's ``failed (exit code N); ``.
     """
     leftovers = f' {REMOVE_LEFTOVERS_FLAG}' if remove_leftovers else ''
-    owner = missing_release_owner(profile.directory)
-    if owner is None:
+    if missing is None:
         return f'retry with --profile {profile.name}' + (' --skip-install' if skip_install else '') + leftovers
-    install = f'retry with --profile {owner}{leftovers}{skip_install_clearing(skip_install_variable_in_effect())}'
-    if owner == profile.name:
+    install = (
+        f'retry with --profile {missing.owner}{leftovers}{skip_install_clearing(skip_install_variable_in_effect())}'
+    )
+    if missing.owner == profile.name:
         return install
-    return f'the Claude Code release of its source "{owner}" is missing or does not run: {install}'
+    if missing.binary == CLAUDE_CODE_BINARY_MACHINE:
+        return (
+            f'the Claude Code binary of this machine, which the run of its source "{missing.owner}" installs, '
+            f'is missing or does not run: {install}'
+        )
+    return f'the Claude Code release of its source "{missing.owner}" is missing or does not run: {install}'
 
 
 def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = False) -> int:
@@ -30359,7 +30412,8 @@ def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = F
     recorded pins and their copies of the update controls to their own
     runs. The report at the end names each
     profile with its result and the --profile command that retries a
-    failed one (failed_profile_retry()),
+    failed one (failed_profile_retry(), from the Claude Code the child
+    recorded missing in the file --missing-claude-file named to it),
     and, except after a dry run, what the profile's manifest
     records about its leftovers (profile_leftovers_lines()); a parent
     relaunched through UAC then holds its window under the success or
@@ -30470,29 +30524,37 @@ def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = F
     # A child's leftovers record counts as this run's only when written
     # after this moment
     started_at = datetime.now(UTC)
-    results: list[tuple[InstalledProfile, int]] = []
-    for profile in profiles:
-        child_flags = [
-            '--yes', CHILD_RUN_FLAG, *pending_profile_arguments(fellow_dependents(profiles, profile)), *run_flags,
-        ]
-        print()
-        print(f'{Colors.CYAN}=== Profile {profile.name} ==={Colors.NC}')
-        try:
-            code = subprocess.run([*launch, '--profile', profile.name, *child_flags], env=env, check=False).returncode
-        except OSError as e:
-            error(f'Cannot start the run of profile "{profile.name}": {e}')
-            code = 1
-        results.append((profile, code))
+    results: list[tuple[InstalledProfile, int, MissingClaudeCode | None]] = []
+    # Each child records there the Claude Code its run found missing, which
+    # names the run its retry has to be
+    with tempfile.TemporaryDirectory(prefix='cc-toolbox-profiles-', ignore_cleanup_errors=True) as records_dir:
+        for index, profile in enumerate(profiles):
+            missing_file = Path(records_dir) / f'{index}.json'
+            child_flags = [
+                '--yes', CHILD_RUN_FLAG, *pending_profile_arguments(fellow_dependents(profiles, profile)), *run_flags,
+            ]
+            print()
+            print(f'{Colors.CYAN}=== Profile {profile.name} ==={Colors.NC}')
+            try:
+                code = subprocess.run(
+                    [*launch, MISSING_CLAUDE_FILE_FLAG, str(missing_file), '--profile', profile.name, *child_flags],
+                    env=env, check=False,
+                ).returncode
+            except OSError as e:
+                error(f'Cannot start the run of profile "{profile.name}": {e}')
+                code = 1
+            results.append((profile, code, MissingClaudeCode.read(missing_file)))
     print()
     print(f'{Colors.YELLOW}Profiles refreshed:{Colors.NC}')
     failed = 0
-    for profile, code in results:
+    for profile, code, missing in results:
         if code == 0:
             print(f'   * {profile.name}: ok')
         else:
             failed += 1
             retry = failed_profile_retry(
-                profile, skip_install=bool(args.skip_install), remove_leftovers=bool(args.remove_leftovers),
+                profile, missing=missing, skip_install=bool(args.skip_install),
+                remove_leftovers=bool(args.remove_leftovers),
             )
             print(f'   * {profile.name}: failed (exit code {code}); {retry}')
         # A dry run's children write nothing, so their manifests say
@@ -30653,6 +30715,9 @@ def main() -> None:
     parser.add_argument(
         PENDING_PROFILE_FLAG, dest='pending_profiles', action='append', type=str, metavar='NAME', help=argparse.SUPPRESS,
     )
+    parser.add_argument(
+        MISSING_CLAUDE_FILE_FLAG, dest='missing_claude_file', type=str, metavar='FILE', help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
     resolve_args(args)
 
@@ -30691,6 +30756,8 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             failed step).
         Exception: Re-raised from a step for the handler at the end of this
             function, which reports it and exits 1.
+        ProfileReleaseError: Re-raised from Step 1 for that handler, once a
+            missing release is recorded for the run that started this one.
     """
     # Refuse to run as root on Unix unless explicitly allowed. Runs after
     # resolve_args so --env CLAUDE_CODE_TOOLBOX_ALLOW_ROOT=1 takes effect
@@ -31221,6 +31288,7 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             try:
                 source_release = source_release_record(dependent_of, profile_name=profile_name)
             except ProfileReleaseError as exc:
+                MissingClaudeCode(dependent_of.name, CLAUDE_CODE_BINARY_PROFILE).record(args.missing_claude_file)
                 error(str(exc))
                 sys.exit(1)
         profile_release: ProfileReleasePlan | None = None
@@ -31829,22 +31897,29 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
         release_failure: str | None = None
         if profile_mode:
             skip_install_variable = skip_install_variable_in_effect()
-            release_record, release_failure = run_profile_release_step(
-                profile_name=profile_name,
-                requested=claude_code_version_normalized or LATEST_RELEASE_REQUEST,
-                binary=profile_release_binary(artifact_base_dir),
-                plan=profile_release,
-                source=dependent_of,
-                install_remedy=release_install_remedy(
-                    profile_name,
-                    installed_from_this_configuration=(
-                        target_manifest is not None
-                        and manifest_config_identity(target_manifest) == this_identity
+            try:
+                release_record, release_failure = run_profile_release_step(
+                    profile_name=profile_name,
+                    requested=claude_code_version_normalized or LATEST_RELEASE_REQUEST,
+                    binary=profile_release_binary(artifact_base_dir),
+                    plan=profile_release,
+                    source=dependent_of,
+                    install_remedy=release_install_remedy(
+                        profile_name,
+                        installed_from_this_configuration=(
+                            target_manifest is not None
+                            and manifest_config_identity(target_manifest) == this_identity
+                        ),
+                        skip_install_variable=skip_install_variable,
                     ),
                     skip_install_variable=skip_install_variable,
-                ),
-                skip_install_variable=skip_install_variable,
-            )
+                )
+            except ProfileReleaseError:
+                # Without a plan the step only checks the release file, so
+                # the release is missing and this run installs none
+                if profile_release is None:
+                    MissingClaudeCode(release_owner, CLAUDE_CODE_BINARY_PROFILE).record(args.missing_claude_file)
+                raise
         elif not skip_claude_install and claude_install_decision is not None:
             if claude_install_decision.kept:
                 print(f'{Colors.CYAN}Step 1: Keeping the installed Claude Code...{Colors.NC}')
@@ -31868,6 +31943,9 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
 
             # Verify Claude Code is available
             if setup_claude_executable(release_record) is None:
+                MissingClaudeCode(
+                    source_work.source if source_work is not None else profile_name, CLAUDE_CODE_BINARY_MACHINE,
+                ).record(args.missing_claude_file)
                 error('Claude Code is not available in PATH')
                 if args.skip_install or source_work is None:
                     info('Please install Claude Code first or remove the --skip-install flag')
