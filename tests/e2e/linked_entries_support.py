@@ -17,7 +17,9 @@ real user state; this module holds what they share:
   primitives the toolbox uses (os.symlink with target_is_directory, and
   _winapi.CreateJunction on Windows);
 - claude_child_env() and run_stream_json(): the isolated child environment
-  and the stream-json parser for `claude -p` and for the toolbox launcher.
+  and the stream-json parser for `claude -p` and for the toolbox launcher;
+- claude_release(): the release of the binary under test, for the tests
+  whose expectations differ by Claude Code release.
 
 The fake Messages API lives in fake_anthropic_api and the profile layouts
 in linked_entries_workspace.
@@ -701,6 +703,30 @@ def print_args(prompt: str, *extra: str) -> list[str]:
         The argument list, without the binary itself.
     """
     return ['-p', prompt, *extra, '--output-format', 'stream-json', '--verbose', '--max-turns', '1']
+
+
+@functools.cache
+def claude_release() -> tuple[int, ...]:
+    """Return the release of the binary under test (CLAUDE_CMD) as a tuple of integers, such as ``(2, 1, 347)``.
+
+    The binary runs ``--version`` in an isolated home of its own with updates
+    off, so the answer is the release that runs the tests and nothing is
+    written outside that home.
+
+    Returns:
+        The release numbers ``claude --version`` prints first.
+    """
+    assert CLAUDE_CMD is not None, 'claude binary not available'
+    with tempfile.TemporaryDirectory(prefix='cct-claude-release-') as home:
+        env = isolated_home_env(Path(home))
+        env.update({'DISABLE_AUTOUPDATER': '1', 'DISABLE_UPDATES': '1'})
+        completed = subprocess.run(
+            [str(CLAUDE_CMD), '--version'], env=env, capture_output=True, encoding='utf-8', errors='replace',
+            check=False, timeout=60,
+        )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    release = completed.stdout.split()[0]
+    return tuple(int(part) for part in release.split('.'))
 
 
 def session_file(projects_dir: Path, session_id: str) -> Path | None:
