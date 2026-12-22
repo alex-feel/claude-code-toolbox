@@ -1134,6 +1134,41 @@ class TestRefreshAllProfiles:
             f'   * {name}: failed (exit code 1); retry with --profile {name}' for name in ('base', 'own', 'dep')
         ]
 
+    @pytest.mark.parametrize(
+        ('run_all_commands', 'flag'), [(True, ' --run-all-commands'), (False, '')], ids=['run-all', 'without'],
+    )
+    @pytest.mark.parametrize(
+        ('binary', 'dependent_retry'),
+        [
+            ('profile', 'the Claude Code release of its source "own" is missing or does not run: '),
+            (
+                'machine',
+                (
+                    'the Claude Code binary of this machine, which the run of its source "own" installs, is missing '
+                    'or does not run: '
+                ),
+            ),
+        ],
+        ids=['source-release', 'source-machine'],
+    )
+    def test_every_retry_runs_the_profile_with_the_run_all_commands_of_its_child(
+        self, tmp_path: Path, run_all_commands: bool, flag: str, binary: str, dependent_retry: str,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """--run-all-commands follows --skip-install and precedes --remove-leftovers in the plain and the installing retry."""
+        _envs, report = self._report_of_failed_children(
+            tmp_path,
+            _args(profile='all', yes=True, skip_install=True, run_all_commands=run_all_commands, remove_leftovers=True),
+            {}, capsys,
+            {'own': {'owner': 'own', 'binary': 'profile'}, 'dep': {'owner': 'own', 'binary': binary}},
+        )
+
+        assert report == [
+            f'   * base: failed (exit code 1); retry with --profile base --skip-install{flag} --remove-leftovers',
+            f'   * own: failed (exit code 1); retry with --profile own{flag} --remove-leftovers',
+            f'   * dep: failed (exit code 1); {dependent_retry}retry with --profile own{flag} --remove-leftovers',
+        ]
+
     def test_missing_claude_code_record_round_trips_and_a_failed_write_only_warns(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
     ) -> None:

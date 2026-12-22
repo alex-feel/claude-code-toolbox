@@ -30352,18 +30352,22 @@ def profile_leftovers_lines(
 
 
 def failed_profile_retry(
-    profile: InstalledProfile, *, missing: MissingClaudeCode | None, skip_install: bool, remove_leftovers: bool,
+    profile: InstalledProfile, *, missing: MissingClaudeCode | None, skip_install: bool, run_all_commands: bool,
+    remove_leftovers: bool,
 ) -> str:
     """Name what retries a profile whose --profile all child failed.
 
-    The retry runs the profile as its child ran, --skip-install included,
-    so it does no work the failed run skipped. A child whose Step 1 found
+    The retry runs the profile as its child ran, with the child's
+    --skip-install, --run-all-commands and --remove-leftovers in that
+    order, so it does no work the failed run skipped and leaves no work to
+    a source that the failed run did itself. A child whose Step 1 found
     the Claude Code its run needs missing or not running, and installed
     none, records which (MissingClaudeCode): the profile's own release, its
     source's, or the machine's binary. Such a profile is retried instead by
     the run that installs it: the profile's own, or the source's for a
     profile that leaves the install to its source, whose Step 24 refreshes
-    the profile too. That run goes without --skip-install, after clearing
+    the profile too. That run keeps the child's --run-all-commands and
+    --remove-leftovers but goes without --skip-install, after clearing
     CLAUDE_CODE_TOOLBOX_SKIP_INSTALL while the variable is 1, because it
     would skip the install again in this shell.
 
@@ -30371,17 +30375,18 @@ def failed_profile_retry(
         profile: The failed profile.
         missing: What the child recorded as missing, or None.
         skip_install: Whether the children ran with --skip-install.
+        run_all_commands: Whether the children ran with --run-all-commands.
         remove_leftovers: Whether the children ran with --remove-leftovers.
 
     Returns:
         The retry, after the report's ``failed (exit code N); ``.
     """
-    leftovers = f' {REMOVE_LEFTOVERS_FLAG}' if remove_leftovers else ''
-    if missing is None:
-        return f'retry with --profile {profile.name}' + (' --skip-install' if skip_install else '') + leftovers
-    install = (
-        f'retry with --profile {missing.owner}{leftovers}{skip_install_clearing(skip_install_variable_in_effect())}'
+    flags = (f' {RUN_ALL_COMMANDS_FLAG}' if run_all_commands else '') + (
+        f' {REMOVE_LEFTOVERS_FLAG}' if remove_leftovers else ''
     )
+    if missing is None:
+        return f'retry with --profile {profile.name}' + (' --skip-install' if skip_install else '') + flags
+    install = f'retry with --profile {missing.owner}{flags}{skip_install_clearing(skip_install_variable_in_effect())}'
     if missing.owner == profile.name:
         return install
     if missing.binary == CLAUDE_CODE_BINARY_MACHINE:
@@ -30412,8 +30417,9 @@ def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = F
     recorded pins and their copies of the update controls to their own
     runs. The report at the end names each
     profile with its result and the --profile command that retries a
-    failed one (failed_profile_retry(), from the Claude Code the child
-    recorded missing in the file --missing-claude-file named to it),
+    failed one with the child's --skip-install, --run-all-commands and
+    --remove-leftovers (failed_profile_retry(), from the Claude Code the
+    child recorded missing in the file --missing-claude-file named to it),
     and, except after a dry run, what the profile's manifest
     records about its leftovers (profile_leftovers_lines()); a parent
     relaunched through UAC then holds its window under the success or
@@ -30554,7 +30560,7 @@ def refresh_all_profiles(args: argparse.Namespace, *, elevated_via_uac: bool = F
             failed += 1
             retry = failed_profile_retry(
                 profile, missing=missing, skip_install=bool(args.skip_install),
-                remove_leftovers=bool(args.remove_leftovers),
+                run_all_commands=bool(args.run_all_commands), remove_leftovers=bool(args.remove_leftovers),
             )
             print(f'   * {profile.name}: failed (exit code {code}); {retry}')
         # A dry run's children write nothing, so their manifests say

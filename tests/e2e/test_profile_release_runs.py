@@ -442,6 +442,47 @@ class TestProfileAllRetriesTheRunThatInstallsClaudeCode:
         monkeypatch.delenv(NO_MACHINE_CLAUDE_VARIABLE)
         assert run_main(['--profile', 'all', '--skip-install', *INSTALL], argv0=str(runner)) == 0
 
+    def test_run_all_commands_dependent_is_retried_by_its_own_run_with_the_flag(
+        self, installer_record: Path, configs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str],
+    ) -> None:
+        """With --run-all-commands a dependent installs Claude Code itself, so its retry keeps the flag that does it."""
+        team = write_config(configs, 'team.yaml', {'name': 'Team', 'dependencies': {'common': [SHARED_COMMAND]}})
+        assert run_main([str(team), '--command-names', 'zsrc', '--skip-install', *INSTALL]) == 0
+        dependent = [str(team), '--command-names', 'zdep', '--link-dirs', 'all', '--link-from', 'zsrc']
+        assert run_main([*dependent, '--skip-install', *INSTALL]) == 0
+        runner = write_child_runner(tmp_path, monkeypatch)
+        monkeypatch.setenv(NO_MACHINE_CLAUDE_VARIABLE, '1')
+        capfd.readouterr()
+
+        assert run_main(
+            ['--profile', 'all', '--skip-install', '--run-all-commands', *INSTALL], argv0=str(runner),
+        ) == 1
+
+        printed = _text(capfd.readouterr())
+        assert printed.count('Claude Code is not available in PATH') == 2
+        assert '* zsrc: failed (exit code 1); retry with --profile zsrc --run-all-commands\n' in printed
+        assert '* zdep: failed (exit code 1); retry with --profile zdep --run-all-commands\n' in printed
+
+        # The dependent's retry as printed installs Claude Code in its own Step 1
+        starts_before = len(installer_starts(installer_record))
+        run_main(['--profile', 'zdep', '--run-all-commands', *INSTALL], claude_path=None)
+        printed = _text(capfd.readouterr())
+        assert 'Step 1: Installing Claude Code...' in printed
+        [start] = installer_starts(installer_record)[starts_before:]
+        assert INSTALL_DIR_VARIABLE not in start, 'the retry installs the machine binary'
+
+        # Without the flag the same profile leaves Step 1 to its source and installs nothing
+        assert run_main(['--profile', 'zdep', *INSTALL], claude_path=None) == 1
+        printed = _text(capfd.readouterr())
+        assert 'Step 1: Skipping Claude Code installation (left to source profile "zsrc")' in printed
+        assert (
+            'Re-run the source profile first (--profile zsrc), or pass --run-all-commands to install Claude Code '
+            'from this profile'
+        ) in printed
+        assert 'Step 1: Installing Claude Code...' not in printed
+        assert len(installer_starts(installer_record)) == starts_before + 1
+
 
 def _platform(home: Path, fake: FakeScheduler) -> SchedulerPlatform:
     """The scheduler platform a run in the isolated home builds, with the fake runner."""
