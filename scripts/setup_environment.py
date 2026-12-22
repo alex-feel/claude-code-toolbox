@@ -17078,7 +17078,7 @@ def _remove_mcp_server_from_cli_scopes(
 
 
 def _add_mcp_server_json(
-    claude_cmd: str | Path,
+    claude: ClaudeExecutable,
     name: str,
     scope: str,
     entry: dict[str, Any],
@@ -17095,7 +17095,7 @@ def _add_mcp_server_json(
     backslashes of a Windows path as one; elsewhere it runs directly.
 
     Args:
-        claude_cmd: The claude executable.
+        claude: The Claude Code the run starts (setup_claude_executable()).
         name: MCP server name.
         scope: The CLI scope to register at.
         entry: The mcpServers entry to store.
@@ -17108,22 +17108,21 @@ def _add_mcp_server_json(
     entry_json = json.dumps(entry, separators=(',', ':'), ensure_ascii=False)
     info(f'Configuring MCP server {name} with headersHelper...')
     if platform.system() == 'Windows':
-        env = _prepare_windows_bash_env(claude_cmd, nodejs_dir)
+        env = _prepare_windows_bash_env(claude.path, nodejs_dir)
         bash_cmd = (
             f'"{env.unix_claude_cmd}" mcp add-json --scope {shlex.quote(scope)} '
             f'{shlex.quote(name)} "${MCP_ENTRY_JSON_VARIABLE}"'
         )
-        extra_env: dict[str, str] = {'PATH': env.unix_explicit_path, MCP_ENTRY_JSON_VARIABLE: entry_json}
-        if artifact_base_dir is not None:
-            extra_env['CLAUDE_CONFIG_DIR'] = str(artifact_base_dir)
+        extra_env = {
+            **claude.variables(artifact_base_dir),
+            'PATH': env.unix_explicit_path,
+            MCP_ENTRY_JSON_VARIABLE: entry_json,
+        }
         return run_bash_command(bash_cmd, capture_output=True, login_shell=True, extra_env=extra_env)
-    run_env: dict[str, str] | None = None
-    if artifact_base_dir is not None:
-        run_env = {**os.environ, 'CLAUDE_CONFIG_DIR': str(artifact_base_dir)}
     return run_command(
-        [str(claude_cmd), 'mcp', 'add-json', '--scope', scope, name, entry_json],
+        [claude.path, 'mcp', 'add-json', '--scope', scope, name, entry_json],
         capture_output=True,
-        env=run_env,
+        env=claude.environment(artifact_base_dir),
     )
 
 
@@ -17210,7 +17209,7 @@ def configure_mcp_server(
                 # `claude mcp add` has no option for headersHelper, so a server
                 # declaring one is registered whole with `claude mcp add-json`
                 result = _add_mcp_server_json(
-                    claude_cmd, str(name), str(scope), helper_entry, nodejs_dir, artifact_base_dir,
+                    claude, str(name), str(scope), helper_entry, nodejs_dir, artifact_base_dir,
                 )
             # Windows HTTP transport - use bash for consistent cross-platform behavior
             # This eliminates PowerShell's exit code quirks and CMD escaping issues

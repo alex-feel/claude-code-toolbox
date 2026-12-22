@@ -156,7 +156,10 @@ class TestRegistrationAtCliScopes:
             patch.object(setup_environment, 'run_command', mock_run),
             patch.object(setup_environment, 'run_bash_command', mock_bash),
         ):
-            assert setup_environment.configure_mcp_server(server, artifact_base_dir=tmp_path, remove_scopes=[])
+            assert setup_environment.configure_mcp_server(
+                server, artifact_base_dir=tmp_path, remove_scopes=[],
+                claude=setup_environment.setup_claude_executable(None),
+            )
             expected = setup_environment._build_expected_mcp_entry(server)
 
         mock_bash.assert_not_called()
@@ -179,7 +182,9 @@ class TestRegistrationAtCliScopes:
             patch.object(setup_environment, '_prepare_windows_bash_env', return_value=bash_env),
             patch.object(setup_environment, 'run_bash_command', mock_bash),
         ):
-            assert setup_environment.configure_mcp_server(server, remove_scopes=[])
+            assert setup_environment.configure_mcp_server(
+                server, remove_scopes=[], claude=setup_environment.setup_claude_executable(None),
+            )
             expected = setup_environment._build_expected_mcp_entry(server)
 
         variable = setup_environment.MCP_ENTRY_JSON_VARIABLE
@@ -190,13 +195,46 @@ class TestRegistrationAtCliScopes:
         ]
         assert json.loads(mock_bash.call_args.kwargs['extra_env'][variable]) == expected
 
+    @pytest.mark.parametrize('system', ['Linux', 'Windows'])
+    def test_a_profile_release_registers_with_its_update_controls(self, system: str, tmp_path: Path) -> None:
+        """The add-json command of a profile with its own release starts that file with the controls its launcher sets."""
+        release = setup_environment.ClaudeExecutable(
+            str(tmp_path / 'bin' / 'claude'), dict(setup_environment.PROFILE_RELEASE_CONTROLS),
+        )
+        mock_run = MagicMock(return_value=_completed())
+        mock_bash = MagicMock(return_value=_completed())
+        bash_env = MagicMock(unix_claude_cmd='/c/profile/bin/claude', unix_explicit_path='/c/profile/bin:/usr/bin')
+        with (
+            patch('platform.system', return_value=system),
+            patch.object(setup_environment.sys, 'platform', 'linux'),
+            patch.object(setup_environment, '_prepare_windows_bash_env', return_value=bash_env),
+            patch.object(setup_environment, 'run_command', mock_run),
+            patch.object(setup_environment, 'run_bash_command', mock_bash),
+        ):
+            assert setup_environment.configure_mcp_server(
+                _http_server(scope='user'), artifact_base_dir=tmp_path, remove_scopes=[], claude=release,
+            )
+
+        if system == 'Windows':
+            assert '/c/profile/bin/claude' in mock_bash.call_args.args[0]
+            environment = mock_bash.call_args.kwargs['extra_env']
+        else:
+            [add_call] = [c for c in mock_run.call_args_list if c.args[0][1:3] == ['mcp', 'add-json']]
+            assert add_call.args[0][0] == release.path
+            environment = add_call.kwargs['env']
+        controls = dict(setup_environment.PROFILE_RELEASE_CONTROLS)
+        assert {name: environment.get(name) for name in controls} == controls
+        assert environment['CLAUDE_CONFIG_DIR'] == str(tmp_path)
+
     def test_failed_registration_reports_failure(self) -> None:
         with (
             patch('platform.system', return_value='Linux'),
             patch.object(setup_environment, 'find_command', return_value='/usr/local/bin/claude'),
             patch.object(setup_environment, 'run_command', return_value=_completed(1)),
         ):
-            assert not setup_environment.configure_mcp_server(_http_server(scope='user'), remove_scopes=[])
+            assert not setup_environment.configure_mcp_server(
+                _http_server(scope='user'), remove_scopes=[], claude=setup_environment.setup_claude_executable(None),
+            )
 
     def test_server_without_helper_keeps_mcp_add(self) -> None:
         server = {'name': 'srv', 'scope': 'user', 'transport': 'http', 'url': 'https://x.example.com/mcp'}
@@ -208,7 +246,9 @@ class TestRegistrationAtCliScopes:
             patch.object(setup_environment, 'run_command', mock_run),
             patch.object(setup_environment, 'run_bash_command', mock_bash),
         ):
-            assert setup_environment.configure_mcp_server(server, remove_scopes=[])
+            assert setup_environment.configure_mcp_server(
+                server, remove_scopes=[], claude=setup_environment.setup_claude_executable(None),
+            )
 
         assert ' mcp add --scope user --transport http ' in mock_bash.call_args.args[0]
         assert not any(c.args[0][1:3] == ['mcp', 'add-json'] for c in mock_run.call_args_list)

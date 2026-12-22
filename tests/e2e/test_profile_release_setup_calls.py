@@ -175,6 +175,24 @@ class TestMcpRegistration:
         for run in adds:
             _assert_profile_release_run(run, binary, profile_dir)
 
+    @pytest.mark.usefixtures('channel')
+    def test_a_server_with_a_headers_helper_is_registered_through_the_profile_release(
+        self, e2e_isolated_home: dict[str, Path], machine_binary: Path,
+        stub_record: Path, configs: Path,
+    ) -> None:
+        """The `claude mcp add-json` registration of a headers-helper server runs the profile's file with its controls."""
+        server = {**_http_server('helped'), 'headers-helper': 'print-headers --profile own'}
+        cfg = write_config(configs, 'own.yaml', _with_servers(profile_config('latest'), [server]))
+
+        assert run_main([str(cfg), *INSTALL], real_mcp=True, claude_path=str(machine_binary)) == 0
+
+        [run] = [run for run in _claude_runs(stub_record, 'mcp') if run.argv[1] == 'add-json']
+        assert run.argv[2:5] == ['--scope', 'user', 'helped'], run.argv
+        assert json.loads(run.argv[5])['headersHelper'] == 'print-headers --profile own', run.argv
+        _assert_profile_release_run(
+            run, release_binary(e2e_isolated_home['claude_dir']), e2e_isolated_home['claude_dir'] / 'own',
+        )
+
     def test_a_machine_binary_profile_registers_through_the_machine_binary(
         self, e2e_isolated_home: dict[str, Path], machine_binary: Path, stub_record: Path, configs: Path,
     ) -> None:
