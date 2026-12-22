@@ -5,8 +5,10 @@ import json
 import os
 import shutil
 import ssl
+import subprocess
 import sys
 import tempfile
+import uuid
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,8 @@ from typing import NoReturn
 
 import pytest
 import yaml
+
+from tests.winget_guard import winget_guard
 
 pytest_plugins = ['pytester']
 
@@ -532,6 +536,47 @@ def _guard_real_scheduler(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
         except ImportError:
             continue
         monkeypatch.setattr(module, '_run_scheduler_command', _refuse)
+
+
+@pytest.fixture(scope='session')
+def _winget_record_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The directory holding the record file of each test's winget guard."""
+    return tmp_path_factory.mktemp('winget-guard')
+
+
+@pytest.fixture(autouse=True)
+def _guard_real_winget(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, _winget_record_dir: Path,
+) -> Generator[None, None, None]:
+    """Fail a unit or E2E test whose process, or any process it starts, tries to run winget.
+
+    winget writes the registration of a package it installs into the real
+    user registry, which the redirected home of a test does not cover, so
+    the registration outlives the test. Every process start goes through
+    subprocess.Popen._execute_child, which is replaced for the test: a
+    command whose program is winget, or a shell command line that runs it,
+    fails the test through pytest.fail before anything starts, and every
+    other command starts with tests/winget_guard first on PYTHONPATH and the
+    test's record file named, so a Python child refuses its own winget
+    attempts and records them, and the test fails at teardown when the
+    record holds any. A test that replaces the process starter itself never
+    reaches the guard, and tests marked real_winget opt out.
+    """
+    if request.node.get_closest_marker('real_winget'):
+        yield
+        return
+    record = _winget_record_dir / f'{uuid.uuid4().hex}.jsonl'
+
+    def _refuse(command: str) -> NoReturn:
+        pytest.fail(f'the test started winget: {command}')
+
+    monkeypatch.setattr(
+        subprocess.Popen, winget_guard.STARTER, winget_guard.guard_process_starts(_refuse, record),
+    )
+    yield
+    attempts = winget_guard.read_attempts(record)
+    if attempts:
+        pytest.fail('a process the test started tried to run winget: ' + '; '.join(attempts))
 
 
 @pytest.fixture(autouse=True)
