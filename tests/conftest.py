@@ -552,8 +552,8 @@ def _guard_real_winget(
 
     winget writes the registration of a package it installs into the real
     user registry, which the redirected home of a test does not cover, so
-    the registration outlives the test. Every process start goes through
-    subprocess.Popen._execute_child, which is replaced for the test: a
+    the registration outlives the test. Every process the subprocess module
+    starts goes through subprocess.Popen._execute_child, which is replaced for the test: a
     command whose program is winget, or a shell command line that runs it,
     fails the test through pytest.fail before anything starts, and every
     other command starts with tests/winget_guard first on PYTHONPATH and the

@@ -6,8 +6,8 @@ a record file, the guard of winget_guard.py beside this file is installed as
 soon as the process imports subprocess: every winget attempt of this process
 is then recorded there for the test and refused. A process that never
 imports subprocess, such as a stand-in program a test runs under a short
-timeout, starts as fast as without the guard, because nothing beyond the
-modules every interpreter loads is imported until then.
+timeout, loads only this module at startup, because the guard itself is
+imported together with subprocess.
 """
 
 from __future__ import annotations

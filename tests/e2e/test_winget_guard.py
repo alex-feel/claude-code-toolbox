@@ -99,8 +99,8 @@ def test_replaced_starter(monkeypatch: pytest.MonkeyPatch) -> None:
         return subprocess.CompletedProcess(command, 0, '', '')
 
     monkeypatch.setattr(subprocess, 'run', _record)
-    install_claude.run_command(['winget', 'install', '--id', 'Anthropic.ClaudeCode'])
-    assert started == [['winget', 'install', '--id', 'Anthropic.ClaudeCode']]
+    install_claude.run_command([STAND_IN, 'replaced-starter'])
+    assert started == [[STAND_IN, 'replaced-starter']]
 '''
 
 _INNER_CONFTEST_GUARDED = '''

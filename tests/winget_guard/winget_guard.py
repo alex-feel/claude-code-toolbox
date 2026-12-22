@@ -4,8 +4,9 @@ winget writes the registration of each package it installs into the real
 user registry, which no redirected home of a test covers, so a test that
 reaches winget leaves a registration behind after its temporary home is gone.
 
-Every process Python starts goes through ``subprocess.Popen._execute_child``
-(STARTER). guard_process_starts() returns a replacement for it that calls an
+Every process the subprocess module starts goes through
+``subprocess.Popen._execute_child`` (STARTER), and both scripts start their
+commands through that module. guard_process_starts() returns a replacement for it that calls an
 ``on_attempt`` callback, before anything starts, for a command whose program
 is winget or that hands a shell a command line running winget, and that
 starts every other command with this directory first on PYTHONPATH and
