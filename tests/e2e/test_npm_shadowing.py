@@ -317,6 +317,23 @@ def _assert_reported_run(tmp_path: Path, capsys: pytest.CaptureFixture[str], lay
     assert not errors, '\n'.join(errors)
 
 
+def _limit_probe(monkeypatch: pytest.MonkeyPatch, *arguments: str) -> None:
+    """Give the npm probe with these arguments one second and every other probe the limit setup uses.
+
+    The probe a test stalls then runs past its limit, while a probe that is
+    not stalled has the whole limit to start and answer in.
+    """
+    probe = setup_environment._npm_probe
+
+    def limited(*args: str) -> str | None:
+        with monkeypatch.context() as scoped:
+            if args == arguments:
+                scoped.setattr(setup_environment, 'NPM_PROBE_TIMEOUT_SECONDS', 1)
+            return probe(*args)
+
+    monkeypatch.setattr(setup_environment, '_npm_probe', limited)
+
+
 class TestUndeterminedChecksLeaveTheRunAlone:
     """A check that cannot determine a version prints no warning and the run completes.
 
@@ -454,13 +471,13 @@ class TestUndeterminedChecksLeaveTheRunAlone:
             tmp_path, _npm_prefix(e2e_isolated_home), bundled_version=BUNDLED, prefix_version=STALE,
         )
         _use(monkeypatch, layout)
-        monkeypatch.setenv('FAKE_NPM_DELAY', '3')
-        monkeypatch.setattr(setup_environment, 'NPM_PROBE_TIMEOUT_SECONDS', 1)
 
-        _assert_silent_run(tmp_path, capsys)
+        with monkeypatch.context() as stalled:
+            stalled.setenv('FAKE_NPM_DELAY', '3')
+            _limit_probe(stalled, '--version')
+            _assert_silent_run(tmp_path, capsys)
         assert layout.npm_calls() == [['--version']]
 
-        monkeypatch.delenv('FAKE_NPM_DELAY')
         _assert_reported_run(tmp_path, capsys, layout)
 
     def test_npm_prefix_probe_fails(
@@ -497,15 +514,14 @@ class TestUndeterminedChecksLeaveTheRunAlone:
             tmp_path, _npm_prefix(e2e_isolated_home), bundled_version=BUNDLED, prefix_version=STALE,
         )
         _use(monkeypatch, layout)
-        monkeypatch.setenv('FAKE_NPM_DELAY', '3')
-        monkeypatch.setenv('FAKE_NPM_ONLY_ARGS', 'config get prefix')
-        monkeypatch.setattr(setup_environment, 'NPM_PROBE_TIMEOUT_SECONDS', 1)
 
-        _assert_silent_run(tmp_path, capsys)
+        with monkeypatch.context() as stalled:
+            stalled.setenv('FAKE_NPM_DELAY', '3')
+            stalled.setenv('FAKE_NPM_ONLY_ARGS', 'config get prefix')
+            _limit_probe(stalled, 'config', 'get', 'prefix')
+            _assert_silent_run(tmp_path, capsys)
         assert layout.npm_calls() == [['--version'], ['config', 'get', 'prefix']]
 
-        monkeypatch.delenv('FAKE_NPM_DELAY')
-        monkeypatch.delenv('FAKE_NPM_ONLY_ARGS')
         _assert_reported_run(tmp_path, capsys, layout)
 
 
