@@ -428,7 +428,15 @@ class Layout:
 
 
 def _build_layout(tmp_path: Path) -> Iterator[Layout]:
-    root, cleanup = support.workspace_root(tmp_path)
+    workspace, cleanup = support.workspace_root(tmp_path)
+    # Claude Code (2.1.346 at the latest) matches claudeMdExcludes against a
+    # Windows drive letter in any case, so the home's ancestors hold a capital
+    # letter past the drive for a lowercase spelling to differ from the home
+    # as given wherever the workspace lies; the
+    # folder's name fits the 8.3 shape, so the launcher hands it back in its
+    # on-disk case. The root's name is longer than eight characters, so the
+    # folder above the home has an 8.3 spelling of its own.
+    root = workspace / 'Box' / 'workspace'
     # A name longer than eight characters, so the home has an 8.3 spelling of its own
     home = root / 'home-folder'
     project = home / 'work' / 'project'
