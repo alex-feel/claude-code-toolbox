@@ -27,6 +27,9 @@ _KNOWN_TEST_ARTIFACT_NAMES: frozenset[str] = frozenset({
     'test-cmd', 'test-env', 'valid', 'invalid name',
 })
 
+# The variable PowerShell takes the file of its module analysis cache from.
+POWERSHELL_MODULE_CACHE_VARIABLE = 'PSModuleAnalysisCachePath'
+
 # Add parent directory to path to import modules
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -577,6 +580,27 @@ def _guard_real_winget(
     attempts = winget_guard.read_attempts(record)
     if attempts:
         pytest.fail('a process the test started tried to run winget: ' + '; '.join(attempts))
+
+
+@pytest.fixture(autouse=True, scope='session')
+def _keep_powershell_module_cache_in_temp(tmp_path_factory: pytest.TempPathFactory) -> Generator[None, None, None]:
+    """Send the module cache of every PowerShell a test starts to the session's temporary directory.
+
+    Windows PowerShell caches what its modules export in a file below the
+    local application data folder, which it resolves from USERPROFILE. Under
+    the redirected home a test hands it that folder does not exist, the
+    resolved path is empty, and a session that looks a command up and is
+    still running when PowerShell writes the cache, some seconds later,
+    leaves Microsoft/Windows/PowerShell/ModuleAnalysisCache below its working
+    directory: the checkout, for a test that sets none. PowerShell takes the
+    file from PSModuleAnalysisCachePath when the variable is set, and every
+    environment a test builds for a PowerShell child starts from the process
+    environment, so the variable names one file of the session there.
+    """
+    cache = tmp_path_factory.mktemp('powershell') / 'ModuleAnalysisCache'
+    with pytest.MonkeyPatch.context() as session_patch:
+        session_patch.setenv(POWERSHELL_MODULE_CACHE_VARIABLE, str(cache))
+        yield
 
 
 @pytest.fixture(autouse=True)
