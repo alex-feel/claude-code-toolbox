@@ -196,8 +196,14 @@ class TestRegistrationAtCliScopes:
         assert json.loads(mock_bash.call_args.kwargs['extra_env'][variable]) == expected
 
     @pytest.mark.parametrize('system', ['Linux', 'Windows'])
-    def test_a_profile_release_registers_with_its_update_controls(self, system: str, tmp_path: Path) -> None:
+    def test_a_profile_release_registers_with_its_update_controls(
+        self, system: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """The add-json command of a profile with its own release starts that file with the controls its launcher sets."""
+        # A shell inside a profile session exports the controls itself, which
+        # would hide a command that leaves them out
+        for name, _value in setup_environment.PROFILE_RELEASE_CONTROLS:
+            monkeypatch.delenv(name, raising=False)
         release = setup_environment.ClaudeExecutable(
             str(tmp_path / 'bin' / 'claude'), dict(setup_environment.PROFILE_RELEASE_CONTROLS),
         )
