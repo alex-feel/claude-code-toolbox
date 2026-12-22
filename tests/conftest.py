@@ -6,9 +6,11 @@ import json
 import os
 import shutil
 import ssl
+import subprocess
 import sys
 import tempfile
 import urllib.request
+import uuid
 from collections.abc import Callable
 from collections.abc import Generator
 from pathlib import Path
@@ -18,6 +20,8 @@ from typing import NoReturn
 import pytest
 import yaml
 
+from tests.winget_guard import winget_guard
+
 pytest_plugins = ['pytester']
 
 # Known test artifact names used by the post-test leak detector.
@@ -25,6 +29,9 @@ pytest_plugins = ['pytester']
 _KNOWN_TEST_ARTIFACT_NAMES: frozenset[str] = frozenset({
     'test-cmd', 'test-env', 'valid', 'invalid name',
 })
+
+# The variable PowerShell takes the file of its module analysis cache from.
+POWERSHELL_MODULE_CACHE_VARIABLE = 'PSModuleAnalysisCachePath'
 
 # Add parent directory to path to import modules
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -561,6 +568,68 @@ def _guard_real_scheduler(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
         except ImportError:
             continue
         monkeypatch.setattr(module, '_run_scheduler_command', _refuse)
+
+
+@pytest.fixture(scope='session')
+def _winget_record_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The directory holding the record file of each test's winget guard."""
+    return tmp_path_factory.mktemp('winget-guard')
+
+
+@pytest.fixture(autouse=True)
+def _guard_real_winget(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, _winget_record_dir: Path,
+) -> Generator[None, None, None]:
+    """Fail a unit or E2E test whose process, or any process it starts, tries to run winget.
+
+    winget writes the registration of a package it installs into the real
+    user registry, which the redirected home of a test does not cover, so
+    the registration outlives the test. Every process the subprocess module
+    starts goes through subprocess.Popen._execute_child, which is replaced for the test: a
+    command whose program is winget, or a shell command line that runs it,
+    fails the test through pytest.fail before anything starts, and every
+    other command starts with tests/winget_guard first on PYTHONPATH and the
+    test's record file named, so a Python child refuses its own winget
+    attempts and records them, and the test fails at teardown when the
+    record holds any. A test that replaces the process starter itself never
+    reaches the guard, and tests marked real_winget opt out.
+    """
+    if request.node.get_closest_marker('real_winget'):
+        yield
+        return
+    record = _winget_record_dir / f'{uuid.uuid4().hex}.jsonl'
+
+    def _refuse(command: str) -> NoReturn:
+        pytest.fail(f'the test started winget: {command}')
+
+    monkeypatch.setattr(
+        subprocess.Popen, winget_guard.STARTER, winget_guard.guard_process_starts(_refuse, record),
+    )
+    yield
+    attempts = winget_guard.read_attempts(record)
+    if attempts:
+        pytest.fail('a process the test started tried to run winget: ' + '; '.join(attempts))
+
+
+@pytest.fixture(autouse=True, scope='session')
+def _keep_powershell_module_cache_in_temp(tmp_path_factory: pytest.TempPathFactory) -> Generator[None, None, None]:
+    """Send the module cache of every PowerShell a test starts to the session's temporary directory.
+
+    Windows PowerShell caches what its modules export in a file below the
+    local application data folder, which it resolves from USERPROFILE. Under
+    the redirected home a test hands it that folder does not exist, the
+    resolved path is empty, and a session that looks a command up and is
+    still running when PowerShell writes the cache, some seconds later,
+    leaves Microsoft/Windows/PowerShell/ModuleAnalysisCache below its working
+    directory: the checkout, for a test that sets none. PowerShell takes the
+    file from PSModuleAnalysisCachePath when the variable is set, and every
+    environment a test builds for a PowerShell child starts from the process
+    environment, so the variable names one file of the session there.
+    """
+    cache = tmp_path_factory.mktemp('powershell') / 'ModuleAnalysisCache'
+    with pytest.MonkeyPatch.context() as session_patch:
+        session_patch.setenv(POWERSHELL_MODULE_CACHE_VARIABLE, str(cache))
+        yield
 
 
 @pytest.fixture(autouse=True)

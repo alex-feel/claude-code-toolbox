@@ -20,6 +20,16 @@ from pathlib import Path
 
 BASE_MEMORY_NAMES: tuple[str, ...] = ('CLAUDE.md', 'CLAUDE.local.md', 'rules/**')
 
+# The first Claude Code release that, in a session whose CLAUDE_CONFIG_DIR is
+# set, skips ~/.claude/CLAUDE.md and ~/.claude/rules/ as the memory of the
+# home folder when the home folder is an ancestor of the working directory.
+# It recognizes the home in any letter case but not under an 8.3 short
+# spelling; the home folder's .claude still loads as the project's in a
+# session started in the home folder, and ~/.claude/CLAUDE.md and
+# CLAUDE.local.md still load as the files of ~/.claude itself in a session
+# started in ~/.claude or below it.
+CONFIG_DIR_SKIPS_BASE_ANCESTOR_MEMORY: tuple[int, ...] = (2, 1, 347)
+
 
 def case_classes(text: str) -> str:
     """Spell every ASCII letter of ``text`` as a glob class matching either case."""

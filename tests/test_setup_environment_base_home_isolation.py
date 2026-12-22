@@ -1,9 +1,11 @@
 """Unit tests for keeping an isolated profile's sessions out of the base config home.
 
 Claude Code reads the home folder's ``.claude`` -- the base profile -- as the
-project ``.claude`` of a session started in the home folder and as ancestor
-project memory of every session started below it. An isolated profile closes
-both channels: its config.json excludes the base profile's memory files from
+project ``.claude`` of a session started in the home folder, its memory files
+in a session started in ``~/.claude`` or below it, and, in releases before
+2.1.347 or under the home's 8.3 short spelling, its ``CLAUDE.md`` and rules
+as ancestor project memory of every session started below the home. An
+isolated profile closes every channel: its config.json excludes the base profile's memory files from
 loading, under the home's long spelling and, on Windows, under its 8.3 short
 spelling, and its launch.sh limits a session started in the home folder to
 the profile's own settings sources.

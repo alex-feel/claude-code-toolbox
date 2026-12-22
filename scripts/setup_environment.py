@@ -5413,11 +5413,14 @@ SKILLS_SYNC_DISABLED_VALUE = False
 
 # Constants for keeping an isolated profile's sessions out of the base config
 # home. Claude Code reads the home folder's .claude -- the base profile -- as
-# the project .claude of a session started in the home folder and as ancestor
-# project memory of every session started below it, so an isolated profile's
-# config.json excludes the memory files that would reach its sessions that
-# way: CLAUDE.md and CLAUDE.local.md at the root of ~/.claude, and every rule
-# below ~/.claude/rules.
+# the project .claude of a session started in the home folder, reads
+# ~/.claude's own CLAUDE.md and CLAUDE.local.md in a session started in
+# ~/.claude or below it, and, in releases before 2.1.347 or where the working
+# directory spells the home with 8.3 short names, reads ~/.claude/CLAUDE.md
+# and ~/.claude/rules as ancestor project memory of every session started
+# below the home, so an isolated profile's config.json excludes the memory
+# files that would reach its sessions that way: CLAUDE.md and CLAUDE.local.md
+# at the root of ~/.claude, and every rule below ~/.claude/rules.
 CLAUDE_MD_EXCLUDES_KEY = 'claudeMdExcludes'
 BASE_CONFIG_HOME_MEMORY_FILES: tuple[str, ...] = ('CLAUDE.md', 'CLAUDE.local.md')
 
@@ -31523,9 +31526,11 @@ def _run_setup(args: argparse.Namespace, was_elevated_via_uac: bool) -> None:
             warning(warn_msg)
         auto_injected_items.extend(skills_sync_auto_injected)
 
-        # Claude Code reads the home folder's .claude, the base profile, as
-        # ancestor project memory of every session started below the home,
-        # so an isolated profile excludes the base profile's memory files;
+        # Claude Code reads the base profile's memory in sessions started in
+        # the home folder, in ~/.claude and, in releases before 2.1.347 or
+        # under the home's 8.3 short spelling, anywhere below the home (see
+        # BASE_CONFIG_HOME_MEMORY_FILES), so an isolated profile excludes the
+        # base profile's memory files;
         # a rules/ entry linked from the base holds the base rules as the
         # profile's own, so the rules stay in then
         if primary_command_name:
