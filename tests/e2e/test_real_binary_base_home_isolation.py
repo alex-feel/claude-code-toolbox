@@ -5,10 +5,15 @@ of a session and the ``.claude`` of every directory above it as project
 memory. The home folder's ``.claude`` is the base profile, so a session of an
 isolated profile started in the home folder would take the base profile's
 ``settings.json`` (its ``env``, ``model`` and hooks) and ``settings.local.json``
-as project settings, a session started anywhere below the home would load
-the base profile's ``CLAUDE.md`` and ``rules/`` as ancestor memory, and a
-session started inside ``~/.claude`` itself or inside the profile directory
-would load its ``CLAUDE.local.md`` as well. The toolbox closes every channel:
+as project settings, and a session started inside ``~/.claude`` itself or
+inside the profile directory would load its ``CLAUDE.md`` and
+``CLAUDE.local.md``. A session started anywhere below the home would load the
+base profile's ``CLAUDE.md`` and ``rules/`` as ancestor memory under a Claude
+Code release before CONFIG_DIR_SKIPS_BASE_ANCESTOR_MEMORY (see
+base_home_support), and under every release where the working directory
+spells the home with 8.3 short names, because from that release on Claude
+Code skips them itself, in a session whose ``CLAUDE_CONFIG_DIR`` is set,
+only where it recognizes the home folder. The toolbox closes every channel:
 the profile's ``config.json`` excludes the base profile's memory files, with
 every letter of each pattern spelled as a case class because Claude Code
 matches the patterns case-sensitively against paths built from the working
@@ -37,10 +42,12 @@ without the toolbox's exclusions, with exact-case patterns from a working
 directory spelled in another case, without the launcher or the short
 spelling's patterns from a working directory under the short home, and
 without the launcher from a working directory that spells a folder above the
-home short, show each base sentinel leaking, so every negative assertion is
-discriminating. The working project's
-own ``CLAUDE.md``, ``CLAUDE.local.md``, ``.claude`` settings, hooks, rules,
-skills, agents and commands keep loading, the profile's own ``settings.json``
+home short, show each base sentinel leaking wherever the release under test
+loads it, and pair each one the release skips itself with a sentinel the same
+session loads, so every negative assertion is discriminating on both sides of
+the release boundary. The working project's own ``CLAUDE.md``,
+``CLAUDE.local.md``, ``.claude`` settings, hooks, rules, skills, agents and
+commands keep loading, the profile's own ``settings.json``
 applies everywhere, and a ``claudeMdExcludes`` the configuration declares
 still applies beside the toolbox's.
 
@@ -80,6 +87,7 @@ from scripts import setup_environment
 from scripts.setup_environment import CLAUDE_MD_EXCLUDES_KEY
 from tests.e2e import linked_entries_support as support
 from tests.e2e.base_home_support import BASE_MEMORY_NAMES
+from tests.e2e.base_home_support import CONFIG_DIR_SKIPS_BASE_ANCESTOR_MEMORY
 from tests.e2e.base_home_support import base_exclusions
 from tests.e2e.base_home_support import short_spelling
 from tests.e2e.fake_anthropic_api import FakeAnthropicServer
@@ -744,6 +752,19 @@ def _control_argv(control: Path) -> list[str]:
     return [str(support.CLAUDE_CMD), *support.print_args(PROMPT), '--settings', str(control)]
 
 
+def _assert_base_ancestor_memory(run: support.ClaudeRun, keys: tuple[str, ...]) -> None:
+    """Each base sentinel of ``keys``, reaching ``run`` only as the memory of an ancestor home folder, follows the release.
+
+    It loads before CONFIG_DIR_SKIPS_BASE_ANCESTOR_MEMORY and is absent from
+    that release on, where Claude Code itself skips it; the caller pairs the
+    absence with a sentinel the same session loads.
+    """
+    loads = support.claude_release() < CONFIG_DIR_SKIPS_BASE_ANCESTOR_MEMORY
+    for key in keys:
+        state = 'missing' if loads else 'loaded'
+        assert (SENTINELS[key] in run.body_text) is loads, f'{key} {state}: {run.describe()}'
+
+
 def test_control_without_the_toolbox_exclusions_shows_every_base_channel_leaking(layout: Layout) -> None:
     """The same binary, settings and layout without the exclusions and the launcher load the base profile.
 
@@ -752,10 +773,14 @@ def test_control_without_the_toolbox_exclusions_shows_every_base_channel_leaking
     claudeMdExcludes: in the home folder the base profile's settings.json
     sets the model and the header, both base hooks run, its CLAUDE.md and
     rule load, and the home folder's own CLAUDE.md, CLAUDE.local.md and
-    .mcp.json load as the project's; below the home its CLAUDE.md and rule
-    still load and the configuration's own exclusion no longer applies;
-    inside ~/.claude its CLAUDE.local.md loads as well. This is what every
-    negative assertion of the other tests would otherwise miss.
+    .mcp.json load as the project's; inside ~/.claude its CLAUDE.md and
+    CLAUDE.local.md load. Below the home the configuration's own exclusion
+    no longer applies, and the base CLAUDE.md and rule load there, and the
+    rule inside ~/.claude, only before CONFIG_DIR_SKIPS_BASE_ANCESTOR_MEMORY:
+    from that release on Claude Code itself skips the home folder's memory
+    where the home folder is an ancestor, which the same sessions show
+    beside the project's and ~/.claude's own files that still load. This is
+    what every negative assertion of the other tests would otherwise miss.
     """
     settings = json.loads((layout.profile_dir / 'config.json').read_text(encoding='utf-8'))
     del settings[CLAUDE_MD_EXCLUDES_KEY]
@@ -776,15 +801,16 @@ def test_control_without_the_toolbox_exclusions_shows_every_base_channel_leaking
 
     below = layout.run(argv, layout.project, env=env)
     _assert_turn(below)
-    assert SENTINELS['base-claude-md'] in below.body_text, below.describe()
-    assert SENTINELS['base-rule'] in below.body_text, below.describe()
-    assert SENTINELS['project-claude-local'] in below.body_text, below.describe()
+    for key in ('project-claude-md', 'project-claude-local', 'home-claude-md'):
+        assert SENTINELS[key] in below.body_text, f'{key} missing: {below.describe()}'
+    _assert_base_ancestor_memory(below, ('base-claude-md', 'base-rule'))
     assert 'base-hook' not in layout.hooks_ran(), layout.hooks_ran()
 
     inside = layout.run(argv, layout.home / '.claude', env=env)
     _assert_turn(inside)
-    for key in ('base-claude-local', 'base-claude-md', 'base-rule'):
+    for key in ('base-claude-local', 'base-claude-md'):
         assert SENTINELS[key] in inside.body_text, f'{key} missing: {inside.describe()}'
+    _assert_base_ancestor_memory(inside, ('base-rule',))
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='letter case of a working directory is a Windows path form')
@@ -797,8 +823,11 @@ def test_controls_below_a_home_spelled_in_another_case_show_what_the_case_classe
     a session started with a lowercase drive letter and of one started all in
     lowercase, while the project's own CLAUDE.md loads. With the toolbox's
     patterns replaced by their exact-case spelling the base memory stays out
-    from the project as spelled and loads from the project spelled in
-    lowercase, which is what the case classes absorb.
+    from the project as spelled, and from the project spelled in lowercase
+    it loads before CONFIG_DIR_SKIPS_BASE_ANCESTOR_MEMORY, which is what the
+    case classes absorb; from that release on Claude Code itself recognizes
+    the home folder in any letter case and skips it, while the project's own
+    CLAUDE.md loads in the same session.
     """
     env = {**layout.session_env(), 'CLAUDE_CONFIG_DIR': str(layout.profile_dir)}
     full = _control_argv(layout.profile_dir / 'config.json')
@@ -824,9 +853,8 @@ def test_controls_below_a_home_spelled_in_another_case_show_what_the_case_classe
 
     lowercase = layout.run(argv, _spell(layout.project, 'lowercase'), env=env)
     _assert_turn(lowercase)
-    assert SENTINELS['base-claude-md'] in lowercase.body_text, lowercase.describe()
-    assert SENTINELS['base-rule'] in lowercase.body_text, lowercase.describe()
     assert SENTINELS['project-claude-md'] in lowercase.body_text, lowercase.describe()
+    _assert_base_ancestor_memory(lowercase, ('base-claude-md', 'base-rule'))
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='8.3 short names are a Windows path form')
