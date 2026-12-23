@@ -65,6 +65,7 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-mock>=3.17.0",
     "pytest-timeout>=2.3.1",
+    "pytest-xdist>=3.9.0",
     "pyyaml>=6.0.5",
     "questionary>=2.0.0",
     "truststore>=0.10.5",
