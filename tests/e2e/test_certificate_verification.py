@@ -12,7 +12,8 @@ CLAUDE_CODE_TOOLBOX_E2E_REAL_TRUST_STORE=1, which the E2E CI job sets, and
 undo the change whatever the outcome. The real trust-store test installs a
 certificate authority made for the run into the operating system's trust
 store and proves that main() then verifies a server certificate it issued,
-with no fallback at all. The Windows chain-engine test proves that, under
+with no fallback at all; on macOS it first waits until the system's own
+verifier answers the authority as trusted. The Windows chain-engine test proves that, under
 the OS trust store, a server certificate whose intermediate the server
 leaves out verifies on Windows: the chain engine downloads the intermediate
 from the address the certificate names, keeps a copy in the user's
@@ -27,6 +28,7 @@ import os
 import ssl
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from urllib.request import Request
@@ -45,6 +47,7 @@ from tests.e2e.tls_support import server_naming_its_issuer
 TOKEN = 'glpat-e2e-certificate'
 FALLBACK_WARNING = 'SSL certificate verification failed, trying with unverified context'
 REAL_TRUST_STORE_VARIABLE = 'CLAUDE_CODE_TOOLBOX_E2E_REAL_TRUST_STORE'
+MACOS_TRUST_WAIT_SECONDS = 15
 SKIP = ['--yes', '--skip-install', '--no-admin']
 
 AGENT = b'# Reviewer\n\nReviews changes.\n'
@@ -182,6 +185,34 @@ def _distrust(authority: CertificateAuthority) -> None:
         _run(['sudo', 'update-ca-certificates', '--fresh'])
 
 
+def _wait_until_trusted(authority: CertificateAuthority) -> None:
+    """Wait until macOS's own verifier answers the authority as trusted.
+
+    macOS can answer a certificate as untrusted for a moment after
+    ``security add-trusted-cert`` has returned, so on macOS the test asks
+    ``security verify-cert`` until it accepts the authority, and fails with
+    its answer when it still refuses after MACOS_TRUST_WAIT_SECONDS. On the
+    other systems it returns at once.
+    """
+    if sys.platform != 'darwin':
+        return
+    command = ['security', 'verify-cert', '-L', '-l', '-p', 'basic', '-c', str(authority.authority.certificate)]
+    deadline = time.monotonic() + MACOS_TRUST_WAIT_SECONDS
+    while True:
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30)
+        except subprocess.TimeoutExpired:
+            pytest.fail(f'{" ".join(command)} did not finish within 30 seconds')
+        if result.returncode == 0:
+            return
+        if time.monotonic() >= deadline:
+            pytest.fail(
+                f'{" ".join(command)} still refused the authority {MACOS_TRUST_WAIT_SECONDS} seconds after '
+                f'it was trusted, exit code {result.returncode}:\n{result.stdout}\n{result.stderr}',
+            )
+        time.sleep(0.25)
+
+
 @pytest.mark.real_trust_store
 @pytest.mark.usefixtures('e2e_isolated_home')
 @pytest.mark.skipif(
@@ -204,6 +235,7 @@ class TestOsTrustStore:
 
             _trust(authority)
             try:
+                _wait_until_trusted(authority)
                 code = run_main([server.url('env.yaml'), *SKIP], validation_result=None)
             finally:
                 _distrust(authority)
