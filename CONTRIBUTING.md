@@ -218,7 +218,10 @@ uv run pre-commit run --all-files
 
 ```bash
 # Run all tests on four workers (REQUIRED before committing)
-uv run pytest -n 4 --dist loadfile --max-worker-restart 0 --timeout 300
+uv run pytest -n 4 --dist loadfile --max-worker-restart 0 --timeout 300 --junitxml=.pytest_cache/full-run.xml
+
+# After a four-worker run that tripped a time limit: re-run its unsettled test files in one process
+uv run python tests/rerun_unsettled.py --timeout 300
 
 # Run all tests in one process, where four workers are too many for the machine
 uv run pytest --timeout 300
@@ -237,7 +240,7 @@ uv run pytest -k "test_colors"
 uv run pytest -v
 ```
 
-A four-worker run that loses a worker, or fails a test with a message that names a time limit, means the machine lacks the resources for four workers. Run the one-process form then; its result decides.
+A four-worker run that loses a worker, or fails a test with a message that names a time limit, means the machine lacks the resources for four workers. Run `uv run python tests/rerun_unsettled.py --timeout 300` then: it reads `.pytest_cache/full-run.xml`, which the four-worker command writes, and runs again, in one process, every test file that holds a test the four-worker run did not pass or skip. Its result decides, as long as nothing changed since the four-worker run. On a machine that always lacks the resources, run all tests in one process from the start.
 
 A documentation-only change, one that touches only `README.md`, `CONTRIBUTING.md`, `CLAUDE.md`, `SECURITY.md` or files under `docs/`, needs no full run, because no test reads those files except `tests/test_readme_front_page.py`, which reads `README.md`. Run `uv run pytest tests/test_readme_front_page.py` when `README.md` changed, then the pre-commit hooks. CI runs every test on the pull request.
 
@@ -265,7 +268,7 @@ Test your changes:
 
 1. **Run Python Tests** (MANDATORY; a documentation-only change runs what [Python Tests](#python-tests) names for it instead)
    ```bash
-   uv run pytest -n 4 --dist loadfile --max-worker-restart 0 --timeout 300
+   uv run pytest -n 4 --dist loadfile --max-worker-restart 0 --timeout 300 --junitxml=.pytest_cache/full-run.xml
    ```
 
 2. **Run Pre-commit Hooks**
