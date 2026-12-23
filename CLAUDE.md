@@ -247,7 +247,7 @@ When changing core functionality, update the corresponding doc before committing
 
 ### Testing Commands
 
-**CRITICAL: ALWAYS run the full test suite after making ANY changes. All tests must pass (100% pass rate). Never skip the test suite.**
+**CRITICAL: ALWAYS run the full test suite after making ANY change that is not documentation-only (see Documentation-only changes below). All tests must pass (100% pass rate). Never skip the test suite.**
 
 ```bash
 uv run pytest -n 4 --dist loadfile --max-worker-restart 0 --timeout 300  # Full run: all tests on four workers
@@ -258,9 +258,11 @@ uv run pytest -k "test_colors"                 # Pattern matching
 uv run pytest -v                               # Verbose output
 ```
 
-**Mandatory workflow:** Make changes → the full run (all must pass) → `uv run pre-commit run --all-files` → only then commit.
+**Mandatory workflow:** Make changes → the full run (all must pass) → `uv run pre-commit run --all-files` → only then commit. A documentation-only change takes the shorter workflow below.
 
 **Full run:** `uv run pytest -n 4 --dist loadfile --max-worker-restart 0 --timeout 300` runs every test on four pytest-xdist workers with the worker options of the E2E job (see Parallel E2E workers under Continuous Integration), so every test file, unit tests included, MUST share nothing with another file's tests beyond what the suite isolates per test. The 300-second limit per test replaces the `timeout` of `pyproject.toml`, because tests that start shells and real binaries take several times longer when the workers share busy CPUs. A machine without the resources for four workers shows it by a test that runs past a time limit: a failed test whose message names a time limit, or, where pytest's own limit ends a test on Windows, a lost worker, which ends the run with the tests after it not run. Such a run is no verdict on the change: `uv run pytest --timeout 300` runs every test in one process with the same limit, and that run decides. On a machine known to lack the resources for four workers the one-process form is the full run from the start. Any other failure of the four-worker run is a failing test to fix.
+
+**Documentation-only changes:** a change that touches only `README.md`, `CONTRIBUTING.md`, `CLAUDE.md`, `SECURITY.md` or files under `docs/` needs no full run, because no test reads those files except `tests/test_readme_front_page.py`, which reads `README.md`. Its workflow: make the change → `uv run pytest tests/test_readme_front_page.py` when `README.md` changed → `uv run pre-commit run --all-files` → only then commit. CI runs every test on Linux and Windows for such a pull request (see Continuous Integration). A change that touches any other file, a Markdown file under `tests/` included, takes the full run, and a test that starts reading one of the files named here MUST be added to this paragraph in the same change.
 
 ### E2E Testing
 

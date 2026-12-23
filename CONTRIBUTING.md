@@ -214,7 +214,7 @@ uv run pre-commit run --all-files
 
 ### Python Tests
 
-**ALWAYS run the full test suite after making ANY changes to the codebase:**
+**ALWAYS run the full test suite after making ANY change that is not documentation-only (see below):**
 
 ```bash
 # Run all tests on four workers (REQUIRED before committing)
@@ -239,6 +239,8 @@ uv run pytest -v
 
 A four-worker run that loses a worker, or fails a test with a message that names a time limit, means the machine lacks the resources for four workers. Run the one-process form then; its result decides.
 
+A documentation-only change, one that touches only `README.md`, `CONTRIBUTING.md`, `CLAUDE.md`, `SECURITY.md` or files under `docs/`, needs no full run, because no test reads those files except `tests/test_readme_front_page.py`, which reads `README.md`. Run `uv run pytest tests/test_readme_front_page.py` when `README.md` changed, then the pre-commit hooks. CI runs every test on the pull request.
+
 **If any tests fail, they MUST be fixed before proceeding. The codebase must maintain 100% test pass rate at all times.**
 
 ### Code Quality & Linting
@@ -261,7 +263,7 @@ uv run pre-commit run psscriptanalyzer # PowerShell linting (Windows only)
 
 Test your changes:
 
-1. **Run Python Tests** (MANDATORY)
+1. **Run Python Tests** (MANDATORY; a documentation-only change runs what [Python Tests](#python-tests) names for it instead)
    ```bash
    uv run pytest -n 4 --dist loadfile --max-worker-restart 0 --timeout 300
    ```
@@ -364,7 +366,7 @@ claude-code-toolbox/
 
 ## Pull Request Process
 
-1. Run tests: the full test suite, see [Python Tests](#python-tests) (MUST pass 100%)
+1. Run tests: the full test suite, or what a documentation-only change runs instead, see [Python Tests](#python-tests) (MUST pass 100%)
 2. Run pre-commit hooks: `uv run pre-commit run --all-files`
 3. Update documentation as needed
 4. Use conventional commits for automatic changelog generation
