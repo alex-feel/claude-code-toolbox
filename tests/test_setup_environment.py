@@ -16,6 +16,7 @@ import urllib.error
 import zipfile
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -2024,7 +2025,7 @@ class TestInstallDependencies:
 
         result = setup_environment.install_dependencies({'windows': ['npm install -g package']})
         assert result == []
-        mock_run.assert_called_with(['npm', 'install', '-g', 'package'], capture_output=False)
+        mock_run.assert_called_with(['npm', 'install', '-g', 'package'], capture_output=False, env=None)
 
     @patch('platform.system', return_value='Linux')
     @patch('setup_environment.run_command')
@@ -2036,7 +2037,7 @@ class TestInstallDependencies:
 
         result = setup_environment.install_dependencies({'linux': ['apt-get install package']})
         assert result == []
-        mock_run.assert_called_with(['bash', '-c', 'apt-get install package'], capture_output=False)
+        mock_run.assert_called_with(['bash', '-c', 'apt-get install package'], capture_output=False, env=None)
 
     @patch('platform.system', return_value='Darwin')
     @patch('setup_environment.run_command')
@@ -2074,7 +2075,7 @@ class TestInstallDependencies:
 
         result = setup_environment.install_dependencies({'windows': ['uv tool install ruff']})
         assert result == []
-        mock_run.assert_called_with(['uv', 'tool', 'install', '--force', 'ruff'], capture_output=False)
+        mock_run.assert_called_with(['uv', 'tool', 'install', '--force', 'ruff'], capture_output=False, env=None)
 
     def test_install_dependencies_windows_never_requests_elevation(self) -> None:
         """Machine-scope winget and global npm commands run in a non-elevated process."""
@@ -2235,6 +2236,7 @@ class TestInstallDependenciesSudoEscalation:
             ['npm', 'install', '-g', '@playwright/cli@latest'],
             capture_output=False,
             timeout=600,
+            env=None,
         )
 
     @patch('platform.system', return_value='Linux')
@@ -2898,7 +2900,7 @@ class TestConfigureMCPServer:
         }
 
         with patch('platform.system', return_value='Linux'):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Should call run_command 3 times for removing from all scopes
@@ -2924,7 +2926,7 @@ class TestConfigureMCPServer:
         }
 
         with patch('platform.system', return_value='Linux'):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
         # Should call run_command 4 times: 3 for removing from all scopes, once for add
         assert mock_run.call_count == 4
@@ -2950,7 +2952,7 @@ class TestConfigureMCPServer:
         }
 
         with patch('platform.system', return_value='Linux'):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Should call run_command 3 times for removing from all scopes
@@ -2981,7 +2983,7 @@ class TestConfigureMCPServer:
         }
 
         with patch('platform.system', return_value='Linux'):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Should call run_command 3 times for removing from all scopes
@@ -3013,7 +3015,7 @@ class TestConfigureMCPServer:
         }
 
         with patch('platform.system', return_value='Linux'):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Should call run_command 3 times for removing from all scopes
@@ -3057,7 +3059,7 @@ class TestConfigureMCPServer:
             'header': 'Authorization:${YOUTRACK_AUTH_HEADER}',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # Verify bash was used for the add operation
@@ -3103,7 +3105,7 @@ class TestConfigureMCPServer:
         }
 
         with patch('platform.system', return_value='Linux'):
-            result = setup_environment.configure_mcp_server(server)
+            result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         bash_cmd = mock_bash.call_args[0][0]
@@ -3144,7 +3146,7 @@ class TestConfigureMCPServer:
             'header': 'Authorization:${MY_AUTH_TOKEN}',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # The last bash call is the `mcp add` (preceded by 3 best-effort removes).
@@ -3184,7 +3186,7 @@ class TestConfigureMCPServer:
             'url': 'https://mcp.supabase.com/mcp?project_ref=xxx&read_only=true',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # Verify run_bash_command was called for the add operation
@@ -3224,7 +3226,7 @@ class TestConfigureMCPServer:
             'command': 'npx @test/server',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # Verify run_bash_command was called for the add operation
@@ -3278,7 +3280,7 @@ class TestConfigureMCPServer:
             'url': 'https://mcp.supabase.com/mcp?project_ref=xxx&read_only=true',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True
 
         # Verify run_bash_command was called
@@ -3327,7 +3329,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'python ~/.claude/mcp/mcp_wrapper.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify expand_tildes_in_command was called with the original command
@@ -3364,7 +3366,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'npx ~/.claude/mcp/server-script',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         bash_cmd = mock_bash_cmd.call_args.args[0]
@@ -3400,7 +3402,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'uvx mcp-server-package',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         mock_expand_tilde.assert_called_once_with('uvx mcp-server-package')
@@ -3429,7 +3431,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'python ~/.claude/mcp/script.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # On Windows, removals use run_bash_command (3 calls: user, local, project)
@@ -3470,7 +3472,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'python ~/.claude/mcp/script.py --config ~/.config/mcp.yaml',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         bash_cmd = mock_bash_cmd.call_args.args[0]
@@ -3507,7 +3509,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'python ~/.claude/script.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         bash_cmd = mock_bash_cmd.call_args.args[0]
@@ -3543,7 +3545,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'python ~/.claude/mcp/local_server.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         bash_cmd = mock_bash_cmd.call_args.args[0]
@@ -3578,7 +3580,7 @@ class TestMCPTildeExpansionWindows:
             'command': 'python ~/.claude/mcp/combined.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # expand_tildes_in_command should be called for user-scope add
@@ -3614,7 +3616,7 @@ class TestMCPTildeExpansionUnix:
             'command': 'python ~/.claude/mcp/server.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify expand_tildes_in_command was called
@@ -3644,7 +3646,7 @@ class TestMCPTildeExpansionUnix:
             'command': 'python ~/.claude/mcp/server.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify expand_tildes_in_command was called
@@ -3675,7 +3677,7 @@ class TestMCPTildeExpansionUnix:
             'command': 'uvx mcp-server-package',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify expand_tildes_in_command was called
@@ -3704,7 +3706,7 @@ class TestMCPTildeExpansionUnix:
             'command': 'python ~/.claude/mcp/script.py --config ~/.config/mcp.yaml',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify expand_tildes_in_command was called
@@ -3736,7 +3738,7 @@ class TestMCPTildeExpansionUnix:
             'command': 'python ~/.claude/mcp/local_server.py',
         }
 
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         assert result is True
         # Verify expand_tildes_in_command was called
@@ -5470,7 +5472,7 @@ class TestWriteManifest:
 
         data = json.loads((tmp_path / 'manifest.json').read_text(encoding='utf-8'))
         assert set(data) == {
-            'name', 'version', 'claude_code_version', 'config_source',
+            'name', 'version', 'claude_code_version', 'claude_code_binary', 'config_source',
             'config_source_url', 'config_source_type', 'config_identity', 'config_digest',
             'installed_at', 'command_names', 'components', 'link', 'origins', 'yaml_values',
             'machine_wide_destinations', 'os_env_written', 'settings_written',
@@ -5480,6 +5482,7 @@ class TestWriteManifest:
         assert data['auto_update'] is None
         assert data['version'] == '1.2.0'
         assert data['claude_code_version'] == '2.1.85'
+        assert data['claude_code_binary'] is None
         assert data['command_names'] == command_names
         assert data['config_identity'] == setup_environment.config_identity_of('test.yaml')
         assert data['config_digest'] is None
@@ -5605,7 +5608,7 @@ class TestInstallClaude:
 
         assert result is True
         mock_request.assert_not_called()
-        mock_run.assert_called_once_with([sys.executable, str(installer)], capture_output=False)
+        mock_run.assert_called_once_with([sys.executable, str(installer)], capture_output=False, env=ANY)
 
     @patch('platform.system', return_value='Darwin')
     @patch('pathlib.Path.is_file', return_value=False)
@@ -12206,7 +12209,7 @@ class TestMcpBashCommandsNoExportPath:
             'transport': 'http',
             'url': 'http://localhost:8000/mcp',
         }
-        setup_environment.configure_mcp_server(server)
+        setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         for call in mock_bash.call_args_list:
             bash_cmd = call.args[0] if call.args else call.kwargs.get('command', '')
@@ -12240,7 +12243,7 @@ class TestMcpBashCommandsNoExportPath:
             'scope': 'user',
             'command': 'uvx test-server',
         }
-        setup_environment.configure_mcp_server(server)
+        setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
 
         for call in mock_bash.call_args_list:
             bash_cmd = call.args[0] if call.args else call.kwargs.get('command', '')
@@ -13825,15 +13828,19 @@ class TestDisplayInstallationSummary:
         plan = self._make_plan(
             command_names=['team-1'],
             machine_wide_writes=[
-                'Claude Code binary: install or upgrade to 2.1.280 (used by every profile)',
+                'Claude Code binary: install or upgrade to 2.1.280 (machine binary; used by team-1)',
                 'OS environment: DISABLE_UPDATES="1"',
             ],
         )
         buf = io.StringIO()
-        setup_environment.display_installation_summary(plan, output=buf)
+        with (
+            patch.object(setup_environment.Colors, 'YELLOW', ''), patch.object(setup_environment.Colors, 'BOLD', ''),
+            patch.object(setup_environment.Colors, 'NC', ''),
+        ):
+            setup_environment.display_installation_summary(plan, output=buf)
         output = buf.getvalue()
-        assert 'Machine-wide writes (shared by every profile on this machine):' in output
-        assert '[machine-wide] Claude Code binary: install or upgrade to 2.1.280 (used by every profile)' in output
+        assert "Machine-wide writes (outside this profile's directory):" in output
+        assert '[machine-wide] Claude Code binary: install or upgrade to 2.1.280 (machine binary; used by team-1)' in output
         assert '[machine-wide] OS environment: DISABLE_UPDATES="1"' in output
 
     def test_display_os_env_line_distinguishes_isolated_from_base(self) -> None:
@@ -17083,6 +17090,7 @@ class TestCollectMachineWideWrites:
             'mcp_servers': [],
             'files_to_download': [],
             'has_dependency_commands': False,
+            'machine_binary_users': 'team-1',
         }
         kwargs.update(overrides)
         return setup_environment.collect_machine_wide_writes(**kwargs)
@@ -17095,7 +17103,7 @@ class TestCollectMachineWideWrites:
         writes = self._collect(tmp_path)
 
         assert writes == [
-            'Claude Code binary: install or upgrade to 2.1.280 (used by every profile)',
+            'Claude Code binary: install or upgrade to 2.1.280 (machine binary; used by team-1)',
             (
                 f'{tmp_path / ".claude.json"}: installMethod, recorded by the Claude Code installer '
                 'when it installs, upgrades or migrates the binary'
@@ -17117,8 +17125,8 @@ class TestCollectMachineWideWrites:
             has_dependency_commands=True,
         )
 
-        assert writes[0] == 'Claude Code binary: keep the installed version 2.1.85 (used by every profile)'
-        assert 'Claude Code version pin 2.1.85: holds the binary every profile uses' in writes
+        assert writes[0] == 'Claude Code binary: keep the installed version 2.1.85 (machine binary; used by team-1)'
+        assert 'Claude Code version pin 2.1.85: holds the machine binary, which no other installed profile runs' in writes
         assert 'OS environment: DISABLE_AUTOUPDATER="1"' in writes
         assert 'OS environment: DISABLE_UPDATES="1"' in writes
         assert 'OS environment: delete CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL' in writes
@@ -17134,7 +17142,9 @@ class TestCollectMachineWideWrites:
             tmp_path, install_version='2.1.85', pinned_version='2.1.85', ide_clis=['code', 'cursor'],
         )
 
-        pin_index = writes.index('Claude Code version pin 2.1.85: holds the binary every profile uses')
+        pin_index = writes.index(
+            'Claude Code version pin 2.1.85: holds the machine binary, which no other installed profile runs',
+        )
         assert writes[pin_index + 1] == (
             'IDE extension anthropic.claude-code 2.1.85: installed into code, cursor (used by every profile)'
         )

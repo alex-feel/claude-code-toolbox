@@ -40,6 +40,19 @@ done
 cp "$E2E_SCRIPTS_DIR/$(basename "$url")" "$out"
 '''
 
+# Stand-in for the download cmdlet of the PowerShell wrappers: writes an empty
+# script where the wrapper asked for the downloaded one
+WINDOWS_DOWNLOAD_STAND_IN = '''\
+function Invoke-WebRequest {
+    param($Uri, $OutFile, [switch]$UseBasicParsing)
+    Set-Content -LiteralPath $OutFile -Value ''
+}
+'''
+
+# Toolbox variables every Unix wrapper run receives besides the test's own:
+# the root override lets the wrapper run where the tests run as root
+UNIX_WRAPPER_VARIABLES = {'CLAUDE_CODE_TOOLBOX_ALLOW_ROOT': '1'}
+
 UNIX_WRAPPERS = [
     pytest.param(
         'linux',
@@ -95,7 +108,7 @@ def run_unix_wrapper(
         'HOME': str(home),
         'E2E_SCRIPTS_DIR': str(SCRIPTS_DIR),
         'E2E_PYTHON': sys.executable,
-        'CLAUDE_CODE_TOOLBOX_ALLOW_ROOT': '1',
+        **UNIX_WRAPPER_VARIABLES,
         **extra_env,
     }
     bash = shutil.which('bash')
@@ -103,6 +116,65 @@ def run_unix_wrapper(
     return subprocess.run(
         [bash, str(wrapper), *args],
         env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+
+
+def run_windows_wrapper(
+    tmp_path: Path,
+    wrapper: Path,
+    args: list[str],
+    extra_env: dict[str, str],
+    *,
+    shell: str,
+    uv_stand_in: str,
+    one_liner: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run a PowerShell bootstrap wrapper with a native uv stand-in first on PATH.
+
+    The stand-in is a ``uv.cmd`` batch file, so Windows PowerShell treats it
+    as it treats real uv, a native command; Invoke-WebRequest is replaced by
+    a function that writes an empty script, so nothing is downloaded. Every
+    CLAUDE_CODE_TOOLBOX_ variable of the shell running the tests is removed
+    before ``extra_env`` applies.
+
+    Args:
+        tmp_path: The test's temporary directory, holding the stand-in and the home.
+        wrapper: The PowerShell wrapper to run.
+        args: The arguments the wrapper receives when it runs as a script.
+        extra_env: Environment variables set for the wrapper.
+        shell: The PowerShell executable to run the wrapper under.
+        uv_stand_in: The batch file that stands in for uv.
+        one_liner: Run the wrapper's text through ``iex``, as the documented
+            one-liner does, instead of as a script with ``args``.
+
+    Returns:
+        The finished wrapper process with its captured output.
+    """
+    fake_bin = tmp_path / 'fake-bin'
+    fake_bin.mkdir()
+    (fake_bin / 'uv.cmd').write_bytes(uv_stand_in.encode('ascii'))
+    home = tmp_path / 'home'
+    home.mkdir(exist_ok=True)
+    env = {name: value for name, value in os.environ.items() if not name.startswith('CLAUDE_CODE_TOOLBOX_')}
+    env['PATH'] = f'{fake_bin}{os.pathsep}{os.environ["PATH"]}'
+    env['USERPROFILE'] = str(home)
+    env.update(extra_env)
+    if one_liner:
+        invocation = f"iex (Get-Content -LiteralPath '{wrapper}' -Raw)"
+    else:
+        invocation = f"& '{wrapper}'" + ''.join(f" '{argument}'" for argument in args)
+    command = f'{WINDOWS_DOWNLOAD_STAND_IN}\n{invocation}\nexit $LASTEXITCODE'
+    # PowerShell writes its module analysis cache relative to the working
+    # directory when the profile directories it expects are absent, so the
+    # process runs inside the test's temporary directory
+    return subprocess.run(
+        [shell, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command],
+        env=env,
+        cwd=tmp_path,
         capture_output=True,
         text=True,
         timeout=180,

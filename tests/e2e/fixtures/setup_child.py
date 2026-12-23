@@ -14,6 +14,12 @@ Fish universal variables. Those are replaced with no-ops so a test run never
 changes the machine it runs on; the Windows user environment is never read
 either.
 
+Step 1 runs the Claude Code installer through tests/e2e/fixtures/installer_child.py,
+which keeps it inside the isolated home and records its machine-wide steps
+(see that runner). When the environment names a release channel address
+(RELEASE_URL_VARIABLE, a FakeReleaseChannel), the setup reads the releases
+of a profile that runs its own release there too.
+
 When the environment names a fake user environment file (see
 tests/e2e/user_environment_fake.py), the child sets, deletes and reads its
 OS environment variables there instead, so it sees what the parent test and
@@ -62,8 +68,10 @@ from scripts import setup_environment
 from tests.e2e.fake_scheduler import REGISTRY_VARIABLE
 from tests.e2e.fake_scheduler import FakeScheduler
 from tests.e2e.fake_scheduler import fake_platform
+from tests.e2e.fixtures.installer_child import RELEASE_URL_VARIABLE
 from tests.e2e.hook_sync_recorder import RECORDER_VARIABLE
 from tests.e2e.hook_sync_recorder import HookSyncRecorder
+from tests.e2e.installer_child_support import INSTALLER_CHILD
 from tests.e2e.node_upgrade_support import RECORD_VARIABLE as NODE_RECORD_VARIABLE
 from tests.e2e.node_upgrade_support import NodeCommandRecorder
 from tests.e2e.node_upgrade_support import replacements as node_upgrade_replacements
@@ -113,6 +121,14 @@ def main() -> None:
         ))
         stack.enter_context(patch.object(setup_environment, 'cleanup_temp_paths_from_registry', lambda: (0, [])))
         stack.enter_context(patch.object(shutil, 'which', _which_without_fish))
+        # The installer Step 1 starts stays inside the isolated home, and the
+        # releases come from the parent test's channel when it names one
+        stack.enter_context(patch.object(
+            setup_environment, 'installer_command', lambda: [sys.executable, str(INSTALLER_CHILD)],
+        ))
+        release_url = os.environ.get(RELEASE_URL_VARIABLE)
+        if release_url:
+            stack.enter_context(patch.object(setup_environment, 'CLAUDE_RELEASES_BASE_URL', release_url))
         # The scheduler the parent test replaced with a fake: the child shares
         # its registry, so the daily update job of a profile with auto-update
         # never reaches the real scheduler and the parent sees what the child did

@@ -207,6 +207,8 @@ class TestExecuteDeselectionCleanup:
                 skills_dir=dirs['skills'],
                 hooks_dir=dirs['hookfiles'],
                 is_isolated=True,
+                claude=setup_environment.setup_claude_executable(None),
+                config_dir=None,
             )
 
         assert not (dirs['agents'] / 'a.md').exists()
@@ -235,6 +237,8 @@ class TestExecuteDeselectionCleanup:
                 skills_dir=dirs['skills'],
                 hooks_dir=dirs['hookfiles'],
                 is_isolated=True,
+                claude=setup_environment.setup_claude_executable(None),
+                config_dir=None,
             )
         assert not mock_success.called
 
@@ -253,6 +257,8 @@ class TestExecuteDeselectionCleanup:
             agents_dir=dirs['agents'], commands_dir=dirs['commands'],
             rules_dir=dirs['rules'], skills_dir=dirs['skills'],
             hooks_dir=dirs['hookfiles'], is_isolated=True,
+            claude=setup_environment.setup_claude_executable(None),
+            config_dir=None,
         )
         assert (dirs['agents'] / 'reviewer.md').read_text() == 'kept content'
 
@@ -270,6 +276,8 @@ class TestExecuteDeselectionCleanup:
             agents_dir=dirs['agents'], commands_dir=dirs['commands'],
             rules_dir=dirs['rules'], skills_dir=dirs['skills'],
             hooks_dir=dirs['hookfiles'], is_isolated=True,
+            claude=setup_environment.setup_claude_executable(None),
+            config_dir=None,
         )
         assert not (dirs['agents'] / 'raw').exists()
 
@@ -291,6 +299,8 @@ class TestExecuteDeselectionCleanup:
                 agents_dir=dirs['agents'], commands_dir=dirs['commands'],
                 rules_dir=dirs['rules'], skills_dir=dirs['skills'],
                 hooks_dir=dirs['hookfiles'], is_isolated=True,
+                claude=setup_environment.setup_claude_executable(None),
+                config_dir=None,
             )
         assert not (dest_dir / 'report.txt').exists()
         assert dest_dir.is_dir()
@@ -317,6 +327,8 @@ class TestExecuteDeselectionCleanup:
                 agents_dir=dirs['agents'], commands_dir=dirs['commands'],
                 rules_dir=dirs['rules'], skills_dir=dirs['skills'],
                 hooks_dir=dirs['hookfiles'], is_isolated=True,
+                claude=setup_environment.setup_claude_executable(None),
+                config_dir=None,
             )
         assert deployed.read_text() == 'kept'
 
@@ -342,6 +354,8 @@ class TestExecuteDeselectionCleanup:
                 agents_dir=dirs['agents'], commands_dir=dirs['commands'],
                 rules_dir=dirs['rules'], skills_dir=dirs['skills'],
                 hooks_dir=dirs['hookfiles'], is_isolated=True,
+                claude=setup_environment.setup_claude_executable(None),
+                config_dir=None,
             )
         assert not mock_warning.called
 
@@ -366,6 +380,8 @@ class TestExecuteDeselectionCleanup:
                 agents_dir=dirs['agents'], commands_dir=dirs['commands'],
                 rules_dir=dirs['rules'], skills_dir=dirs['skills'],
                 hooks_dir=dirs['hookfiles'], is_isolated=True,
+                claude=setup_environment.setup_claude_executable(None),
+                config_dir=None,
             )
         assert any('permission denied' in str(c.args[0]) for c in mock_warning.call_args_list)
 
@@ -389,6 +405,8 @@ class TestExecuteDeselectionCleanup:
                 agents_dir=dirs['agents'], commands_dir=dirs['commands'],
                 rules_dir=dirs['rules'], skills_dir=dirs['skills'],
                 hooks_dir=dirs['hookfiles'], is_isolated=False,
+                claude=setup_environment.setup_claude_executable(None),
+                config_dir=None,
             )
         final = json.loads((cl_dir / 'settings.json').read_text())
         assert final.get('hooks') in (None, {})
@@ -427,6 +445,8 @@ class TestExecuteDeselectionCleanup:
                 agents_dir=dirs['agents'], commands_dir=dirs['commands'],
                 rules_dir=dirs['rules'], skills_dir=dirs['skills'],
                 hooks_dir=dirs['hookfiles'], is_isolated=False,
+                claude=setup_environment.setup_claude_executable(None),
+                config_dir=None,
             )
         assert json.loads((cl_dir / 'settings.json').read_text()) == {'hooks': {}, 'model': 'opus'}
 
@@ -451,6 +471,8 @@ class TestExecuteDeselectionCleanup:
                 skills_dir=dirs['skills'],
                 hooks_dir=dirs['hookfiles'],
                 is_isolated=True,
+                claude=setup_environment.setup_claude_executable(None),
+                config_dir=None,
             )
         assert not mock_run.called
 

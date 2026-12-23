@@ -3,13 +3,15 @@
 Claude Code dispatches some commands only from the start of its command line,
 so every launch.sh runs FIRST_ARGUMENT_COMMANDS_GUARD before the lines that
 start claude with the profile's options: when the caller's arguments form one
-of those commands, the guard execs claude with nothing but them.
+of those commands, the guard execs the Claude Code that CLAUDE_BIN names --
+claude from PATH, or a profile's own release file -- with nothing but them.
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -72,12 +74,12 @@ PROFILE_OPTION_FORMS: list[list[str]] = [
 ]
 
 
-def _run_guard(bash: str, stub_dir: Path, args: list[str]) -> list[str]:
+def _run_guard(bash: str, claude: Stub, args: list[str]) -> list[str]:
     """Run the guard under bash with a stub claude and return what the launch did.
 
     Args:
         bash: The bash that runs launch.sh.
-        stub_dir: Directory holding the stub claude; prepended to PATH.
+        claude: The stub and the CLAUDE_BIN value that names it.
         args: The caller's arguments.
 
     Returns:
@@ -86,8 +88,13 @@ def _run_guard(bash: str, stub_dir: Path, args: list[str]) -> list[str]:
         the launch continue.
     """
     env = dict(os.environ)
-    env['PATH'] = f'{stub_dir}{os.pathsep}{env.get("PATH", "")}'
-    script = 'set -euo pipefail\n' + FIRST_ARGUMENT_COMMANDS_GUARD + f'printf "%s" {PROFILE_MARK}\n'
+    if claude.on_path:
+        env['PATH'] = f'{claude.path.parent}{os.pathsep}{env.get("PATH", "")}'
+    script = (
+        f"set -euo pipefail\nCLAUDE_BIN='{claude.claude_bin}'\n"
+        + FIRST_ARGUMENT_COMMANDS_GUARD
+        + f'printf "%s" {PROFILE_MARK}\n'
+    )
     completed = subprocess.run(
         [bash, '-c', script, 'launch.sh', *args],
         capture_output=True, text=True, encoding='utf-8', check=False, timeout=60, env=env,
@@ -96,9 +103,27 @@ def _run_guard(bash: str, stub_dir: Path, args: list[str]) -> list[str]:
     return completed.stdout.split('\n')
 
 
-@pytest.fixture
-def stub_dir(tmp_path: Path) -> Path:
-    """Provide a directory with a stub claude that prints its arguments, one per line."""
+@dataclass(frozen=True)
+class Stub:
+    """A stub claude that prints its arguments, and how CLAUDE_BIN names it.
+
+    Attributes:
+        path: The stub file.
+        on_path: Whether its directory goes first on PATH.
+    """
+
+    path: Path
+    on_path: bool
+
+    @property
+    def claude_bin(self) -> str:
+        """The CLAUDE_BIN value: the name for a stub on PATH, else the file's path."""
+        return 'claude' if self.on_path else self.path.as_posix()
+
+
+@pytest.fixture(params=[True, False], ids=['machine-binary', 'profile-release'])
+def claude(request: pytest.FixtureRequest, tmp_path: Path) -> Stub:
+    """Provide a stub claude named by CLAUDE_BIN as a machine binary on PATH or as a profile's release file."""
     directory = tmp_path / 'stub-bin'
     directory.mkdir()
     stub = directory / 'claude'
@@ -108,7 +133,7 @@ def stub_dir(tmp_path: Path) -> Path:
         newline='\n',
     )
     stub.chmod(0o755)
-    return directory
+    return Stub(path=stub, on_path=request.param)
 
 
 @pytest.fixture
@@ -125,13 +150,13 @@ class TestFirstArgumentCommandsGuardUnderBash:
 
     @pytest.mark.parametrize('args', FIRST_ARGUMENT_FORMS, ids=' '.join)
     def test_first_argument_commands_start_with_the_caller_arguments_alone(
-        self, bash: str, stub_dir: Path, args: list[str],
+        self, bash: str, claude: Stub, args: list[str],
     ) -> None:
-        assert _run_guard(bash, stub_dir, args) == [PASSTHROUGH_MARK, *args]
+        assert _run_guard(bash, claude, args) == [PASSTHROUGH_MARK, *args]
 
     @pytest.mark.parametrize('args', PROFILE_OPTION_FORMS, ids=lambda args: ' '.join(args) or 'no-arguments')
-    def test_other_arguments_keep_the_profile_options(self, bash: str, stub_dir: Path, args: list[str]) -> None:
-        assert _run_guard(bash, stub_dir, args) == [PROFILE_MARK]
+    def test_other_arguments_keep_the_profile_options(self, bash: str, claude: Stub, args: list[str]) -> None:
+        assert _run_guard(bash, claude, args) == [PROFILE_MARK]
 
 
 class TestRenderedGuard:
@@ -146,8 +171,8 @@ class TestRenderedGuard:
         assert f'    {definition.after_flags})\n' in FIRST_ARGUMENT_COMMANDS_GUARD
         assert f'    {" | ".join(definition.leading_flags)}) ;;\n' in FIRST_ARGUMENT_COMMANDS_GUARD
         assert f'  {" | ".join(definition.sole)})\n    if [ "$#" -eq 1 ]; then\n' in FIRST_ARGUMENT_COMMANDS_GUARD
-        assert FIRST_ARGUMENT_COMMANDS_GUARD.count('exec claude') == 1
-        assert '  exec claude "$@"\n' in FIRST_ARGUMENT_COMMANDS_GUARD
+        assert FIRST_ARGUMENT_COMMANDS_GUARD.count('exec ') == 1
+        assert '  exec "$CLAUDE_BIN" "$@"\n' in FIRST_ARGUMENT_COMMANDS_GUARD
 
     def test_two_word_commands_sharing_a_first_word_share_one_branch(self) -> None:
         definition = setup_environment.FirstArgumentCommands(
@@ -177,10 +202,10 @@ class TestRenderedGuard:
         guard_start = content.index(FIRST_ARGUMENT_COMMANDS_GUARD)
         assert content.index(HOME_FOLDER_SETTINGS_GUARD) < guard_start
         before = content[:guard_start]
-        assert 'exec claude' not in before
-        assert 'claude "' not in before
+        assert before.count('CLAUDE_BIN=claude\n') == 1
+        assert '"$CLAUDE_BIN"' not in before
         after = content[guard_start + len(FIRST_ARGUMENT_COMMANDS_GUARD):]
-        assert 'claude "${MCP_FLAGS[@]}"' in after
+        assert '"$CLAUDE_BIN" "${MCP_FLAGS[@]}"' in after
         assert 'get_claude_version' not in before
         assert 'System prompt not found' not in before
         assert content.index('export CLAUDE_CONFIG_DIR=') < guard_start

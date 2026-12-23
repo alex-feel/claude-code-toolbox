@@ -746,6 +746,11 @@ TEAM_URL = 'https://example.com/team.yaml'
 SNAPSHOT_TEXT = 'name: Team\nagents:\n- agents/core.md\n'
 
 
+def _probe_release_file(binary: Path) -> str | None:
+    """Stand in for probe_profile_release(): a release file that is there runs."""
+    return '2.1.900' if binary.is_file() else None
+
+
 def _loaded(config: dict[str, Any], version: str | None = '1.1.0') -> setup_environment.LoadedConfiguration:
     """A configuration as fetch_configuration() returns it."""
     return setup_environment.LoadedConfiguration(config, TEAM_URL, version, [])
@@ -846,6 +851,86 @@ class TestDependentConfiguration:
             'it is refreshed before this profile installs'
         ) in output
         assert 'Applying the configuration profile' not in output
+
+    @pytest.mark.parametrize(
+        ('environment', 'variable'),
+        [({'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL': '1'}, 'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL'), ({}, None)],
+        ids=['variable', 'flag'],
+    )
+    def test_skip_install_variable_reaches_the_source_run(
+        self, tmp_path: Path, environment: dict[str, str], variable: str | None,
+    ) -> None:
+        """The source's run keeps the variable beside --skip-install, so its own remedy can name the clearing."""
+        fetched = {'name': 'Team', 'agents': ['agents/core.md']}
+        source = _source(tmp_path, digest=None)
+        with (
+            patch.object(setup_environment, 'fetch_configuration', return_value=_loaded(fetched)),
+            patch.dict(os.environ, environment),
+        ):
+            refresh = _resolve(source, _args(config=TEAM_URL, skip_install=True), tmp_path).refresh
+            assert refresh is not None
+            child_environment = setup_environment.child_run_environment(skip_install=refresh.skip_install)
+        assert refresh.skip_install_variable == variable
+        assert child_environment.get('CLAUDE_CODE_TOOLBOX_SKIP_INSTALL') == environment.get(
+            'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL',
+        )
+
+    @pytest.mark.parametrize(
+        ('variable', 'clearing'),
+        [
+            (
+                'CLAUDE_CODE_TOOLBOX_SKIP_INSTALL',
+                (
+                    ', after clearing CLAUDE_CODE_TOOLBOX_SKIP_INSTALL (unset CLAUDE_CODE_TOOLBOX_SKIP_INSTALL, '
+                    'or Remove-Item Env:CLAUDE_CODE_TOOLBOX_SKIP_INSTALL in PowerShell)'
+                ),
+            ),
+            (None, ''),
+        ],
+        ids=['variable', 'flag'],
+    )
+    def test_a_source_whose_release_is_missing_is_retried_by_the_run_that_installs_it(
+        self, tmp_path: Path, variable: str | None, clearing: str,
+    ) -> None:
+        """The source's retry drops --skip-install and clears the variable; a sibling's retry does neither."""
+        refresh = self._refresh(tmp_path, variable, {'claude-code-binary': 'profile'})
+
+        with patch.object(setup_environment, 'probe_profile_release', _probe_release_file):
+            retry = refresh.source_retry_command()
+
+        assert retry == f'--profile team-1 --remove-leftovers{clearing}'
+        assert refresh.retry_command('team-3') == '--profile team-3 --remove-leftovers'
+
+    @pytest.mark.parametrize(
+        ('snapshot', 'release_runs'),
+        [({'claude-code-binary': 'profile'}, True), ({}, False)],
+        ids=['release-runs', 'machine-binary'],
+    )
+    @pytest.mark.parametrize('variable', ['CLAUDE_CODE_TOOLBOX_SKIP_INSTALL', None], ids=['variable', 'flag'])
+    def test_a_source_that_failed_for_another_reason_is_retried_as_the_refresh_ran_it(
+        self, tmp_path: Path, snapshot: dict[str, Any], release_runs: bool, variable: str | None,
+    ) -> None:
+        """The source's retry keeps --skip-install and names no clearing; neither does a sibling's."""
+        refresh = self._refresh(tmp_path, variable, snapshot)
+        if release_runs:
+            binary = setup_environment.profile_release_binary(refresh.directory)
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'release')
+
+        with patch.object(setup_environment, 'probe_profile_release', _probe_release_file):
+            retry = refresh.source_retry_command()
+
+        assert retry == '--profile team-1 --skip-install --remove-leftovers'
+        assert refresh.retry_command('team-3') == '--profile team-3 --remove-leftovers'
+
+    def _refresh(
+        self, tmp_path: Path, variable: str | None, snapshot: dict[str, Any],
+    ) -> setup_environment.SourceRefresh:
+        """A refresh of team-1 under --skip-install and --remove-leftovers, its release file not installed."""
+        source = _source(tmp_path, digest=None)
+        return setup_environment.SourceRefresh(
+            'team-1', source.directory, 'missing', 'digest', ['team-3'], True, False, True, snapshot, variable,
+        )
 
     def test_missing_digest_refreshes_the_source(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         fetched = {'name': 'Team', 'agents': ['agents/core.md']}
@@ -1417,6 +1502,57 @@ class TestSourceFirstOrder:
         assert [p.name for p in ordered] == ['base', 'mid', 'zeta', 'alpha-dep']
 
 
+class TestRefreshAllPendingProfiles:
+    """--profile all names to each content dependent the other dependents of its source."""
+
+    def test_each_dependent_is_told_the_other_dependents_of_its_source(self, tmp_path: Path) -> None:
+        """Every dependent of one source takes its configuration in the same command, so none reads another's pin.
+
+        A projects-only link, a dependent of another source and a profile
+        whose manifest cannot be read share no configuration with them, so
+        they neither receive nor give a name.
+        """
+        claude = tmp_path / '.claude'
+        _manifest(claude, None)
+        for name in ('src', 'other-src'):
+            _manifest(claude / name, name)
+        for name in ('dep1', 'dep2', 'dep3'):
+            _manifest(claude / name, name, link=_record(list(LINKABLE_PROFILE_DIRS), 'src'))
+        _manifest(claude / 'lone', 'lone', link=_record(['skills'], 'OTHER-SRC'))
+        _manifest(claude / 'proj', 'proj', link=_record(['projects'], 'src'))
+        (claude / 'broken').mkdir()
+        (claude / 'broken' / 'manifest.json').write_text('{', encoding='utf-8')
+        args = _args()
+        args.profile = 'all'
+        calls: list[list[str]] = []
+
+        def _run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with (
+            patch.object(setup_environment, 'get_real_user_home', return_value=tmp_path),
+            patch.object(setup_environment, 'installed_profiles', _REAL_INSTALLED_PROFILES),
+            patch.object(setup_environment.subprocess, 'run', side_effect=_run),
+            patch('sys.argv', ['/repo/scripts/setup_environment.py']),
+        ):
+            assert setup_environment.refresh_all_profiles(args) == 0
+
+        def _pending(*names: str) -> list[str]:
+            return [part for name in names for part in ('--pending-profile', name)]
+
+        assert {argv[argv.index('--profile') + 1]: argv[argv.index('--profile') + 2:] for argv in calls} == {
+            name: ['--yes', '--child-run', *_pending(*pending), '--skip-install', '--no-admin']
+            for name, pending in (
+                ('base', ()), ('broken', ()), ('other-src', ()), ('proj', ()), ('src', ()),
+                ('dep1', ('dep2', 'dep3')), ('dep2', ('dep1', 'dep3')), ('dep3', ('dep1', 'dep2')), ('lone', ()),
+            )
+        }
+        assert [argv[argv.index('--profile') + 1] for argv in calls] == [
+            'base', 'broken', 'other-src', 'proj', 'src', 'dep1', 'dep2', 'dep3', 'lone',
+        ]
+
+
 class TestRefreshDependents:
     """refresh_dependents() runs each dependent through the program this run started from."""
 
@@ -1433,7 +1569,7 @@ class TestRefreshDependents:
 
         def _run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             calls.append((argv, cast(dict[str, str], kwargs['env'])))
-            return subprocess.CompletedProcess(argv, 1 if 'team-3' in argv else 0)
+            return subprocess.CompletedProcess(argv, 1 if argv[argv.index('--profile') + 1] == 'team-3' else 0)
 
         with (
             patch.object(setup_environment.subprocess, 'run', side_effect=_run),
@@ -1447,9 +1583,12 @@ class TestRefreshDependents:
             results = setup_environment.refresh_dependents(self._dependents(tmp_path))
 
         script = '/repo/scripts/setup_environment.py'
+        # Each child is told the other dependent this command reinstalls
         assert [argv for argv, _ in calls] == [
-            [sys.executable, script, '--profile', 'team-2', '--yes', '--child-run', '--skip-install', '--no-admin'],
-            [sys.executable, script, '--profile', 'team-3', '--yes', '--child-run', '--skip-install', '--no-admin'],
+            [sys.executable, script, '--profile', 'team-2', '--yes', '--child-run', '--pending-profile', 'team-3',
+             '--skip-install', '--no-admin'],
+            [sys.executable, script, '--profile', 'team-3', '--yes', '--child-run', '--pending-profile', 'team-2',
+             '--skip-install', '--no-admin'],
         ]
         for _, env in calls:
             assert 'CLAUDE_CODE_TOOLBOX_LINK_DIRS' not in env
@@ -1501,9 +1640,35 @@ class TestRefreshDependents:
             setup_environment.refresh_dependents(self._dependents(tmp_path), run_all_commands=True)
         script = '/repo/scripts/setup_environment.py'
         assert calls == [
-            [sys.executable, script, '--profile', name, '--yes', '--child-run', '--skip-install', '--no-admin',
-             '--run-all-commands']
-            for name in ('team-2', 'team-3')
+            [sys.executable, script, '--profile', name, '--yes', '--child-run', '--pending-profile', other,
+             '--skip-install', '--no-admin', '--run-all-commands']
+            for name, other in (('team-2', 'team-3'), ('team-3', 'team-2'))
+        ]
+
+    def test_the_dependent_that_installs_afterwards_is_named_to_every_child(self, tmp_path: Path) -> None:
+        """A source refreshed for a dependent names that dependent, and every other dependent, to each child.
+
+        Every one of them takes the source's configuration in the same
+        command, so no child reads the pin another one still records.
+        """
+        calls: list[list[str]] = []
+
+        def _run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with (
+            patch.object(setup_environment.subprocess, 'run', side_effect=_run),
+            patch('sys.argv', ['/repo/scripts/setup_environment.py', '--profile', 'team-1', '--for-dependent', 'team-4']),
+        ):
+            setup_environment.refresh_dependents(
+                self._dependents(tmp_path), pending_profile='team-4', remove_leftovers=True,
+            )
+        script = '/repo/scripts/setup_environment.py'
+        assert calls == [
+            [sys.executable, script, '--profile', name, '--yes', '--child-run', '--pending-profile', 'team-4',
+             '--pending-profile', other, '--skip-install', '--no-admin', '--remove-leftovers']
+            for name, other in (('team-2', 'team-3'), ('team-3', 'team-2'))
         ]
 
     def test_unstartable_child_and_elevation_remedy(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1583,7 +1748,11 @@ class TestDependentRefreshStep:
     def test_run_started_by_a_dependent_refreshes_the_others_and_leaves_that_dependent_out(
         self, capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """A source run a dependent started refreshes every other dependent, whatever --child-run says."""
+        """A source run a dependent started refreshes every other dependent, whatever --child-run says.
+
+        Each of them is told the name of the dependent that installs itself
+        once this run returns.
+        """
         dep = setup_environment.InstalledProfile('Dep', Path('/dep'), Path('/dep/manifest.json'), None)
         other = setup_environment.InstalledProfile('other', Path('/o'), Path('/o/manifest.json'), None)
         expected = [setup_environment.DependentResult('other', 0, False)]
@@ -1598,6 +1767,7 @@ class TestDependentRefreshStep:
             ) == []
         refresh.assert_called_once_with(
             [other], source_commands=frozenset(), run_all_commands=False, remove_leftovers=False,
+            pending_profile='dep',
         )
         output = capsys.readouterr().out
         assert (
@@ -1619,6 +1789,7 @@ class TestDependentRefreshStep:
             )
         refresh.assert_called_once_with(
             [other], source_commands=frozenset({'npm install -g x'}), run_all_commands=True, remove_leftovers=True,
+            pending_profile='dep',
         )
 
 

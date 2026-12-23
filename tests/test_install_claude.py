@@ -1425,6 +1425,7 @@ class TestMainFunction:
         assert 'usage: install_claude.py' in out
         assert 'CLAUDE_CODE_TOOLBOX_INSTALL_METHOD' in out
         assert 'CLAUDE_CODE_TOOLBOX_VERSION' in out
+        assert 'CLAUDE_CODE_TOOLBOX_INSTALL_DIR' in out
 
     @patch('platform.system', return_value='Windows')
     @patch('install_claude.ensure_git_bash_windows', return_value='C:\\Git\\bash.exe')
@@ -2361,6 +2362,29 @@ class TestVerifyClaudeInstallation:
         assert source == 'winget'
 
 
+class _AccessDeniedError(PermissionError):
+    """PermissionError carrying winerror 5 (ERROR_ACCESS_DENIED).
+
+    Windows raises it when a replace targets an executable a process runs
+    from. A class attribute stands in for the Windows-only instance attribute
+    so the tests run on every platform.
+    """
+
+    winerror = 5
+
+
+class _SharingViolationError(PermissionError):
+    """PermissionError carrying winerror 32 (ERROR_SHARING_VIOLATION)."""
+
+    winerror = 32
+
+
+class _WriteProtectError(PermissionError):
+    """PermissionError carrying winerror 19 (ERROR_WRITE_PROTECT)."""
+
+    winerror = 19
+
+
 class TestWindowsFileLockHandling:
     """Tests for Windows file locking workaround (WinError 5 Access Denied).
 
@@ -2538,8 +2562,8 @@ class TestWindowsFileLockHandling:
         old_file = local_bin / 'claude.exe.old'
         old_file.write_text('old content')
 
-        with patch('sys.platform', 'win32'), patch('pathlib.Path.home', return_value=tmp_path):
-            _real_cleanup_old_claude_files()
+        with patch('sys.platform', 'win32'):
+            _real_cleanup_old_claude_files(local_bin)
 
         assert not old_file.exists()
 
@@ -2552,8 +2576,8 @@ class TestWindowsFileLockHandling:
         old_1.write_text('old 1')
         old_2.write_text('old 2')
 
-        with patch('sys.platform', 'win32'), patch('pathlib.Path.home', return_value=tmp_path):
-            _real_cleanup_old_claude_files()
+        with patch('sys.platform', 'win32'):
+            _real_cleanup_old_claude_files(local_bin)
 
         assert not old_1.exists()
         assert not old_2.exists()
@@ -2575,11 +2599,10 @@ class TestWindowsFileLockHandling:
 
         with (
             patch('sys.platform', 'win32'),
-            patch('pathlib.Path.home', return_value=tmp_path),
             patch.object(Path, 'unlink', mock_unlink),
         ):
             # Should not raise
-            _real_cleanup_old_claude_files()
+            _real_cleanup_old_claude_files(local_bin)
 
         # File should still exist
         assert old_file.exists()
@@ -2591,26 +2614,33 @@ class TestWindowsFileLockHandling:
         old_file = local_bin / 'claude.exe.old'
         old_file.write_text('content')
 
-        with patch('sys.platform', 'linux'), patch('pathlib.Path.home', return_value=tmp_path):
-            _real_cleanup_old_claude_files()
+        with patch('sys.platform', 'linux'):
+            _real_cleanup_old_claude_files(local_bin)
 
         # File should still exist (no cleanup on non-Windows)
         assert old_file.exists()
 
     def test_cleanup_old_claude_files_directory_not_exists(self, tmp_path: Path) -> None:
         """Test cleanup handles missing .local/bin directory gracefully."""
-        # No .local/bin directory created
-
-        with patch('sys.platform', 'win32'), patch('pathlib.Path.home', return_value=tmp_path):
+        with patch('sys.platform', 'win32'):
             # Should not raise
-            _real_cleanup_old_claude_files()
+            _real_cleanup_old_claude_files(tmp_path / '.local' / 'bin')
 
     @patch('sys.platform', 'win32')
     @patch('install_claude._handle_windows_file_lock')
-    def test_download_gcs_calls_file_lock_handler_on_permission_error(
-        self, mock_handler: MagicMock, tmp_path: Path,
+    @pytest.mark.parametrize(
+        ('refusal', 'message'),
+        [
+            (_AccessDeniedError, 'Access is denied'),
+            (_AccessDeniedError, 'Отказано в доступе'),
+            (_SharingViolationError, 'Процесс не может получить доступ к файлу, так как этот файл занят другим процессом'),
+        ],
+        ids=['access-denied-english', 'access-denied-russian', 'sharing-violation-russian'],
+    )
+    def test_download_gcs_calls_file_lock_handler_on_running_binary(
+        self, mock_handler: MagicMock, refusal: type[PermissionError], message: str, tmp_path: Path,
     ) -> None:
-        """Test that _download_claude_direct_from_gcs calls the handler on Windows PermissionError."""
+        """The Windows error code of the refused replace decides, in any display language."""
         target = tmp_path / 'claude.exe'
         mock_handler.return_value = True
 
@@ -2618,13 +2648,12 @@ class TestWindowsFileLockHandling:
         def mock_urlretrieve(_url: str, filename: str) -> None:
             Path(filename).write_bytes(b'x' * 2000)  # Above min_size
 
-        # Mock replace to raise PermissionError with "Access is denied"
         original_replace = Path.replace
 
-        def mock_replace(self: Path, target: Path) -> Path:
+        def mock_replace(self: Path, destination: Path) -> Path:
             if str(self).endswith('.tmp'):
-                raise PermissionError('[WinError 5] Access is denied')
-            return original_replace(self, target)
+                raise refusal(errno.EACCES, message, str(self))
+            return original_replace(self, destination)
 
         with (
             patch('install_claude.urlretrieve', mock_urlretrieve),
@@ -2641,6 +2670,43 @@ class TestWindowsFileLockHandling:
         assert call_args[1] == target  # target_path
         assert call_args[2] == '2.0.76'  # version
         assert call_args[3] > 1000  # file_size
+
+    @patch('install_claude._handle_windows_file_lock')
+    @pytest.mark.parametrize(
+        ('platform', 'refusal', 'message'),
+        [
+            ('win32', _WriteProtectError, 'Access is denied'),
+            ('linux', _AccessDeniedError, 'Access is denied'),
+            ('darwin', _SharingViolationError, 'Access is denied'),
+        ],
+        ids=['other-windows-error', 'linux', 'macos'],
+    )
+    def test_download_gcs_reraises_other_permission_errors(
+        self, mock_handler: MagicMock, platform: str, refusal: type[PermissionError], message: str, tmp_path: Path,
+    ) -> None:
+        """A refusal other than a running binary on Windows reaches the caller, whatever its message says."""
+        target = tmp_path / 'claude.exe'
+
+        def mock_urlretrieve(_url: str, filename: str) -> None:
+            Path(filename).write_bytes(b'x' * 2000)
+
+        original_replace = Path.replace
+
+        def mock_replace(self: Path, destination: Path) -> Path:
+            if str(self).endswith('.tmp'):
+                raise refusal(errno.EACCES, message, str(self))
+            return original_replace(self, destination)
+
+        with (
+            patch('sys.platform', platform),
+            patch('install_claude.urlretrieve', mock_urlretrieve),
+            patch('install_claude._verify_gcs_download_integrity', return_value=True),
+            patch.object(Path, 'replace', mock_replace),
+            pytest.raises(refusal),
+        ):
+            install_claude._download_claude_direct_from_gcs('2.0.76', target)
+
+        mock_handler.assert_not_called()
 
     @patch('sys.platform', 'linux')
     def test_download_gcs_reraises_permission_error_on_non_windows(self, tmp_path: Path) -> None:
@@ -2680,8 +2746,8 @@ class TestWindowsFileLockHandling:
 
             install_claude.install_claude_native_windows(version='latest')
 
-            # Verify cleanup was called
-            mock_cleanup.assert_called_once()
+            # Verify cleanup was called on the native install directory
+            mock_cleanup.assert_called_once_with(install_claude.get_real_user_home() / '.local' / 'bin')
             # Verify installer was called after cleanup
             mock_installer.assert_called_once_with(version='latest')
 
@@ -5540,7 +5606,7 @@ class TestRecoverFromVersionsDirectory:
         # First copy2 call raises PermissionError (to target); second succeeds (to temp)
         copy_calls = []
 
-        def mock_copy2(src, dst):  # noqa: ARG001
+        def mock_copy2(_src, dst):
             copy_calls.append(dst)
             if len(copy_calls) == 1:
                 raise PermissionError('Access is denied')

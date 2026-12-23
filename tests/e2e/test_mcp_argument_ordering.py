@@ -79,6 +79,7 @@ class TestMCPArgumentOrdering:
             configure_all_mcp_servers(
                 servers=golden_config.get('mcp-servers', []),
                 profile_mcp_config_path=profile_mcp_path,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         # Find the 'mcp add' call for e2e-http-server (HTTP with header, user scope)
@@ -131,6 +132,7 @@ class TestMCPArgumentOrdering:
             configure_all_mcp_servers(
                 servers=golden_config.get('mcp-servers', []),
                 profile_mcp_config_path=profile_mcp_path,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         # Find the 'mcp add' call for e2e-http-server (HTTP with header, user scope)
@@ -182,6 +184,7 @@ class TestMCPArgumentOrdering:
             configure_all_mcp_servers(
                 servers=golden_config.get('mcp-servers', []),
                 profile_mcp_config_path=profile_mcp_path,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         # e2e-sse-server is SSE transport with no header (project scope)
@@ -233,6 +236,7 @@ class TestMCPArgumentOrdering:
             _, profile_servers, stats = configure_all_mcp_servers(
                 servers=golden_config.get('mcp-servers', []),
                 profile_mcp_config_path=profile_mcp_path,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         # Verify the combined-scope server was dispatched via claude mcp add
@@ -305,6 +309,7 @@ class TestMCPHeaderEnvVarPlaceholder:
             configure_all_mcp_servers(
                 servers=[server],
                 profile_mcp_config_path=profile_mcp_path,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         bash_cmd = _find_mcp_add_call(mock_bash.call_args_list, 'e2e-envheader-server')
@@ -382,7 +387,7 @@ class TestMCPHeaderEnvVarPlaceholder:
         }
 
         # No platform.system / run_bash_command mocking: exercise the real OS shell.
-        result = setup_environment.configure_mcp_server(server)
+        result = setup_environment.configure_mcp_server(server, claude=setup_environment.setup_claude_executable(None))
         assert result is True, (
             'configure_mcp_server should succeed with the fake claude recorder'
         )
@@ -442,6 +447,7 @@ class TestMCPProfileHeaderConfig:
             _, profile_servers, _ = configure_all_mcp_servers(
                 servers=golden_config.get('mcp-servers', []),
                 profile_mcp_config_path=profile_mcp_path,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         # Verify e2e-http-profile-server is in profile servers
@@ -498,6 +504,7 @@ class TestMCPProfileHeaderConfig:
             configure_all_mcp_servers(
                 servers=golden_config.get('mcp-servers', []),
                 profile_mcp_config_path=profile_mcp_path,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         # Verify the MCP JSON file was created
@@ -549,6 +556,7 @@ class TestMCPStdioEnvDelivery:
             configure_all_mcp_servers(
                 servers=golden_config.get('mcp-servers', []),
                 profile_mcp_config_path=profile_mcp_path,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         # On Linux the stdio add executes as argv via run_command; find the
@@ -600,6 +608,7 @@ class TestMCPStdioEnvDelivery:
             configure_all_mcp_servers(
                 servers=golden_config.get('mcp-servers', []),
                 profile_mcp_config_path=profile_mcp_path,
+                claude=setup_environment.setup_claude_executable(None),
             )
 
         import json

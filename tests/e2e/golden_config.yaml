@@ -33,6 +33,10 @@ base-url: "file://./tests/e2e/fixtures/mock_repo"
 # Claude Code version
 claude-code-version: "latest"
 
+# Which Claude Code the profile runs: the machine binary, or a release of its
+# own (profile)
+claude-code-binary: machine
+
 # Node.js installation flag
 install-nodejs: false
 

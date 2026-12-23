@@ -736,6 +736,7 @@ def _step(
         claude_dir=claude_dir,
         manifest_path=claude_dir / 'manifest.json',
         run_at='t',
+        claude=setup_environment.setup_claude_executable(None),
     )
     assert removal is not None
     return {outcome.entry.item.label(): (outcome.result, outcome.detail) for outcome in removal.outcomes}
@@ -784,6 +785,7 @@ class TestStep23:
             report, remove=False, download_failed=False, written=PlannedRecords(),
             live=_base_live(claude_dir, before_consent=False), profile_dir=claude_dir, claude_dir=claude_dir,
             manifest_path=claude_dir / 'manifest.json', run_at='t',
+            claude=setup_environment.setup_claude_executable(None),
         ) is None
         assert (claude_dir / 'hooks' / 'a.py').is_file()
 

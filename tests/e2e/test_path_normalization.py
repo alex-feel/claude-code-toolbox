@@ -208,6 +208,7 @@ class TestPathSeparatorConsistency:
         _, profile_servers, _ = configure_all_mcp_servers(
             servers=golden_config.get('mcp-servers', []),
             profile_mcp_config_path=mcp_path,
+            claude=None,
         )
 
         # Create the MCP config file

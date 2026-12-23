@@ -381,7 +381,8 @@ class TestNoAdminRunsEveryStepUnelevated:
             commands.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, '', '')
 
-        installer = [sys.executable, str(Path(setup_environment.__file__).resolve().parent / 'install_claude.py')]
+        # The installer command Step 1 runs (the confined installer child in E2E tests)
+        installer = setup_environment.installer_command()
         winget: list[str] = WINGET_DEPENDENCY.split()
         npm: list[str] = NPM_DEPENDENCY.split()
 

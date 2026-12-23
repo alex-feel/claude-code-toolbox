@@ -75,6 +75,7 @@ def _step(
         claude_dir=claude_dir,
         manifest_path=profile_dir / 'manifest.json',
         run_at='t',
+        claude=setup_environment.setup_claude_executable(None),
     )
 
 
@@ -526,7 +527,7 @@ class TestMachineWideRows:
         rows = setup_environment.collect_machine_wide_writes(
             profile_dir=tmp_path / 'p', command_names=['p'], skip_install=True, install_version=None,
             keep_installed=False, pinned_version=None, ide_clis=[], os_level_env={}, mcp_servers=[],
-            files_to_download=[], has_dependency_commands=False,
+            files_to_download=[], has_dependency_commands=False, machine_binary_users='p',
             leftover_destinations=[str(tmp_path / 'out' / 'tool.txt')],
         )
         assert f'remove leftover file: {tmp_path / "out" / "tool.txt"}' in rows

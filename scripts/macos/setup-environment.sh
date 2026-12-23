@@ -13,8 +13,9 @@
 #   export CLAUDE_CODE_TOOLBOX_LINK_FROM=<source profile>
 # To re-run an installed profile from its manifest, no configuration needed (same as --profile):
 #   export CLAUDE_CODE_TOOLBOX_PROFILE=<name>
-# To make a profile that links content from another profile install Claude Code, the IDE extension and Node.js
-# and run every dependency command itself, instead of leaving that work to its source's run (same as --run-all-commands):
+# To make a profile that links content from another profile do its source's machine-wide work itself (same as
+# --run-all-commands): install Node.js, run every dependency command, and install Claude Code and the IDE extension,
+# except when the source runs a Claude Code release of its own (claude-code-binary: profile), whose file it keeps running:
 #   export CLAUDE_CODE_TOOLBOX_RUN_ALL_COMMANDS=1
 # To remove what earlier runs installed and the configuration no longer installs (same as --remove-leftovers):
 #   export CLAUDE_CODE_TOOLBOX_REMOVE_LEFTOVERS=1

@@ -180,7 +180,10 @@ class TestSourceWorkRows:
     """source_work_rows() names every item the dependent leaves to its source."""
 
     def test_rows_follow_the_step_order(self) -> None:
-        work = SourceWork('team-1', ('npm install -g x', 'uv tool install ruff'), pinned_version='1.2.3', install_nodejs=True)
+        work = SourceWork(
+            'team-1', ('npm install -g x', 'uv tool install ruff'),
+            machine_binary=True, pinned_version='1.2.3', install_nodejs=True,
+        )
         assert setup_environment.source_work_rows(work) == [
             'Claude Code install or upgrade',
             f'IDE extension {setup_environment.IDE_EXTENSION_ID} v1.2.3',
@@ -190,7 +193,7 @@ class TestSourceWorkRows:
         ]
 
     def test_unpinned_run_without_nodejs_lists_the_binary_and_the_commands(self) -> None:
-        work = SourceWork('base', ('npm install -g x',), pinned_version=None, install_nodejs=False)
+        work = SourceWork('base', ('npm install -g x',), machine_binary=True, pinned_version=None, install_nodejs=False)
         assert setup_environment.source_work_rows(work) == ['Claude Code install or upgrade', 'npm install -g x']
 
 
@@ -212,7 +215,9 @@ class TestSummaryRendering:
             config_name='Team', config_source='team.yaml', config_source_type='local', config_version=None,
             command_names=['team-2'], install_nodejs=True,
             dependency_commands={'common': ['mkdir -p ~/.claude/team-2/dep']},
-            source_work=SourceWork('team-1', ('npm install -g x',), pinned_version='1.2.3', install_nodejs=True),
+            source_work=SourceWork(
+                'team-1', ('npm install -g x',), machine_binary=True, pinned_version='1.2.3', install_nodejs=True,
+            ),
         )
 
         text = self._render(plan)
@@ -234,7 +239,7 @@ class TestSummaryRendering:
         plan = setup_environment.InstallationPlan(
             config_name='Team', config_source='team.yaml', config_source_type='local', config_version=None,
             command_names=['team-2'], skip_install=True,
-            source_work=SourceWork('team-1', (), pinned_version=None, install_nodejs=False),
+            source_work=SourceWork('team-1', (), machine_binary=True, pinned_version=None, install_nodejs=False),
         )
 
         text = self._render(plan)

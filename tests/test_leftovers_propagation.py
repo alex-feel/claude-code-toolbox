@@ -186,7 +186,7 @@ class TestSourceRefresh:
         self, remove_leftovers: bool, suffix: str, tmp_path: Path,
     ) -> None:
         refresh = self._refresh(tmp_path, remove_leftovers=remove_leftovers)
-        assert refresh.retry_command('team-1') == f'--profile team-1{suffix}'
+        assert refresh.source_retry_command() == f'--profile team-1 --skip-install{suffix}'
         assert refresh.retry_command('team-3') == f'--profile team-3{suffix}'
 
 

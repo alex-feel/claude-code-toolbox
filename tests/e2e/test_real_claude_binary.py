@@ -129,6 +129,7 @@ def _configure(servers: list[dict[str, Any]], config_dir: Path) -> dict[str, int
         servers,
         profile_mcp_config_path=None,
         artifact_base_dir=config_dir,
+        claude=setup_environment.setup_claude_executable(None),
     )
     return stats
 

@@ -98,6 +98,7 @@ class TestE2EFullSetup:
         _, profile_servers, _ = configure_all_mcp_servers(
             servers=golden_config.get('mcp-servers', []),
             profile_mcp_config_path=profile_mcp_path,
+            claude=None,
         )
         create_mcp_config_file(
             servers=profile_servers,

@@ -19,8 +19,10 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from typing import NoReturn
 from typing import cast
 from urllib.request import urlopen
 from urllib.request import urlretrieve
@@ -67,6 +69,15 @@ GIT_GITHUB_API = 'https://api.github.com/repos/git-for-windows/git/releases/late
 CLAUDE_NPM_PACKAGE = '@anthropic-ai/claude-code'
 CLAUDE_INSTALLER_URL = 'https://claude.ai/install.ps1'
 CLAUDE_GITHUB_RELEASES_API = 'https://api.github.com/repos/anthropics/claude-code/releases/latest'
+# The release bucket: {version}/manifest.json and {version}/{platform}/{binary}
+# for every release, and the latest and stable pointers
+CLAUDE_RELEASES_BASE_URL = (
+    'https://storage.googleapis.com/claude-code-dist-'
+    '86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases'
+)
+# How the release bucket names a release (2.1.332); target mode
+# (CLAUDE_CODE_TOOLBOX_INSTALL_DIR) installs only a version of this shape
+EXACT_RELEASE_VERSION_PATTERN = re.compile(r'\d+\.\d+\.\d+')
 CLAUDE_NPM_SLOWBUFFER_FIXED_VERSION: str | None = None  # Update when Anthropic fixes #9628
 # Claude Code prints this and exits 0 when DISABLE_UPDATES blocks `claude install`
 # or `claude update`. The official installer scripts run `claude install` and
@@ -253,7 +264,7 @@ def is_admin() -> bool:
             return False
 
 
-def _prefer_windows_executable(cmd: str, resolved: str | None) -> str | None:
+def _prefer_windows_executable(cmd: str, resolved: str | None, search_path: str | None = None) -> str | None:
     """Prefer a launchable Windows wrapper over an extensionless shim.
 
     ``shutil.which()`` can resolve a command to the extensionless Unix shell
@@ -270,6 +281,8 @@ def _prefer_windows_executable(cmd: str, resolved: str | None) -> str | None:
     Args:
         cmd: The command name originally passed to ``shutil.which()``.
         resolved: The path ``shutil.which(cmd)`` returned (possibly ``None``).
+        search_path: The PATH ``resolved`` was searched on, or None for the
+            process PATH; the wrapper is searched on the same one.
 
     Returns:
         A launchable executable path when one is found, otherwise ``resolved``.
@@ -281,10 +294,70 @@ def _prefer_windows_executable(cmd: str, resolved: str | None) -> str | None:
     # extension explicitly: appending a PATHEXT extension makes shutil.which()
     # return the direct wrapper match on every Python version.
     for suffix in executable_suffixes:
-        wrapper = shutil.which(cmd + suffix)
+        wrapper = shutil.which(cmd + suffix) if search_path is None else shutil.which(cmd + suffix, path=search_path)
         if wrapper:
             return wrapper
     return resolved
+
+
+def _is_profile_release_file(candidate: str) -> bool:
+    """Tell whether a claude file is the Claude Code release of a toolbox profile.
+
+    A profile that runs its own release keeps it at <profile>/bin/claude[.exe],
+    and the manifest in the profile directory records that file in its
+    claude_code_binary field. The launcher of such a profile puts the file's
+    directory first on PATH, so every claude a session of the profile looks up
+    by name is that release; a lookup of the machine's binary must never take
+    it.
+
+    Args:
+        candidate: A file a PATH directory holds under a claude name.
+
+    Returns:
+        True when the manifest in the directory above the file's directory
+        records this very file as its profile's release; False otherwise,
+        also when that manifest is missing or cannot be read.
+    """
+    if not os.path.isfile(candidate):
+        return False
+    manifest_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(candidate))), 'manifest.json')
+    try:
+        with open(manifest_path, encoding='utf-8') as manifest_file:
+            manifest = json.load(manifest_file)
+    except (OSError, ValueError):
+        return False
+    record = manifest.get('claude_code_binary') if isinstance(manifest, dict) else None
+    recorded = record.get('path') if isinstance(record, dict) else None
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    try:
+        return os.path.samefile(recorded, candidate)
+    except OSError:
+        return False
+
+
+def _machine_claude_search_path() -> str | None:
+    """Return the PATH a lookup of the machine's claude searches.
+
+    Every PATH directory whose claude is a profile's own release
+    (_is_profile_release_file()) is left out, so a setup or installer run
+    started from a session of such a profile finds the machine's binary, or
+    none, and never the profile's release.
+
+    Returns:
+        PATH without those directories, or None when PATH holds none of them
+        and is searched as it is.
+    """
+    path = os.environ.get('PATH')
+    if not path:
+        return None
+    names = ('claude.exe', 'claude') if sys.platform == 'win32' else ('claude',)
+    directories = path.split(os.pathsep)
+    kept = [
+        directory for directory in directories
+        if not (directory and any(_is_profile_release_file(os.path.join(directory, name)) for name in names))
+    ]
+    return os.pathsep.join(kept) if len(kept) < len(directories) else None
 
 
 def find_command(cmd: str, fallback_paths: list[str] | None = None) -> str | None:
@@ -292,7 +365,8 @@ def find_command(cmd: str, fallback_paths: list[str] | None = None) -> str | Non
 
     For the 'claude' command, checks the native installer target path first
     to ensure the native binary is preferred over npm even when PATH ordering
-    would resolve to the npm binary first.
+    would resolve to the npm binary first, and never returns a profile's own
+    release (_machine_claude_search_path()).
 
     Args:
         cmd: Command name to find (e.g., 'claude', 'node')
@@ -315,15 +389,18 @@ def find_command(cmd: str, fallback_paths: list[str] | None = None) -> str | Non
         except (OSError, ValueError, TypeError):
             pass  # Path inaccessible or invalid
 
-    # Primary: Use standard PATH search with retry for PATH synchronization
+    # Primary: Use standard PATH search with retry for PATH synchronization.
+    # A lookup of claude leaves out every directory holding a profile's own
+    # release, which a session of that profile puts first on PATH
+    search_path = _machine_claude_search_path() if cmd == 'claude' else None
     for attempt in range(2):
-        cmd_path = shutil.which(cmd)
+        cmd_path = shutil.which(cmd) if search_path is None else shutil.which(cmd, path=search_path)
         if sys.platform == 'win32':
             # shutil.which() can resolve a command to the extensionless Unix
             # shim shipped beside its Windows wrapper (e.g. 'npm' next to
             # 'npm.cmd'); subprocess.run(shell=False) cannot launch that shim
             # and raises WinError 193. Prefer the executable wrapper instead.
-            cmd_path = _prefer_windows_executable(cmd, cmd_path)
+            cmd_path = _prefer_windows_executable(cmd, cmd_path, search_path)
         if cmd_path:
             # Normalize extension case on Windows for Git Bash compatibility
             # shutil.which() uses Windows PATHEXT which has uppercase extensions (.EXE)
@@ -564,6 +641,7 @@ def _run_with_sudo_fallback(
     capture_output: bool = True,
     timeout: int = 30,
     tty_timeout: int = 60,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run a command with sudo, using a three-tier fallback strategy.
 
@@ -580,6 +658,8 @@ def _run_with_sudo_fallback(
         timeout: Timeout in seconds for Tier 1 and Tier 2 attempts.
         tty_timeout: Timeout for Tier 3 (/dev/tty) attempt. Longer because
                      the user may need time to type their password.
+        env: The environment sudo starts with, or None for this process's;
+             what sudo hands the command is decided by its own policy.
 
     Returns:
         CompletedProcess if sudo was attempted (check returncode for success),
@@ -597,6 +677,7 @@ def _run_with_sudo_fallback(
                     encoding='utf-8',
                     errors='replace',
                     timeout=timeout,
+                    env=env,
                 )
             except subprocess.TimeoutExpired:
                 warning(f'Sudo command timed out after {timeout} seconds')
@@ -620,6 +701,7 @@ def _run_with_sudo_fallback(
                         encoding='utf-8',
                         errors='replace',
                         timeout=timeout,
+                        env=env,
                     )
                 except subprocess.TimeoutExpired:
                     warning(f'Sudo command timed out after {timeout} seconds')
@@ -641,6 +723,7 @@ def _run_with_sudo_fallback(
                         encoding='utf-8',
                         errors='replace',
                         timeout=tty_timeout,
+                        env=env,
                     )
             except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
                 pass
@@ -2062,6 +2145,23 @@ def _is_exec_format_error(exc: OSError) -> bool:
     return getattr(exc, 'winerror', None) in (193, 216) or getattr(exc, 'errno', None) == errno.ENOEXEC
 
 
+def _is_windows_file_in_use_error(exc: OSError) -> bool:
+    """Check whether an OSError means Windows refused to replace a running executable.
+
+    Windows refuses to replace an executable a process runs from with
+    winerror 5 (ERROR_ACCESS_DENIED), or 32 (ERROR_SHARING_VIOLATION) while
+    another process holds the file open. The error code decides, never the
+    message, which Windows words in its display language.
+
+    Args:
+        exc: The OSError raised by the replace.
+
+    Returns:
+        True on Windows when the error carries winerror 5 or 32.
+    """
+    return sys.platform == 'win32' and getattr(exc, 'winerror', None) in (5, 32)
+
+
 def _probe_claude_version(claude_path: str) -> tuple[str | None, bool]:
     """Run 'claude --version' and classify why the probe failed, if it did.
 
@@ -2448,6 +2548,32 @@ def _get_unique_old_path(target_path: Path) -> Path:
     return Path(f'{base}.{counter}')
 
 
+def _rename_running_file_aside(target_path: Path) -> Path:
+    """Move a running executable out of its name so a new file can take the name.
+
+    Windows refuses to replace or delete an executable a process runs from but
+    lets it be renamed, and the process keeps running from the renamed file.
+    The file moves to ``<name>.old`` beside it, deleting an earlier .old file
+    first when nothing runs from that one any more; when one still runs, the
+    file moves to the first of ``<name>.old.1``, ``<name>.old.2`` and so on
+    that nothing holds. A failed rename leaves the file under its name and
+    its OSError reaches the caller.
+
+    Args:
+        target_path: The executable to move aside (e.g., claude.exe).
+
+    Returns:
+        The path the file now has.
+    """
+    old_path = target_path.with_suffix('.exe.old')
+    if not _cleanup_old_file_before_rename(old_path):
+        # The .old file is in use as well: use a numbered name
+        old_path = _get_unique_old_path(target_path)
+        info(f'Using unique backup path: {old_path.name}')
+    target_path.rename(old_path)
+    return old_path
+
+
 def _handle_windows_file_lock(
     temp_path: Path, target_path: Path, version: str, file_size: int,
 ) -> bool:
@@ -2476,21 +2602,8 @@ def _handle_windows_file_lock(
     """
     warning('Claude Code appears to be running, attempting rename strategy...')
 
-    old_path = target_path.with_suffix('.exe.old')
-
-    # Handle existing .old file BEFORE attempting rename
-    # This addresses the "multiple runs" scenario from user feedback
-    old_file_handled = _cleanup_old_file_before_rename(old_path)
-
-    if not old_file_handled:
-        # .old file is ALSO locked (both versions running?)
-        # Use unique suffix: claude.exe.old.1, claude.exe.old.2, etc.
-        old_path = _get_unique_old_path(target_path)
-        info(f'Using unique backup path: {old_path.name}')
-
     try:
-        # Rename running executable (ALLOWED on Windows)
-        target_path.rename(old_path)
+        old_path = _rename_running_file_aside(target_path)
 
         # Rename new file to target name
         temp_path.rename(target_path)
@@ -2512,25 +2625,26 @@ def _handle_windows_file_lock(
         return False
 
 
-def _cleanup_old_claude_files() -> None:
-    """Remove any leftover .old files from previous installations.
+def _cleanup_old_claude_files(directory: Path) -> None:
+    """Remove the binaries earlier installations renamed aside in ``directory``.
 
-    Should be called at the start of install_claude_native_windows() to
-    clean up orphaned backup files from previous installation attempts.
-    Cleans up: claude.exe.old, claude.exe.old.1, claude.exe.old.2, etc.
+    Replacing a running claude.exe renames it to claude.exe.old (or
+    claude.exe.old.1, claude.exe.old.2, ...); once nothing runs from such a
+    file any more, the next installation into the same directory deletes it.
+
+    Args:
+        directory: The directory holding claude.exe.
 
     Note:
         Windows only. No-op on other platforms.
         Silently ignores locked files (will try again next time).
     """
     if sys.platform == 'win32':
-        local_bin = get_real_user_home() / '.local' / 'bin'
-
-        if not local_bin.exists():
+        if not directory.exists():
             return
 
         # Clean up standard .old file
-        old_file = local_bin / 'claude.exe.old'
+        old_file = directory / 'claude.exe.old'
         if old_file.exists():
             try:
                 old_file.unlink()
@@ -2543,7 +2657,7 @@ def _cleanup_old_claude_files() -> None:
                 pass
 
         # Clean up numbered .old files (claude.exe.old.1, claude.exe.old.2, etc.)
-        for old_numbered in local_bin.glob('claude.exe.old.*'):
+        for old_numbered in directory.glob('claude.exe.old.*'):
             try:
                 old_numbered.unlink()
                 info(f'Cleaned up {old_numbered.name}')
@@ -2794,18 +2908,16 @@ def _download_claude_direct_from_gcs(version: str, target_path: Path) -> bool:
         True if download succeeded and file is valid, False otherwise.
 
     Raises:
-        PermissionError: Re-raised on non-Windows platforms or when error is not
-            related to file locking (not "Access is denied").
+        PermissionError: Re-raised on non-Windows platforms, and on Windows
+            when its error code is neither 5 nor 32, the codes of a file a
+            process runs from or holds open (see _is_windows_file_in_use_error()).
 
     Note:
         All network errors are caught internally and result in False return.
         Automatically detects platform and architecture for correct binary.
         On Windows, handles locked files via rename strategy.
     """
-    gcs_base_url = (
-        'https://storage.googleapis.com/claude-code-dist-'
-        '86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases'
-    )
+    gcs_base_url = CLAUDE_RELEASES_BASE_URL
     platform_info = _get_gcs_platform_path()
     if platform_info is None:
         return False
@@ -2878,7 +2990,7 @@ def _download_claude_direct_from_gcs(version: str, target_path: Path) -> bool:
             return True
         except PermissionError as e:
             # Windows file locking: running executable cannot be replaced directly
-            if sys.platform == 'win32' and 'Access is denied' in str(e):
+            if _is_windows_file_in_use_error(e):
                 return _handle_windows_file_lock(temp_path, target_path, version, file_size)
             # Non-Windows or different PermissionError - re-raise for outer handler
             raise
@@ -2907,6 +3019,64 @@ def _download_claude_direct_from_gcs(version: str, target_path: Path) -> bool:
         with contextlib.suppress(Exception):
             if temp_path.exists():
                 temp_path.unlink()
+
+
+def install_claude_into_directory(version: str, directory: Path) -> bool:
+    """Install one Claude Code release into ``directory`` and nowhere else.
+
+    The binary takes the release's own file name in the directory
+    (claude.exe on Windows, claude elsewhere). A binary there that already
+    reports ``version`` is kept. Otherwise the release is downloaded from
+    the release bucket, verified against the release manifest and moved
+    into place under that name, replacing the previous binary as a new
+    file; on Windows a binary a session runs from is renamed aside first
+    and keeps running. The installed binary must then report ``version``.
+    Either way, the binaries earlier replacements renamed aside are deleted
+    once nothing runs from them. Nothing outside ``directory`` changes: no
+    ~/.local/bin binary, no installation method record, no npm, winget or
+    official installer.
+
+    Args:
+        version: An exact release version (e.g., "2.1.332").
+        directory: The directory that holds the release.
+
+    Returns:
+        True when the directory's binary reports ``version``.
+    """
+    platform_info = _get_gcs_platform_path()
+    if platform_info is None:
+        return False
+    target = directory / platform_info[1]
+    if target.is_file() and _probe_claude_version(str(target))[0] == version:
+        success(f'Claude Code {version} is already installed at {target}')
+        installed = True
+    else:
+        installed = _download_release_into(version, target)
+    _cleanup_old_claude_files(directory)
+    return installed
+
+
+def _download_release_into(version: str, target: Path) -> bool:
+    """Download a release to ``target``, make it executable, and check the version it reports.
+
+    Args:
+        version: An exact release version.
+        target: The binary's path.
+
+    Returns:
+        True when the downloaded binary reports ``version``.
+    """
+    if not _download_claude_direct_from_gcs(version, target):
+        return False
+    if sys.platform != 'win32':
+        target.chmod(0o755)
+    reported, is_corrupt = _probe_claude_version(str(target))
+    if reported != version:
+        found = 'cannot execute on this machine' if is_corrupt else f'reports {reported or "no version"}'
+        error(f'The installed binary {target} {found}, not Claude Code {version}')
+        return False
+    success(f'Claude Code {version} installed at {target}')
+    return True
 
 
 def _ensure_local_bin_in_path_unix() -> bool:
@@ -3035,7 +3205,7 @@ def install_claude_native_windows(version: str | None = None, *, exact_version_o
         return False
 
     # Clean up any leftover .old files from previous installations
-    _cleanup_old_claude_files()
+    _cleanup_old_claude_files(get_real_user_home() / '.local' / 'bin')
 
     native_target = get_real_user_home() / '.local' / 'bin' / 'claude.exe'
 
@@ -4519,15 +4689,126 @@ USAGE = '''usage: install_claude.py
 Installs Git Bash (Windows), checks Node.js compatibility, and installs
 Claude Code via the native installer with npm fallback.
 
+With CLAUDE_CODE_TOOLBOX_INSTALL_DIR set, the installer runs in target
+mode: it prepares the machine as the regular install does (Git Bash and
+the PowerShell execution policy on Windows, ~/.local/bin on PATH), needs
+no Node.js or npm, puts the exact release CLAUDE_CODE_TOOLBOX_VERSION
+names into that directory and never into ~/.local/bin, and refuses latest
+and CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=npm.
+
 The installer takes no command-line arguments; behavior is controlled by
 environment variables:
 
   CLAUDE_CODE_TOOLBOX_INSTALL_METHOD  auto (default) | native | npm
   CLAUDE_CODE_TOOLBOX_VERSION         install a specific Claude Code version
+  CLAUDE_CODE_TOOLBOX_INSTALL_DIR     install the exact release CLAUDE_CODE_TOOLBOX_VERSION
+                                      names into this directory (target mode)
   CLAUDE_CODE_TOOLBOX_ALLOW_ROOT     1 allows running as root on Linux/macOS
   CLAUDE_CODE_TOOLBOX_GIT_BASH_PATH   override the Git Bash executable path
   GITHUB_TOKEN                        raises GitHub API rate limits
 '''
+
+
+def _target_mode_refusal(version: str, install_method: str) -> str | None:
+    """Return why target mode cannot install this request, or None when it can.
+
+    Args:
+        version: The value of CLAUDE_CODE_TOOLBOX_VERSION ('' when unset).
+        install_method: The lowercased value of CLAUDE_CODE_TOOLBOX_INSTALL_METHOD.
+
+    Returns:
+        The message to fail with, naming the variable to change, or None.
+    """
+    if not EXACT_RELEASE_VERSION_PATTERN.fullmatch(version):
+        shown = f'"{version}"' if version else 'unset'
+        return (
+            'CLAUDE_CODE_TOOLBOX_INSTALL_DIR installs one exact release: set CLAUDE_CODE_TOOLBOX_VERSION '
+            f'to a release version such as 2.1.332 (it is {shown})'
+        )
+    if install_method == 'npm':
+        return (
+            'CLAUDE_CODE_TOOLBOX_INSTALL_DIR installs the native release binary; '
+            'unset CLAUDE_CODE_TOOLBOX_INSTALL_METHOD=npm or set it to native'
+        )
+    return None
+
+
+def _fail_installation(message: str) -> NoReturn:
+    """Print the failure and how to get help, then exit 1.
+
+    Args:
+        message: What failed.
+    """
+    print()
+    error(message)
+    print()
+    print(f'{Colors.RED}Installation failed. Please check the error above.{Colors.NC}')
+    print(f'{Colors.YELLOW}For help, visit: https://github.com/alex-feel/claude-code-toolbox{Colors.NC}')
+    print()
+    sys.exit(1)
+
+
+def _require_git_bash() -> None:
+    """Find or install Git Bash, and record it in CLAUDE_CODE_TOOLBOX_GIT_BASH_PATH when bash.exe is not on PATH.
+
+    The toolbox's own Git Bash lookups read that variable.
+
+    Raises:
+        Exception: Git Bash is still unavailable after the installation attempts.
+    """
+    bash_path = ensure_git_bash_windows()
+    if not bash_path:
+        raise Exception('Git Bash unavailable after installation attempts')
+
+    # Set CLAUDE_CODE_TOOLBOX_GIT_BASH_PATH if bash not in PATH
+    if not shutil.which('bash.exe'):
+        info('bash.exe is not on PATH, configuring CLAUDE_CODE_TOOLBOX_GIT_BASH_PATH...')
+        set_windows_env_var('CLAUDE_CODE_TOOLBOX_GIT_BASH_PATH', bash_path)
+
+
+def _run_target_mode(directory: Path) -> None:
+    """Prepare the machine, then install the requested release into ``directory`` only.
+
+    The machine preparation is the regular install's: Git Bash and the
+    PowerShell execution policy on Windows, and ~/.local/bin on PATH. The
+    release is the exact version CLAUDE_CODE_TOOLBOX_VERSION names; a
+    request that is no exact version, or that asks for npm, fails before
+    anything changes.
+
+    Args:
+        directory: The value of CLAUDE_CODE_TOOLBOX_INSTALL_DIR.
+    """
+    version = os.environ.get('CLAUDE_CODE_TOOLBOX_VERSION', '')
+    install_method = os.environ.get('CLAUDE_CODE_TOOLBOX_INSTALL_METHOD', 'auto').lower()
+    refusal = _target_mode_refusal(version, install_method)
+    if refusal:
+        _fail_installation(refusal)
+
+    windows = platform.system() == 'Windows'
+    total = 3 if windows else 2
+    try:
+        if windows:
+            info(f'Step 1/{total}: Checking Git Bash...')
+            _require_git_bash()
+        info(f'Step {total - 1}/{total}: Configuring environment...')
+        if windows:
+            configure_powershell_policy()
+            ensure_local_bin_in_path_windows()
+        else:
+            _ensure_local_bin_in_path_unix()
+        info(f'Step {total}/{total}: Installing Claude Code {version} into {directory}...')
+        installed = install_claude_into_directory(version, directory)
+    except Exception as e:
+        _fail_installation(str(e))
+    if not installed:
+        _fail_installation(f'Claude Code {version} could not be installed into {directory}')
+
+    print()
+    print(f'{Colors.GREEN}============================================{Colors.NC}')
+    print(f'{Colors.GREEN}  Installation Complete!{Colors.NC}')
+    print(f'{Colors.GREEN}============================================{Colors.NC}')
+    print()
+    info(f'Claude Code {version} is installed in {directory}')
 
 
 def main() -> None:
@@ -4558,20 +4839,18 @@ def main() -> None:
             info('To force root execution: CLAUDE_CODE_TOOLBOX_ALLOW_ROOT=1 bash <script>')
             sys.exit(1)
 
+    install_dir = os.environ.get('CLAUDE_CODE_TOOLBOX_INSTALL_DIR', '')
+    if install_dir:
+        _run_target_mode(Path(install_dir).expanduser().absolute())
+        return
+
     system = platform.system()
 
     try:
         # Step 1: Check Git Bash (Windows only)
         if system == 'Windows':
             info('Step 1/4: Checking Git Bash...')
-            bash_path = ensure_git_bash_windows()
-            if not bash_path:
-                raise Exception('Git Bash unavailable after installation attempts')
-
-            # Set CLAUDE_CODE_TOOLBOX_GIT_BASH_PATH if bash not in PATH
-            if not shutil.which('bash.exe'):
-                info('bash.exe is not on PATH, configuring CLAUDE_CODE_TOOLBOX_GIT_BASH_PATH...')
-                set_windows_env_var('CLAUDE_CODE_TOOLBOX_GIT_BASH_PATH', bash_path)
+            _require_git_bash()
 
         # Step 2: Check/Install Node.js (only if npm method will be used)
         step_num = '2/4' if system == 'Windows' else '1/3'
@@ -4622,13 +4901,7 @@ def main() -> None:
             info('  Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser')
 
     except Exception as e:
-        print()
-        error(str(e))
-        print()
-        print(f'{Colors.RED}Installation failed. Please check the error above.{Colors.NC}')
-        print(f'{Colors.YELLOW}For help, visit: https://github.com/alex-feel/claude-code-toolbox{Colors.NC}')
-        print()
-        sys.exit(1)
+        _fail_installation(str(e))
 
 
 if __name__ == '__main__':
