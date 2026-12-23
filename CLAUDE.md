@@ -250,14 +250,17 @@ When changing core functionality, update the corresponding doc before committing
 **CRITICAL: ALWAYS run the full test suite after making ANY changes. All tests must pass (100% pass rate). Never skip the test suite.**
 
 ```bash
-uv run pytest                                  # Run all tests
+uv run pytest -n 4 --dist loadfile --max-worker-restart 0 --timeout 300  # Full run: all tests on four workers
+uv run pytest --timeout 300                    # Full run in one process, where four workers are too many
 uv run pytest --cov=scripts                    # With coverage report
 uv run pytest tests/test_setup_environment.py  # Specific test file
 uv run pytest -k "test_colors"                 # Pattern matching
 uv run pytest -v                               # Verbose output
 ```
 
-**Mandatory workflow:** Make changes → `uv run pytest` (all must pass) → `uv run pre-commit run --all-files` → only then commit.
+**Mandatory workflow:** Make changes → the full run (all must pass) → `uv run pre-commit run --all-files` → only then commit.
+
+**Full run:** `uv run pytest -n 4 --dist loadfile --max-worker-restart 0 --timeout 300` runs every test on four pytest-xdist workers with the worker options of the E2E job (see Parallel E2E workers under Continuous Integration), so every test file, unit tests included, MUST share nothing with another file's tests beyond what the suite isolates per test. The 300-second limit per test replaces the `timeout` of `pyproject.toml`, because tests that start shells and real binaries take several times longer when the workers share busy CPUs. A machine without the resources for four workers shows it by a test that runs past a time limit: a failed test whose message names a time limit, or, where pytest's own limit ends a test on Windows, a lost worker, which ends the run with the tests after it not run. Such a run is no verdict on the change: `uv run pytest --timeout 300` runs every test in one process with the same limit, and that run decides. On a machine known to lack the resources for four workers the one-process form is the full run from the start. Any other failure of the four-worker run is a failing test to fix.
 
 ### E2E Testing
 

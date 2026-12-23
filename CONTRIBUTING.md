@@ -217,8 +217,11 @@ uv run pre-commit run --all-files
 **ALWAYS run the full test suite after making ANY changes to the codebase:**
 
 ```bash
-# Run all tests (REQUIRED before committing)
-uv run pytest
+# Run all tests on four workers (REQUIRED before committing)
+uv run pytest -n 4 --dist loadfile --max-worker-restart 0 --timeout 300
+
+# Run all tests in one process, where four workers are too many for the machine
+uv run pytest --timeout 300
 
 # Run with coverage report
 uv run pytest --cov=scripts
@@ -233,6 +236,8 @@ uv run pytest -k "test_colors"
 # Run tests with verbose output
 uv run pytest -v
 ```
+
+A four-worker run that loses a worker, or fails a test with a message that names a time limit, means the machine lacks the resources for four workers. Run the one-process form then; its result decides.
 
 **If any tests fail, they MUST be fixed before proceeding. The codebase must maintain 100% test pass rate at all times.**
 
@@ -258,7 +263,7 @@ Test your changes:
 
 1. **Run Python Tests** (MANDATORY)
    ```bash
-   uv run pytest
+   uv run pytest -n 4 --dist loadfile --max-worker-restart 0 --timeout 300
    ```
 
 2. **Run Pre-commit Hooks**
@@ -336,7 +341,7 @@ claude-code-toolbox/
 **Testing is MANDATORY after ANY code changes:**
 
 1. Make your code changes
-2. Run `uv run pytest` to check all tests pass
+2. Run the full test suite (see [Python Tests](#python-tests)) to check all tests pass
 3. Fix any failing tests immediately
 4. Run `uv run pre-commit run --all-files` for code quality validation
 5. Only commit when ALL tests pass and all pre-commit hooks pass
@@ -359,7 +364,7 @@ claude-code-toolbox/
 
 ## Pull Request Process
 
-1. Run tests: `uv run pytest` (MUST pass 100%)
+1. Run tests: the full test suite, see [Python Tests](#python-tests) (MUST pass 100%)
 2. Run pre-commit hooks: `uv run pre-commit run --all-files`
 3. Update documentation as needed
 4. Use conventional commits for automatic changelog generation
