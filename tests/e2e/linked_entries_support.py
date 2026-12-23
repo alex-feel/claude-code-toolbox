@@ -34,7 +34,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field
@@ -44,6 +43,7 @@ from typing import Any
 import pytest
 
 from scripts import setup_environment
+from tests.e2e import workspace_support
 from tests.e2e.fake_anthropic_api import FakeAnthropicServer
 from tests.e2e.shells import LOGIN_SHELL_INHERITED_PATH
 
@@ -137,9 +137,11 @@ def workspace_root(tmp_path: Path) -> tuple[Path, Callable[[], None]]:
     below the system temp directory, which on Windows lies below the user's
     home, so a developer's real ~/.claude would contribute to every run made
     there. The workspace therefore stays in tmp_path when nothing above it
-    holds such a file, and otherwise moves to a fresh directory under the
-    first clean, writable candidate: the system temp directory, then the
-    root of the drive tmp_path is on.
+    holds such a file, and otherwise is a fresh directory in the cct-e2e
+    parent directory under the first clean, writable candidate: the system
+    temp directory, then the root of the drive tmp_path is on. Creating the
+    first workspace there removes the workspaces interrupted runs left (see
+    workspace_support).
 
     Args:
         tmp_path: The test's temporary directory.
@@ -154,12 +156,10 @@ def workspace_root(tmp_path: Path) -> tuple[Path, Callable[[], None]]:
     for candidate in (Path(tempfile.gettempdir()), Path(tmp_path.anchor)):
         if config_home_above(candidate) is not None:
             continue
-        root = candidate / f'cct-e2e-{uuid.uuid4().hex[:12]}'
         try:
-            root.mkdir()
+            return workspace_support.create_workspace(candidate)
         except OSError:
             continue
-        return root, functools.partial(shutil.rmtree, root, ignore_errors=True)
     pytest.skip(f'no writable directory without a Claude Code config home above it ({polluted} holds one)')
 
 
