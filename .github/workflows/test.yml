@@ -231,7 +231,7 @@ jobs:
           CLAUDE_CODE_TOOLBOX_REQUIRE_REAL_BINARY: '1'
           CLAUDE_CODE_TOOLBOX_E2E_REAL_SCHEDULER: '1'
           CLAUDE_CODE_TOOLBOX_E2E_REAL_TRUST_STORE: '1'
-        run: uv run pytest tests/e2e/ -v --tb=long --junit-xml=e2e-results.xml
+        run: uv run pytest tests/e2e/ -n auto --dist loadfile --max-worker-restart 0 -v --tb=long --junit-xml=e2e-results.xml
 
       - name: Upload E2E test results
         if: always()
