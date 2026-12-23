@@ -317,21 +317,41 @@ def _assert_reported_run(tmp_path: Path, capsys: pytest.CaptureFixture[str], lay
     assert not errors, '\n'.join(errors)
 
 
-def _limit_probe(monkeypatch: pytest.MonkeyPatch, *arguments: str) -> None:
+def _limit_probe(monkeypatch: pytest.MonkeyPatch, *arguments: str) -> list[tuple[list[str], str | None]]:
     """Give the npm probe with these arguments one second and every other probe the limit setup uses.
 
     The probe a test stalls then runs past its limit, while a probe that is
     not stalled has the whole limit to start and answer in.
+
+    Returns:
+        A list that receives the arguments and the answer of each probe setup
+        runs, in order. It shows that a stalled probe ran, which the npm log
+        cannot: the stand-in writes its log line once its interpreter has
+        started, and the probe's limit can end before that.
     """
     probe = setup_environment._npm_probe
+    probes: list[tuple[list[str], str | None]] = []
 
     def limited(*args: str) -> str | None:
         with monkeypatch.context() as scoped:
             if args == arguments:
                 scoped.setattr(setup_environment, 'NPM_PROBE_TIMEOUT_SECONDS', 1)
-            return probe(*args)
+            answer = probe(*args)
+        probes.append((list(args), answer))
+        return answer
 
     monkeypatch.setattr(setup_environment, '_npm_probe', limited)
+    return probes
+
+
+def _assert_no_other_npm_command(layout: NpmLayout, probes: list[tuple[list[str], str | None]]) -> None:
+    """Require the npm log to hold the probes' commands and no other.
+
+    The last probe is the stalled one, whose line is missing when its limit
+    ended before the stand-in wrote it.
+    """
+    asked = [arguments for arguments, _ in probes]
+    assert layout.npm_calls() in (asked, asked[:-1])
 
 
 class TestUndeterminedChecksLeaveTheRunAlone:
@@ -474,9 +494,10 @@ class TestUndeterminedChecksLeaveTheRunAlone:
 
         with monkeypatch.context() as stalled:
             stalled.setenv('FAKE_NPM_DELAY', '3')
-            _limit_probe(stalled, '--version')
+            probes = _limit_probe(stalled, '--version')
             _assert_silent_run(tmp_path, capsys)
-        assert layout.npm_calls() == [['--version']]
+        assert probes == [(['--version'], None)]
+        _assert_no_other_npm_command(layout, probes)
 
         _assert_reported_run(tmp_path, capsys, layout)
 
@@ -518,9 +539,10 @@ class TestUndeterminedChecksLeaveTheRunAlone:
         with monkeypatch.context() as stalled:
             stalled.setenv('FAKE_NPM_DELAY', '3')
             stalled.setenv('FAKE_NPM_ONLY_ARGS', 'config get prefix')
-            _limit_probe(stalled, 'config', 'get', 'prefix')
+            probes = _limit_probe(stalled, 'config', 'get', 'prefix')
             _assert_silent_run(tmp_path, capsys)
-        assert layout.npm_calls() == [['--version'], ['config', 'get', 'prefix']]
+        assert probes == [(['--version'], STALE), (['config', 'get', 'prefix'], None)]
+        _assert_no_other_npm_command(layout, probes)
 
         _assert_reported_run(tmp_path, capsys, layout)
 
