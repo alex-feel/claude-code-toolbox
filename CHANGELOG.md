@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.9.0](https://github.com/alex-feel/claude-code-toolbox/compare/v8.8.0...v8.9.0) (2026-12-23)
+
+
+### Features
+
+* let a profile run its own Claude Code release ([#505](https://github.com/alex-feel/claude-code-toolbox/issues/505)) ([4b8c98f](https://github.com/alex-feel/claude-code-toolbox/commit/4b8c98f99141e9d0fecbdafa3248fbf0d19aa040))
+
 ## [8.8.0](https://github.com/alex-feel/claude-code-toolbox/compare/v8.7.0...v8.8.0) (2026-12-14)
 
 
