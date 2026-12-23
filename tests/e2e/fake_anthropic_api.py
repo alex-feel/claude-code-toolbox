@@ -245,6 +245,7 @@ class FakeAnthropicServer:
     @staticmethod
     def _block_events(index: int, block: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         """Return the SSE events that stream one content block."""
+        start: dict[str, Any]
         if block['type'] == 'tool_use':
             start = {key: block[key] for key in ('type', 'id', 'name')} | {'input': {}}
             delta = {'type': 'input_json_delta', 'partial_json': json.dumps(block['input'])}
